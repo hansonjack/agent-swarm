@@ -1,0 +1,32 @@
+{
+  "handoff_id": "H-___",
+  "project_id": "{{PROJECT_ID}}",
+  "task_id": "T-___",
+  "from_agent": "{{CREATED_BY}}",
+  "to_agent": null,
+  "created_at": "{{CREATED_AT}}",
+  "completed_work": [
+    "What is actually done, with paths."
+  ],
+  "artifact_paths": [
+    "artifacts/example.md"
+  ],
+  "verification": {
+    "status": "partial",
+    "notes": "What was and was not verified, and how."
+  },
+  "open_issues": [
+    "Concrete unresolved problem with reproduction hints."
+  ],
+  "risks": [
+    "What could break for the next agent."
+  ],
+  "recommended_next_steps": [
+    "Next action with acceptance hint."
+  ],
+  "unverified_assumptions": [
+    "Thing the next agent must NOT assume without checking."
+  ],
+  "claim_fencing_token": "1-00000000",
+  "version": 1
+}

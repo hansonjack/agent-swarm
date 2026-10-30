@@ -1,0 +1,6 @@
+# Machine state is written by the swarm scripts; keep it merge-safe.
+# Never commit locks.
+.lock/
+*.tmp.*
+.board-cache/
+.DS_Store

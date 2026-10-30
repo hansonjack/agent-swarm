@@ -1,0 +1,250 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-swarm swarm.config.json",
+  "description": "Home-level optional configuration (CONTRACT §4.1). Every field is optional; missing values fall back to the documented defaults via swarmlib.load_config() deep-merge.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Config format version. Currently 1."
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Global defaults (CONTRACT §4.1). All keys optional.",
+      "properties": {
+        "lease_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Default claim lease length in seconds. Default 1800."
+        },
+        "claim_renew_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Recommended claim renewal interval in seconds. Default 300."
+        },
+        "enter_poll_interval_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "description": "Seconds between follow polls in discover_project.py enter; CLI --poll-interval overrides. Default 5."
+        },
+        "plan_lease_seconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 86400,
+          "description": "Planning lease duration for the single-planner election in discover_project.py enter. Default 900."
+        },
+        "agent_stale_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400,
+          "description": "Agents with last_seen older than this are inactive for capacity accounting. Default 900."
+        },
+        "lock_timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Mutex acquisition timeout in seconds before LOCK_TIMEOUT (exit 3). Default 30."
+        },
+        "stale_lock_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Age in seconds after which a lock directory is stale and may be recovered. Default 120."
+        },
+        "max_open_tasks": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Open-task budget per project; exceeding it fails task creation with BUDGET_EXCEEDED (exit 5) unless --force. Default 60."
+        },
+        "max_task_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum parent/child task chain depth. Default 4."
+        },
+        "max_events_per_minute": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Per-agent event rate limit per 60s window; exceeding it fails with BUDGET_EXCEEDED (exit 5). Default 40."
+        },
+        "max_agents_per_client": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32,
+          "description": "Hard cap on active swarm agents per client (coordinator counts). Default 4."
+        },
+        "max_tasks_per_agent_session": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Tasks one agent+session may create in 24h (warning only, not a failure). Default 12."
+        },
+        "dedup_similarity_threshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Duplicate-task similarity threshold in [0,1]. Default 0.6."
+        },
+        "goal_similarity_threshold": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 1.0,
+          "description": "Minimum difflib similarity of normalized goal text for join-before-create in discover_project.py enter. Default 0.92."
+        },
+        "score_weights": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Scoring weights (CONTRACT §8.1). Each weight is a non-negative number; the score is normalized by their sum. Defaults: capability 0.30, priority 0.20, urgency 0.15, benefit 0.20, cost 0.10, load 0.05.",
+          "properties": {
+            "capability": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Capability-match weight. Default 0.30."
+            },
+            "priority": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Priority weight. Default 0.20."
+            },
+            "urgency": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Urgency/deadline weight. Default 0.15."
+            },
+            "benefit": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Benefit weight. Default 0.20."
+            },
+            "cost": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Estimated-cost penalty weight. Default 0.10."
+            },
+            "load": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Agent-load penalty weight. Default 0.05."
+            }
+          }
+        }
+      }
+    },
+    "pheromone": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Digital pheromone parameters (CONTRACT §4.1, §8.3). All keys optional.",
+      "properties": {
+        "max_boost": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Cap (ratio in [0,1]) on the total pheromone boost applied to a task score. Default 0.15."
+        },
+        "prune_below_strength": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Signals whose decayed strength is below this value are prune candidates (also subject to age). Default 0.05."
+        },
+        "prune_older_than_days": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Minimum age in days before a signal may be pruned. Default 30."
+        },
+        "decay_lambda_by_kind": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Default decay lambda per pheromone kind (CONTRACT §8.3; kinds per §4.10). Each value >= 0. Defaults: success_path 0.01, failure_path 0.02, knowledge_reuse 0.005, collaboration_need 0.05, congestion 0.2, verified_constraint 0.0002.",
+          "properties": {
+            "success_path": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Default lambda 0.01."
+            },
+            "failure_path": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Default lambda 0.02."
+            },
+            "knowledge_reuse": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Default lambda 0.005."
+            },
+            "collaboration_need": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Default lambda 0.05."
+            },
+            "congestion": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Default lambda 0.2."
+            },
+            "verified_constraint": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Default lambda 0.0002."
+            }
+          }
+        }
+      }
+    },
+    "exploration": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Exploration/exploitation parameters (CONTRACT §4.1, §8.2). All keys optional.",
+      "properties": {
+        "phase_ratios": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Exploration probability per project phase (CONTRACT §8.2); each ratio is in [0,1]. Defaults: discovery 0.7, design 0.5, implementation 0.25, integration 0.15.",
+          "properties": {
+            "discovery": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Default 0.7."
+            },
+            "design": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Default 0.5."
+            },
+            "implementation": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Default 0.25."
+            },
+            "integration": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Default 0.15."
+            }
+          }
+        },
+        "pool_size": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Candidate pool size for exploration picks. Default 5."
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Project budget caps (CONTRACT §4.1, §7.4). All keys optional.",
+      "properties": {
+        "max_total_tasks": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Hard cap on total tasks per project; exceeding it fails task creation with BUDGET_EXCEEDED (exit 5) unless --force. Default 500."
+        }
+      }
+    }
+  }
+}

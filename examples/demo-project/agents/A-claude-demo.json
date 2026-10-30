@@ -1,0 +1,18 @@
+{
+  "agent_id": "A-claude-demo",
+  "name": "A-claude-demo",
+  "client": "claude-code",
+  "session_id": "",
+  "capabilities": [
+    "testing",
+    "verification",
+    "research"
+  ],
+  "status": "active",
+  "max_concurrency": 1,
+  "current_tasks": [],
+  "joined_at": "2026-10-30T04:26:10Z",
+  "last_seen": "2026-10-30T04:26:12Z",
+  "metadata": {},
+  "version": 5
+}

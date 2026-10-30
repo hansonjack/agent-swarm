@@ -1,0 +1,265 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-swarm Delivery",
+  "description": "Delivery document at delivery/<delivery_id>.json (CONTRACT §4.6). Additional properties are rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "delivery_id",
+    "project_id",
+    "task_id",
+    "agent_id",
+    "status",
+    "summary",
+    "artifacts",
+    "tests",
+    "acceptance",
+    "known_limits",
+    "follow_ups",
+    "checks",
+    "submitted_at",
+    "verified_at",
+    "verified_by",
+    "version"
+  ],
+  "properties": {
+    "delivery_id": {
+      "$ref": "#/definitions/delivery_id"
+    },
+    "project_id": {
+      "$ref": "#/definitions/project_id"
+    },
+    "task_id": {
+      "$ref": "#/definitions/task_id"
+    },
+    "agent_id": {
+      "$ref": "#/definitions/agent_id"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "submitted",
+        "verified",
+        "rejected"
+      ],
+      "description": "Delivery status enum (CONTRACT §4.6)."
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "description": "What was actually delivered."
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/artifact"
+      },
+      "minItems": 1,
+      "description": "Delivered artifacts; >= 1 item (CONTRACT §7.7 verification check 2)."
+    },
+    "tests": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/test_case"
+      },
+      "description": "Test records; exit_code 0 = passed (CONTRACT §4.6)."
+    },
+    "acceptance": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/acceptance_entry"
+      },
+      "description": "Per-criterion acceptance results; criteria must equal the task criteria set (CONTRACT §4.6, §7.7)."
+    },
+    "known_limits": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Known limitations. Default []."
+    },
+    "follow_ups": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Suggested follow-up work. Default []."
+    },
+    "checks": {
+      "$ref": "#/definitions/checks",
+      "description": "Check results filled by validate_delivery.py; false values are diagnostic and never a pass (CONTRACT §4.6)."
+    },
+    "submitted_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "verified_at": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Verification timestamp; null until verified (CONTRACT §4.6)."
+    },
+    "verified_by": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/agent_id"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Verifying agent id; null until verified (CONTRACT §4.6, §7.7)."
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "CAS version, incremented on every write (CONTRACT §6.2)."
+    },
+    "notes": {
+      "type": "string",
+      "description": "Optional; default \"\". Free-text notes."
+    }
+  },
+  "definitions": {
+    "delivery_id": {
+      "type": "string",
+      "pattern": "^DL-[0-9]{3,}$",
+      "description": "Format DL-<3+ digits> (CONTRACT §3)."
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^P-[a-z0-9][a-z0-9-]{0,39}-[0-9a-f]{6,16}$",
+      "description": "Format P-<slug>-<6..16 hex> (CONTRACT §3; A15.1 deterministic ids are P-goal-<12hex>)."
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^T-[0-9]{3,}$",
+      "description": "Format T-<3+ digits> (CONTRACT §3)."
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]{1,59}$",
+      "description": "Format A-<client>-<slug> (CONTRACT §3)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC RFC3339 with seconds precision (CONTRACT §3)."
+    },
+    "artifact_path": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$))[^/].*$",
+      "description": "Relative to the project directory, '/' separators, no leading '/', no '..' segment and no backslash (CONTRACT §4.6)."
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "description": "One delivered artifact entry (CONTRACT §4.6).",
+      "properties": {
+        "path": {
+          "$ref": "#/definitions/artifact_path"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256 of the file bytes; recomputed during verification."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "File size in bytes (>= 0)."
+        }
+      }
+    },
+    "test_case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "command",
+        "exit_code",
+        "result_path"
+      ],
+      "description": "One test record (CONTRACT §4.6). exit_code 0 = passed.",
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Exact command that was run."
+        },
+        "exit_code": {
+          "type": "integer",
+          "description": "Process exit code; 0 = passed."
+        },
+        "result_path": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Path to captured test output, or null when not captured."
+        }
+      }
+    },
+    "acceptance_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "criterion",
+        "passed",
+        "evidence"
+      ],
+      "description": "One acceptance result (CONTRACT §4.6). criterion must exactly equal one task acceptance_criteria entry.",
+      "properties": {
+        "criterion": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Exact text of one task acceptance_criteria entry."
+        },
+        "passed": {
+          "type": "boolean",
+          "description": "true only when the criterion is demonstrably met."
+        },
+        "evidence": {
+          "type": "string",
+          "description": "Evidence reference (path/anchor) for the criterion; \"\" when none."
+        }
+      }
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Free-form map explicitly allowed by CONTRACT §4, filled by validate_delivery.py. Known keys are typed; a false value is diagnostic, never a pass.",
+      "properties": {
+        "artifacts_exist": {
+          "type": "boolean",
+          "description": "Every artifact path exists and is a file inside the project."
+        },
+        "hashes_match": {
+          "type": "boolean",
+          "description": "Recomputed sha256 and bytes match the recorded values."
+        },
+        "tests_passed": {
+          "type": "boolean",
+          "description": "Type-required test entries have exit_code 0."
+        },
+        "acceptance_complete": {
+          "type": "boolean",
+          "description": "Acceptance criteria coverage is complete and all passed."
+        }
+      }
+    }
+  }
+}

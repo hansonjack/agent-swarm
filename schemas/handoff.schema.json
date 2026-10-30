@@ -1,0 +1,170 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-swarm Handoff",
+  "description": "Handoff document at handoffs/<task_id>.<handoff_seq>.json (CONTRACT §4.8). Additional properties are rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "handoff_id",
+    "project_id",
+    "task_id",
+    "from_agent",
+    "to_agent",
+    "created_at",
+    "completed_work",
+    "artifact_paths",
+    "verification",
+    "open_issues",
+    "risks",
+    "recommended_next_steps",
+    "unverified_assumptions",
+    "claim_fencing_token",
+    "version"
+  ],
+  "properties": {
+    "handoff_id": {
+      "$ref": "#/definitions/handoff_id"
+    },
+    "project_id": {
+      "$ref": "#/definitions/project_id"
+    },
+    "task_id": {
+      "$ref": "#/definitions/task_id"
+    },
+    "from_agent": {
+      "$ref": "#/definitions/agent_id"
+    },
+    "to_agent": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/agent_id"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Target agent; null = broadcast to whoever takes the task over (CONTRACT §4.8)."
+    },
+    "created_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "completed_work": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "What was actually completed."
+    },
+    "artifact_paths": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/artifact_path"
+      },
+      "uniqueItems": true,
+      "description": "Project-relative artifact paths produced so far (CONTRACT §4.8)."
+    },
+    "verification": {
+      "$ref": "#/definitions/verification",
+      "description": "Verification state carried across the handoff (CONTRACT §4.8)."
+    },
+    "open_issues": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Known unfinished issues."
+    },
+    "risks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Risks for the next owner."
+    },
+    "recommended_next_steps": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Recommended next actions."
+    },
+    "unverified_assumptions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Assumptions that still need verification."
+    },
+    "claim_fencing_token": {
+      "$ref": "#/definitions/fencing_token",
+      "description": "Fencing token of the live claim held by from_agent when the handoff was created (CONTRACT §7.6)."
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "CAS version, incremented on every write (CONTRACT §6.2)."
+    }
+  },
+  "definitions": {
+    "project_id": {
+      "type": "string",
+      "pattern": "^P-[a-z0-9][a-z0-9-]{0,39}-[0-9a-f]{6,16}$",
+      "description": "Format P-<slug>-<6..16 hex> (CONTRACT §3; A15.1 deterministic ids are P-goal-<12hex>)."
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^T-[0-9]{3,}$",
+      "description": "Format T-<3+ digits> (CONTRACT §3)."
+    },
+    "handoff_id": {
+      "type": "string",
+      "pattern": "^H-[0-9]{3,}$",
+      "description": "Format H-<3+ digits> (CONTRACT §3)."
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]{1,59}$",
+      "description": "Format A-<client>-<slug> (CONTRACT §3)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC RFC3339 with seconds precision (CONTRACT §3)."
+    },
+    "fencing_token": {
+      "type": "string",
+      "pattern": "^[0-9]+-[0-9a-f]{8}$",
+      "description": "Format <claim_seq>-<8hex> (CONTRACT §3)."
+    },
+    "artifact_path": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$))[^/].*$",
+      "description": "Relative to the project directory, '/' separators, no leading '/', no '..' segment and no backslash (CONTRACT §4.6)."
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "notes"
+      ],
+      "description": "Verification block of a handoff (CONTRACT §4.8).",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "passed",
+            "partial",
+            "failed"
+          ],
+          "description": "Verification status enum (CONTRACT §4.8)."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Verification notes; \"\" when none."
+        }
+      }
+    }
+  }
+}

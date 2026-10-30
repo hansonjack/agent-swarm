@@ -1,0 +1,17 @@
+{
+  "task_id": "T-001",
+  "project_id": "P-goal-d2da9b021254",
+  "claim_seq": 1,
+  "agent_id": "A-dsh-demo",
+  "agent_name": "A-dsh-demo",
+  "client": "dsh",
+  "session_id": "",
+  "claimed_at": "2026-10-30T04:26:11Z",
+  "lease_until": "2026-10-30T04:56:11Z",
+  "renewed_at": "2026-10-30T04:26:11Z",
+  "fencing_token": "1-48478290",
+  "status": "completed",
+  "takeover_of": null,
+  "release_reason": null,
+  "version": 1
+}

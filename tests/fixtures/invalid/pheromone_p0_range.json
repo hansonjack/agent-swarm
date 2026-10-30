@@ -1,0 +1,22 @@
+{
+  "signal_id": "PH-001",
+  "project_id": "P-agent-swarm-3f9a2c",
+  "kind": "success_path",
+  "capability_tags": [
+    "research",
+    "documentation"
+  ],
+  "task_ids": [
+    "T-001"
+  ],
+  "p0": 1.5,
+  "lambda": 0.01,
+  "created_at": "2026-10-30T03:00:00Z",
+  "updated_at": "2026-10-30T03:00:00Z",
+  "note": "Documentation-first tasks passed verification on first attempt here.",
+  "evidence_refs": [
+    "delivery/DL-001.json"
+  ],
+  "agent_id": "A-dsh-host01",
+  "version": 1
+}

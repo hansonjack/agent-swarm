@@ -1,0 +1,19 @@
+{
+  "agent_id": "A-dsh-demo",
+  "name": "A-dsh-demo",
+  "client": "dsh",
+  "session_id": "",
+  "capabilities": [
+    "research",
+    "implementation",
+    "testing",
+    "documentation"
+  ],
+  "status": "active",
+  "max_concurrency": 1,
+  "current_tasks": [],
+  "joined_at": "2026-10-30T04:26:10Z",
+  "last_seen": "2026-10-30T04:26:12Z",
+  "metadata": {},
+  "version": 9
+}

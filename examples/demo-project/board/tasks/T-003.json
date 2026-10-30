@@ -1,0 +1,76 @@
+{
+  "title": "Independent verification of capability matrix",
+  "type": "verification",
+  "objective": "Independently check the matrix against the research evidence and flag unsupported rows.",
+  "inputs": [
+    "artifacts/capability-matrix.md",
+    "artifacts/research-notes.md"
+  ],
+  "outputs": [
+    "artifacts/verification-notes.md"
+  ],
+  "dependencies": [
+    "T-002"
+  ],
+  "acceptance_criteria": [
+    "every matrix row is cross-checked against an evidence source",
+    "unsupported or unverifiable rows are listed explicitly"
+  ],
+  "required_capabilities": [
+    "verification"
+  ],
+  "estimated_cost": 2,
+  "priority": 60,
+  "risk_level": "low",
+  "benefit": 60,
+  "tags": [
+    "independent-verification"
+  ],
+  "task_id": "T-003",
+  "project_id": "P-goal-d2da9b021254",
+  "created_by": "A-claude-demo",
+  "created_at": "2026-10-30T04:26:11Z",
+  "updated_at": "2026-10-30T04:26:12Z",
+  "version": 5,
+  "claim": null,
+  "result": {
+    "summary": "Independent verification notes; assumed rows left assumed.",
+    "artifacts": [
+      {
+        "path": "artifacts/verification-notes.md",
+        "sha256": "6be8fc400a447ebc59e5f5b0457db0af384fd18075776b2e96f8cf653afe1989",
+        "bytes": 385
+      }
+    ],
+    "evidence": [
+      "artifacts/verification-notes.md bullets",
+      "artifacts/verification-notes.md"
+    ],
+    "tests": [
+      {
+        "command": "python -c \"import pathlib; t=pathlib.Path('artifacts/verification-notes.md').read_text(encoding='utf-8'); assert 'assumed' in t\"",
+        "exit_code": 0,
+        "result_path": null
+      }
+    ],
+    "known_limits": [
+      "Verification could only cover evidence present in the shared project."
+    ],
+    "follow_ups": [],
+    "delivery_id": "DL-003",
+    "verified_by": "A-dsh-demo",
+    "verified_at": "2026-10-30T04:26:12Z"
+  },
+  "parent_task_id": null,
+  "deadline": null,
+  "discovery_reason": null,
+  "dedup": null,
+  "supersedes": null,
+  "notes": "",
+  "retry": {
+    "count": 0,
+    "max": 3
+  },
+  "approval": null,
+  "status": "completed"
+}

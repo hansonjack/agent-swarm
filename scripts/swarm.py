@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""Convenience dispatcher: home, init, doctor, verify-share, status, next, version.
+
+Commands
+--------
+home          print the resolved swarm home (and whether it exists)
+init          alias of init_swarm.py init
+doctor        environment, schema, template and import health checks
+verify-share  cross-process self-test of the shared home (A16.1)
+status        board summary for one or all projects
+next          highest-scored claimable task (advisory, never claims)
+version       print the skill version
+"""
+
+from __future__ import annotations
+
+import importlib
+import math
+import os
+import pathlib
+import secrets
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+import swarmlib as lib
+
+SHARE_RACE_CHILD = r"""
+import os, sys
+mode, path = sys.argv[1], sys.argv[2]
+if mode == "mkdir":
+    try:
+        os.mkdir(path)
+    except FileExistsError:
+        sys.exit(3)
+    print("winner")
+    sys.exit(0)
+if mode == "excl":
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        sys.exit(3)
+    payload = str(os.getpid()).encode("utf-8")
+    os.write(fd, payload)
+    os.fsync(fd)
+    os.close(fd)
+    print(payload.decode("utf-8"))
+    sys.exit(0)
+sys.exit(9)
+"""
+
+SCHEMA_NAMES = [
+    "project", "task", "event", "claim", "delivery",
+    "agent", "handoff", "decision", "pheromone", "config",
+]
+TEMPLATE_FILES = [
+    "project/GOAL.md", "project/PLAN.md", "project/README.md",
+    "project/.gitignore", "project/decisions/DECISION_TEMPLATE.json",
+    "project/handoffs/HANDOFF_TEMPLATE.json",
+    "project/research/RESEARCH_TEMPLATE.md", "task/TASK_TEMPLATE.json",
+    "delivery/DELIVERY_TEMPLATE.json",
+]
+SCRIPT_MODULES = [
+    "swarmlib", "init_swarm", "discover_project", "validate_task",
+    "claim_task", "publish_event", "validate_delivery", "score_tasks",
+]
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+
+def cmd_home(args, ctx):
+    exists = pathlib.Path(ctx.home).is_dir()
+    data = {"home": str(ctx.home), "exists": exists,
+            "source": ctx.home_source, "home_source": ctx.home_source,
+            "hint": ctx.home_hint,
+            "layout": {"lock_dir": str(ctx.home / ".lock"),
+                       "projects_dir": str(ctx.home / "projects")}}
+    lines = ["%s%s (from %s)"
+             % (ctx.home, "" if exists else " [missing]", ctx.home_source)]
+    if ctx.home_hint:
+        lines.append("hint: " + ctx.home_hint)
+    return lib.Result("swarm.home", None, data, lines)
+
+
+def cmd_init(args, ctx):
+    home = pathlib.Path(ctx.home)
+    existed = home.is_dir()
+    lib.ensure_home(home)
+    config_path = home / "swarm.config.json"
+    config_created = False
+    if not config_path.is_file():
+        lib.write_json(config_path, lib.DEFAULT_CONFIG)
+        config_created = True
+    lib.load_config(home)
+    data = {"home": str(home), "created": not existed,
+            "config": str(config_path), "config_created": config_created}
+    lines = ["swarm home: %s%s" % (home, "" if existed else " (created)")]
+    return lib.Result("swarm.init", None, data, lines)
+
+
+def _probe_writable(path):
+    target = pathlib.Path(path)
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    if not target.is_dir():
+        return False, "no existing ancestor directory"
+    probe = target / (".swarm-write-probe.%d.tmp" % __import__("os").getpid())
+    try:
+        probe.write_text("probe", encoding="utf-8")
+        probe.unlink()
+        return True, str(target)
+    except OSError as exc:
+        return False, str(exc)
+
+
+def cmd_doctor(args, ctx):
+    checks = []
+
+    def add(name, ok, detail=""):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        return bool(ok)
+
+    version = "%d.%d.%d" % sys.version_info[:3]
+    add("python", sys.version_info >= (3, 9),
+        "Python %s (requires >= 3.9)" % version)
+    try:
+        home, source, hint = lib.resolve_home_detail(
+            getattr(args, "home", None))
+        add("home_resolution", bool(str(home)), "%s (from %s)" % (home, source))
+    except lib.SwarmError as exc:
+        home, source, hint = ctx.home, ctx.home_source, ctx.home_hint
+        add("home_resolution", False, exc.message)
+    home_exists = pathlib.Path(home).is_dir()
+    add("home_exists", True,
+        str(home) + ("" if home_exists else " (absent; init will create it)"))
+    # A14: warn (never fail) when the home lives inside the skill directory.
+    add("home_inside_skill_root", True,
+        ("WARNING: " + hint) if hint else "home is outside the skill directory")
+    writable, detail = _probe_writable(home)
+    add("writable", writable, detail)
+    schema_failures = []
+    for name in SCHEMA_NAMES:
+        try:
+            schema = lib.load_schema(name)
+            lib.validate_instance(schema, {})
+        except lib.SwarmError as exc:
+            schema_failures.append("%s: %s" % (name, exc.message))
+    add("schemas", not schema_failures, "; ".join(schema_failures)
+        or "%d schemas loaded" % len(SCHEMA_NAMES))
+    missing_templates = [rel for rel in TEMPLATE_FILES
+                         if not (lib.TEMPLATES_DIR / rel).is_file()]
+    add("templates", not missing_templates,
+        "; ".join(missing_templates) or "%d template files present"
+        % len(TEMPLATE_FILES))
+    import_failures = []
+    for module in SCRIPT_MODULES:
+        try:
+            importlib.import_module(module)
+        except Exception as exc:  # noqa: BLE001 - doctor reports, never crashes
+            import_failures.append("%s: %s" % (module, exc))
+    add("scripts_import", not import_failures,
+        "; ".join(import_failures) or "%d modules import cleanly"
+        % len(SCRIPT_MODULES))
+    ok = all(item["ok"] for item in checks)
+    data = {"ok": ok, "checks": checks, "home": str(home),
+            "home_source": source, "home_hint": hint,
+            "warnings": [hint] if hint else [],
+            "python": version, "skill_version": lib.SKILL_VERSION}
+    if not ok:
+        failed = [item["name"] for item in checks if not item["ok"]]
+        raise lib.SwarmError("DOCTOR_FAILED",
+                             "doctor found problems: %s" % ", ".join(failed),
+                             lib.EXIT_USAGE, data)
+    lines = ["doctor OK: Python %s, home %s" % (version, home)]
+    return lib.Result("swarm.doctor", None, data, lines)
+
+
+def _run_share_race(mode, target, concurrency):
+    procs = []
+    for _index in range(concurrency):
+        procs.append(subprocess.Popen(
+            [sys.executable, "-c", SHARE_RACE_CHILD, mode, str(target)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+    winners = []
+    codes = []
+    for proc in procs:
+        try:
+            out, _err = proc.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            codes.append(-1)
+            continue
+        codes.append(proc.returncode)
+        if proc.returncode == 0:
+            winners.append(out.strip())
+    return winners, codes
+
+
+def _share_latency_samples(base, count=20):
+    samples = []
+    for index in range(count):
+        path = base / ("lat-%d.tmp" % index)
+        start = time.perf_counter()
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("x" * (index % 7 + 1))
+            fh.flush()
+            os.fsync(fh.fileno())
+        path.read_bytes()
+        path.unlink()
+        samples.append((time.perf_counter() - start) * 1000.0)
+    return samples
+
+
+def _verify_share(home, concurrency):
+    home = pathlib.Path(home)
+    parent = home / ".share-check"
+    base = parent / secrets.token_hex(8)
+    checks = []
+    started = time.perf_counter()
+    median = 0.0
+    p95 = 0.0
+    subsecond = False
+    created_base = False
+
+    def add(name, ok, detail, elapsed_ms):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail,
+                       "ms": round(elapsed_ms, 2)})
+
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        base.mkdir()
+        created_base = True
+        target = base / "race-mkdir"
+        t0 = time.perf_counter()
+        winners, codes = _run_share_race("mkdir", target, concurrency)
+        add("mkdir_race", len(winners) == 1 and target.is_dir(),
+            "winners=%d codes=%s" % (len(winners), codes),
+            (time.perf_counter() - t0) * 1000.0)
+
+        target = base / "race-excl.txt"
+        t0 = time.perf_counter()
+        winners, codes = _run_share_race("excl", target, concurrency)
+        disk = target.read_text(encoding="utf-8") if target.is_file() else ""
+        add("o_excl_race", len(winners) == 1 and winners[0] == disk,
+            "winners=%d codes=%s content_match=%s"
+            % (len(winners), codes, winners[:1] == [disk]),
+            (time.perf_counter() - t0) * 1000.0)
+
+        target = base / "replace.txt"
+        t0 = time.perf_counter()
+        first = base / "replace.1.tmp"
+        second = base / "replace.2.tmp"
+        first.write_text("A", encoding="utf-8")
+        os.replace(str(first), str(target))
+        value_a = target.read_text(encoding="utf-8")
+        second.write_text("B", encoding="utf-8")
+        os.replace(str(second), str(target))
+        value_b = target.read_text(encoding="utf-8")
+        add("replace_atomic", value_a == "A" and value_b == "B",
+            "read_back=%r/%r" % (value_a, value_b),
+            (time.perf_counter() - t0) * 1000.0)
+
+        target = base / "append.log"
+        t0 = time.perf_counter()
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write("line1\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write("line2\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        lines = target.read_text(encoding="utf-8").splitlines()
+        add("append_visible", lines == ["line1", "line2"],
+            "lines=%r" % (lines,), (time.perf_counter() - t0) * 1000.0)
+
+        t0 = time.perf_counter()
+        samples = _share_latency_samples(base, 20)
+        median = statistics.median(samples)
+        ordered = sorted(samples)
+        p95 = ordered[min(len(ordered) - 1, max(0, int(math.ceil(0.95 * len(ordered))) - 1))]
+        add("latency", True,
+            "20 round-trips (write+fsync+read+unlink); median=%.2fms p95=%.2fms"
+            % (median, p95), (time.perf_counter() - t0) * 1000.0)
+
+        t0 = time.perf_counter()
+        mtime_file = base / "mtime.txt"
+        mtime_file.write_text("1", encoding="utf-8")
+        first_mtime = mtime_file.stat().st_mtime_ns
+        time.sleep(0.01)
+        mtime_file.write_text("2", encoding="utf-8")
+        second_mtime = mtime_file.stat().st_mtime_ns
+        subsecond = first_mtime != second_mtime
+        add("mtime_granularity", True,
+            "sub-second mtime resolution" if subsecond
+            else "coarse mtime (~1s+); lease math should not rely on sub-second mtime",
+            (time.perf_counter() - t0) * 1000.0)
+    except OSError as exc:
+        add("setup", False, str(exc), 0.0)
+    finally:
+        if created_base:
+            shutil.rmtree(str(base), ignore_errors=True)
+        try:
+            parent.rmdir()
+        except OSError:
+            pass
+
+    latency_ms = {"median": round(median, 2), "p95": round(p95, 2)}
+    ceil_seconds = max(1, int(math.ceil(p95 / 1000.0)))
+    stale = max(120, ceil_seconds * 10)
+    lease = max(300, stale * 2)
+    poll = max(5, ceil_seconds * 3)
+    notes = []
+    if p95 > 500:
+        notes.append("p95 %.0fms > 500ms/op: slow shared drive; raise "
+                     "stale_lock_seconds/lease_seconds and expect lock "
+                     "timeouts" % p95)
+    elif p95 > 200:
+        notes.append("p95 %.0fms > 200ms/op: raise stale_lock_seconds/"
+                     "lease_seconds and prefer local verification" % p95)
+    else:
+        notes.append("low-latency share: default lock/lease settings are safe")
+    if p95 > 500:
+        notes.append("latency is informational: verify-share ok does not "
+                     "depend on it")
+    notes.append("mtime granularity: %s"
+                 % ("sub-second" if subsecond else "coarse (~1s+)"))
+    notes.append("run verify-share on every machine that mounts this home; "
+                 "swarm.config.json overrides these recommendations")
+    critical_names = ["mkdir_race", "o_excl_race", "replace_atomic",
+                      "append_visible"]
+    by_name = {item["name"]: item for item in checks}
+    ok = all(name in by_name and by_name[name]["ok"]
+             for name in critical_names)
+    return {
+        "ok": ok,
+        "home": str(home),
+        "checks": checks,
+        "latency_ms": latency_ms,
+        "recommendations": {
+            "stale_lock_seconds_min": stale,
+            "lease_seconds_min": lease,
+            "poll_interval_seconds": poll,
+            "notes": notes,
+        },
+        "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+    }
+
+
+def cmd_verify_share(args, ctx):
+    try:
+        concurrency = int(getattr(args, "concurrency", 4) or 4)
+    except (TypeError, ValueError):
+        raise lib.SwarmError("USAGE", "--concurrency must be an integer >= 1",
+                             lib.EXIT_USAGE)
+    if concurrency < 1:
+        raise lib.SwarmError("USAGE", "--concurrency must be >= 1",
+                             lib.EXIT_USAGE)
+    concurrency = min(concurrency, 32)
+    home = pathlib.Path(ctx.home)
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        data = {"ok": False, "home": str(home), "checks": [],
+                "latency_ms": {"median": 0.0, "p95": 0.0},
+                "recommendations": {
+                    "stale_lock_seconds_min": 120,
+                    "lease_seconds_min": 300,
+                    "poll_interval_seconds": 5,
+                    "notes": ["home is not writable: %s" % exc]}}
+        raise lib.SwarmError("SHARE_UNAVAILABLE",
+                             "cannot access shared home %s: %s" % (home, exc),
+                             lib.EXIT_USAGE, data)
+    data = _verify_share(home, concurrency)
+    data.pop("elapsed_ms", None)  # exact A16.1 output shape
+    if not data["ok"]:
+        failed = [item["name"] for item in data["checks"] if not item["ok"]]
+        raise lib.SwarmError(
+            "SHARE_CHECK_FAILED",
+            "shared-home self-test failed: %s" % ", ".join(failed),
+            lib.EXIT_USAGE, data)
+    lines = [
+        "verify-share OK: %s (concurrency=%d)" % (home, concurrency),
+        "latency median=%.2fms p95=%.2fms"
+        % (data["latency_ms"]["median"], data["latency_ms"]["p95"]),
+        "recommended stale_lock=%ss lease=%ss poll=%ss"
+        % (data["recommendations"]["stale_lock_seconds_min"],
+           data["recommendations"]["lease_seconds_min"],
+           data["recommendations"]["poll_interval_seconds"]),
+    ]
+    return lib.Result("swarm.verify-share", None, data, lines)
+
+
+def _scan_projects(home):
+    root = pathlib.Path(home) / "projects"
+    if not root.is_dir():
+        return
+    for child in sorted(root.iterdir()):
+        if child.is_dir() and lib.PROJECT_ID_RE.match(child.name):
+            path = child / "PROJECT.json"
+            if path.is_file():
+                try:
+                    yield lib.read_json(path)
+                except lib.SwarmError:
+                    continue
+
+
+def cmd_status(args, ctx):
+    lib.require_home(ctx.home)
+    projects = []
+    if ctx.project_id:
+        projects = [ctx.load_project_doc()]
+    else:
+        projects = list(_scan_projects(ctx.home))
+    rows = []
+    for project in projects:
+        pdir = lib.project_dir(ctx.home, project["project_id"])
+        summary = lib.project_summary(pdir)
+        rows.append({
+            "project_id": project.get("project_id"),
+            "name": project.get("name"),
+            "status": project.get("status"),
+            "phase": project.get("phase"),
+            "tasks": summary["tasks"],
+            "tasks_by_status": summary["tasks_by_status"],
+            "open_tasks": summary["open_tasks"],
+            "blocked": summary["blocked"],
+            "open_claims": summary["open_claims"],
+            "stale_leases": summary["stale_leases"],
+            "agents": summary["agents"],
+            "deliveries": summary["deliveries"],
+            "last_event_at": summary["last_event_at"],
+        })
+    data = {"projects": rows, "count": len(rows)}
+    lines = []
+    for row in rows:
+        lines.append("%s  %s [%s/%s]"
+                     % (row["project_id"], row["name"], row["status"],
+                        row["phase"]))
+        lines.append("  tasks=%d open=%d blocked=%d claims=%d agents=%d stale=%s"
+                     % (row["tasks"], row["open_tasks"], row["blocked"],
+                        row["open_claims"], row["agents"],
+                        ",".join(row["stale_leases"]) or "none"))
+    if not lines:
+        lines = ["no projects under %s" % ctx.home]
+    return lib.Result("swarm.status", ctx.project_id, data, lines)
+
+
+def _duplicate_metrics(home, project):
+    pdir = lib.project_dir(home, project["project_id"])
+    tasks = lib.all_tasks(pdir)
+    completed = sum(1 for task in tasks if task.get("status") == "completed")
+    return {
+        "tasks": len(tasks),
+        "completed": completed,
+        "agents": len(lib.all_agents(pdir)),
+        "live_claims": len(lib.live_claims(pdir)),
+        "completion_ratio": round(completed / len(tasks), 4) if tasks else 0.0,
+    }
+
+
+def cmd_duplicates(args, ctx):
+    """A17.5: read-only duplicate-project detector."""
+    lib.require_home(ctx.home)
+    try:
+        threshold = float(getattr(args, "threshold", 0.9))
+    except (TypeError, ValueError):
+        raise lib.SwarmError("USAGE", "--threshold must be a number in [0,1]",
+                             lib.EXIT_USAGE)
+    if threshold < 0 or threshold > 1:
+        raise lib.SwarmError("USAGE", "--threshold must be in [0,1]",
+                             lib.EXIT_USAGE)
+    projects = [project for project in _scan_projects(ctx.home)
+                if project.get("status") != "archived"]
+    goals = [(project.get("goal") or {}).get("statement") or ""
+             for project in projects]
+    normalized = [lib.normalize_goal(goal) for goal in goals]
+    parent = list(range(len(projects)))
+
+    def find(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left, right):
+        root_left, root_right = find(left), find(right)
+        if root_left != root_right:
+            parent[root_right] = root_left
+
+    for left in range(len(projects)):
+        for right in range(left + 1, len(projects)):
+            if normalized[left] == normalized[right]:
+                union(left, right)
+                continue
+            if lib.goal_similarity(goals[left], goals[right]) >= threshold:
+                union(left, right)
+
+    buckets = {}
+    for index in range(len(projects)):
+        buckets.setdefault(find(index), []).append(index)
+
+    groups = []
+    metrics_cache = {}
+    for indexes in buckets.values():
+        if len(indexes) < 2:
+            continue
+        entries = []
+        for index in indexes:
+            project = projects[index]
+            metrics = metrics_cache.setdefault(
+                index, _duplicate_metrics(ctx.home, project))
+            entries.append({
+                "project_id": project.get("project_id"),
+                "status": project.get("status"),
+                "created_at": project.get("created_at"),
+                "updated_at": project.get("updated_at"),
+                "tasks": metrics["tasks"],
+                "live_claims": metrics["live_claims"],
+                "agents": metrics["agents"],
+                "completion_ratio": metrics["completion_ratio"],
+            })
+        canonical_index = max(
+            indexes,
+            key=lambda idx: (
+                metrics_cache.setdefault(
+                    idx, _duplicate_metrics(ctx.home, projects[idx]))["completed"],
+                metrics_cache[idx]["tasks"],
+                metrics_cache[idx]["agents"],
+                projects[idx].get("updated_at") or "",
+            ))
+        canonical = projects[canonical_index]
+        metrics = metrics_cache[canonical_index]
+        reason = ("most completed tasks (%d), most tasks (%d), most agents (%d), "
+                  "newest updated_at %s"
+                  % (metrics["completed"], metrics["tasks"],
+                     metrics["agents"], canonical.get("updated_at")))
+        group_goal = (canonical.get("goal") or {}).get("statement") or ""
+        entries.sort(key=lambda item: item["project_id"] or "")
+        groups.append({
+            "goal_key": canonical.get("goal_key") or lib.goal_key(group_goal),
+            "goal": group_goal,
+            "projects": entries,
+            "suggested_canonical": canonical.get("project_id"),
+            "reason": reason,
+        })
+    groups.sort(key=lambda group: (group["goal_key"],
+                                   group["suggested_canonical"] or ""))
+    data = {"groups": groups}
+    lines = []
+    for group in groups:
+        lines.append("duplicate group %s -> canonical %s"
+                     % (group["goal_key"], group["suggested_canonical"]))
+        for entry in group["projects"]:
+            lines.append("  %s status=%s tasks=%s agents=%s ratio=%.2f"
+                         % (entry["project_id"], entry["status"],
+                            entry["tasks"], entry["agents"],
+                            entry["completion_ratio"]))
+    if not lines:
+        lines = ["no duplicate projects at threshold %.2f" % threshold]
+    return lib.Result("swarm.duplicates", None, data, lines)
+
+
+def cmd_agents(args, ctx):
+    """A18.2: read-only agent roster with per-client capacity accounting."""
+    lib.require_home(ctx.home)
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    config = ctx.config
+    agents = []
+    clients = set()
+    for doc in sorted(lib.all_agents(pdir),
+                      key=lambda item: item.get("agent_id") or ""):
+        metadata = doc.get("metadata") or {}
+        client = doc.get("client")
+        clients.add(client)
+        agents.append({
+            "agent_id": doc.get("agent_id"),
+            "client": client,
+            "role": lib.agent_role(doc),
+            "parent_agent": metadata.get("parent_agent"),
+            "status": doc.get("status"),
+            "last_seen": doc.get("last_seen"),
+            "stale": lib.agent_is_stale(doc, config),
+            "current_tasks": doc.get("current_tasks") or [],
+            "max_concurrency": doc.get("max_concurrency"),
+        })
+    client_rows = [lib.client_agent_stats(pdir, client, config)
+                   for client in sorted(item for item in clients if item)]
+    data = {"agents": agents, "clients": client_rows}
+    lines = ["%s agents=%d" % (project.get("project_id"), len(agents))]
+    for row in agents:
+        lines.append("  %s client=%s role=%s parent=%s stale=%s tasks=%s"
+                     % (row["agent_id"], row["client"], row["role"],
+                        row["parent_agent"], row["stale"],
+                        ",".join(row["current_tasks"]) or "-"))
+    for row in client_rows:
+        lines.append("client %s: %d/%d active, slots_free=%d"
+                     % (row["client"], row["active"], row["capacity"],
+                        row["slots_free"]))
+    return lib.Result("swarm.agents", project.get("project_id"), data, lines)
+
+
+def cmd_next(args, ctx):
+    agent = ctx.require_agent()
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    config = ctx.config
+    agent_doc = lib.read_agent(pdir, agent) or {
+        "agent_id": agent, "capabilities": [], "max_concurrency": 1,
+        "current_tasks": [],
+    }
+    tasks_by_id = lib.read_profile_tasks(lib.all_tasks(pdir))
+    signals = lib.all_pheromone_signals(pdir)
+    candidates = []
+    for task in lib.all_tasks(pdir):
+        if task.get("status") != "ready" or task.get("claim") is not None:
+            continue
+        if lib.claim_path(pdir, task.get("task_id")).is_file():
+            continue
+        ok, _problems = lib.task_deps_satisfied(pdir, task, tasks_by_id)
+        if not ok:
+            continue
+        policy = project.get("policy") or {}
+        if (task.get("risk_level") == "high"
+                and policy.get("require_verification", True)
+                and not (task.get("approval") or {}).get("approved_by")):
+            continue
+        score = lib.score_task(task, agent_doc, project, config, signals)
+        candidates.append({
+            "task_id": task.get("task_id"),
+            "title": task.get("title"),
+            "type": task.get("type"),
+            "priority": task.get("priority"),
+            "estimated_cost": task.get("estimated_cost"),
+            "capability_coverage": score["capability_coverage"],
+            "components": score["components"],
+            "pheromone_boost": score["pheromone_boost"],
+            "final": score["final"],
+            "exploration_pick": lib.is_exploration_candidate(
+                task, score["components"]),
+        })
+    candidates.sort(key=lambda item: item["final"], reverse=True)
+    top = candidates[0] if candidates else None
+    data = {
+        "project_id": project["project_id"],
+        "agent_id": agent,
+        "phase": project.get("phase"),
+        "phase_ratio": round(lib.exploration_ratio(project, config), 6),
+        "claimable_count": len(candidates),
+        "task_id": top["task_id"] if top else None,
+        "task": top,
+        "candidates": candidates[:5],
+    }
+    if top is None:
+        lines = ["no claimable task for %s" % agent]
+    else:
+        lines = ["next for %s: %s (final=%+.3f) %s"
+                 % (agent, top["task_id"], top["final"], top["title"])]
+    return lib.Result("swarm.next", project["project_id"], data, lines)
+
+
+def cmd_enter(args, ctx):
+    """Thin alias of ``discover_project.py enter`` (A15.2)."""
+    import discover_project as discover_mod
+
+    result = discover_mod.cmd_enter(args, ctx)
+    result.command = "swarm.enter"
+    return result
+
+
+def cmd_version(args, ctx):
+    label = "agent-swarm %s" % lib.SKILL_VERSION
+    data = {"version": label, "skill_version": lib.SKILL_VERSION}
+    return lib.Result("swarm.version", None, data, [label])
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def add_subcommands(subparsers, top):
+    import discover_project as discover_mod
+
+    home = lib.add_subcommand(subparsers, "home", "print the resolved home")
+    home.set_defaults(handler=cmd_home)
+    init = lib.add_subcommand(subparsers, "init", "create the swarm home")
+    init.set_defaults(handler=cmd_init)
+    doctor = lib.add_subcommand(subparsers, "doctor", "environment health checks")
+    doctor.set_defaults(handler=cmd_doctor)
+    enter = lib.add_subcommand(subparsers, "enter",
+                               "alias of discover_project.py enter")
+    discover_mod.add_enter_arguments(enter)
+    enter.set_defaults(handler=cmd_enter)
+    verify_share = lib.add_subcommand(
+        subparsers, "verify-share",
+        "cross-process self-test of the shared home (A16.1)")
+    verify_share.add_argument("--concurrency", type=int, default=4)
+    verify_share.set_defaults(handler=cmd_verify_share)
+    duplicates = lib.add_subcommand(
+        subparsers, "duplicates", "detect duplicate projects (A17.5)")
+    duplicates.add_argument("--threshold", type=float, default=0.9)
+    duplicates.set_defaults(handler=cmd_duplicates)
+    agents = lib.add_subcommand(subparsers, "agents",
+                                "agent roster + per-client capacity (A18.2)")
+    agents.set_defaults(handler=cmd_agents)
+    status = lib.add_subcommand(subparsers, "status", "board summary")
+    status.set_defaults(handler=cmd_status)
+    next_cmd = lib.add_subcommand(subparsers, "next",
+                                  "highest-scored claimable task (advisory)")
+    next_cmd.set_defaults(handler=cmd_next)
+    version = lib.add_subcommand(subparsers, "version", "print the version")
+    version.set_defaults(handler=cmd_version)
+
+
+def _handler(args, ctx):
+    handler = getattr(args, "handler", None)
+    if handler is None:
+        raise lib.SwarmError(
+            "USAGE",
+            "a subcommand is required: home|init|doctor|enter|verify-share|"
+            "duplicates|agents|status|next|version",
+            lib.EXIT_USAGE)
+    return handler(args, ctx)
+
+
+def main(argv=None):
+    return lib.run("swarm", __doc__, add_subcommands, _handler, argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

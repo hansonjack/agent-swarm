@@ -1,0 +1,30 @@
+{
+  "decision_id": "D-___",
+  "project_id": "P-goal-d2da9b021254",
+  "title": "Short decision title",
+  "status": "proposed",
+  "proposed_by": "A-dsh-demo",
+  "proposed_at": "2026-10-30T04:26:10Z",
+  "options": [
+    {
+      "option": "Option A",
+      "pros": ["..."],
+      "cons": ["..."],
+      "evidence": ["research/<task>-<slug>.md#section"]
+    },
+    {
+      "option": "Option B",
+      "pros": ["..."],
+      "cons": ["..."],
+      "evidence": []
+    }
+  ],
+  "decision": "",
+  "rationale": "",
+  "evidence": [],
+  "dissent": [],
+  "decided_by": null,
+  "decided_at": null,
+  "affected_tasks": [],
+  "version": 1
+}

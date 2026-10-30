@@ -1,0 +1,2564 @@
+"""agent-swarm shared library (Python standard library only, 3.9+).
+
+Import has no side effects. Add ``<skill>/scripts`` to ``sys.path`` and
+``import swarmlib``; every CLI in this directory does the same.
+
+Every piece of state lives under the resolved *swarm home*; nothing is kept in
+process-global variables. JSON is always UTF-8, 2-space indented, trailing
+newline. Errors surface as :class:`SwarmError` and map to the exit codes from
+CONTRACT section 7.1.
+
+Public API (stable; used by scripts/ and by tests/)
+==================================================
+Home and configuration
+    ``resolve_home(home=None) -> Path``
+        Resolution order (CONTRACT A14): explicit flag, ``AGENT_SWARM_HOME``,
+        ``~/.agent-swarm.json`` ``{"home": ...}``, ``<cwd>/.agent-swarm`` only
+        when it already exists, else ``~/.agent-swarm``. Never resolves inside
+        the skill directory. Returns an absolute :class:`pathlib.Path`.
+    ``resolve_home_detail(home=None) -> (Path, source, hint)``
+        Same resolution with ``source`` in ``flag|env|config|cwd|default`` and
+        a hint when an in-skill candidate was rejected.
+    ``resolve_home_with_source(home=None) -> (Path, source)``
+    ``ensure_home(home) -> Path``
+        Create ``home``, ``home/.lock`` and ``home/projects`` (idempotent).
+    ``require_home(home) -> Path``
+        Raise ``HOME_UNAVAILABLE`` (exit 4) when the home does not exist.
+    ``load_config(home) -> dict``
+        Deep-merge ``swarm.config.json`` over :data:`DEFAULT_CONFIG`, then
+        validate against ``config.schema.json``; raise ``SCHEMA_INVALID``
+        (exit 2) on a bad file.
+    ``DEFAULT_CONFIG``
+        The full defaults document from CONTRACT section 4.1.
+    ``config_get(config, "a.b.c", default=None)``
+        Dotted lookup helper.
+
+Paths (all return ``pathlib.Path``)
+    ``project_dir(home, project_id)``, ``project_json_path(pdir)``,
+    ``board_dir(pdir)``, ``task_path(pdir, task_id)``,
+    ``claim_path(pdir, task_id)``, ``claim_history_path(pdir, task_id, seq)``,
+    ``events_day_path(pdir, ts=None)``, ``pheromone_dir(pdir)``,
+    ``pheromone_path(pdir, signal_id)``, ``agent_path(pdir, agent_id)``,
+    ``decision_path(pdir, decision_id)``, ``delivery_path(pdir, delivery_id)``,
+    ``handoff_path(pdir, task_id, seq)``, ``artifacts_dir(pdir)``,
+    ``ensure_project_dirs(pdir) -> list[Path]``.
+
+Time
+    ``now_utc() -> datetime`` (aware UTC, microsecond 0)
+    ``ts_str(dt=None) -> "YYYY-MM-DDTHH:MM:SSZ"``
+    ``parse_ts(s) -> datetime`` (strict; raises ``ValueError``)
+    ``ts_add(ts, seconds) -> ts string``
+    ``ts_epoch(ts) -> float``, ``day_of(ts) -> "YYYY-MM-DD"``,
+    ``basic_ts(ts) -> "YYYYMMDDTHHMMSSZ"``.
+
+JSON and atomic writes
+    ``read_json(path) -> object`` (``NOT_FOUND`` exit 4 / ``SCHEMA_INVALID``)
+    ``write_json(path, doc)`` (temp file + ``os.replace`` + fsync)
+    ``write_json_versioned(path, doc, expected_version) -> doc``
+        CAS write: current ``version`` must equal ``expected_version`` else
+        ``VERSION_CONFLICT`` (exit 3); writes ``version = expected + 1`` and
+        refreshes ``updated_at`` only when the document has that key.
+    ``create_json_exclusive(path, doc) -> doc``
+        ``os.open(O_CREAT|O_EXCL|O_WRONLY)`` + fsync; raises
+        ``FileExistsError`` when the path is taken.
+
+Locking
+    ``lock(base_dir, name, timeout=None, stale_seconds=None)`` context manager
+        Directory mutex: atomic ``os.mkdir(<base>/.lock/<name>.lock)``, writes
+        ``owner.json``, exponential backoff with jitter, stale recovery by
+        rename, ``LOCK_TIMEOUT`` (exit 3) on timeout. Missing lock dir on
+        release is not an error. Locks are always released via ``finally``.
+
+Identifiers
+    ``slugify(name)``, ``new_project_id(name)``, ``next_numeric_id(names, prefix)``,
+    ``allocate_numbered(pdir, kind, build_doc) -> doc`` (caller holds the
+    project lock; kinds: ``task|delivery|decision|pheromone|handoff``),
+    ``next_claim_seq(pdir, task_id) -> int`` (caller holds the project lock),
+    ``maximum_numeric_id(pdir, kind) -> int``,
+    ``new_fencing_token(claim_seq) -> "<seq>-<8hex>"``,
+    ``handoff_seq_for_task(pdir, task_id) -> int``,
+    ``maximum_handoff_id(pdir) -> int``,
+    ``allocate_handoff(pdir, task_id, build_doc) -> (doc, seq, path)``,
+    ``normalize_client(client) -> str`` (unknown names map to ``other``).
+    Deterministic goal identity (CONTRACT A15.1):
+    ``normalize_goal(text)`` (NFKC/strip/lower/whitespace/trailing punctuation),
+    ``goal_key(text)`` (sha256(normalize_goal)[:16]),
+    ``derive_goal_name(text)`` (first non-empty line, <=80 chars),
+    ``deterministic_project_id(text)`` (``P-goal-<12hex>``).
+    Regex constants: ``PROJECT_ID_RE`` (6-16 hex suffix; legacy ids stay
+    valid), ``GOAL_KEY_RE``, ``TASK_ID_RE``, ``DELIVERY_ID_RE``,
+    ``DECISION_ID_RE``, ``HANDOFF_ID_RE``, ``SIGNAL_ID_RE``, ``EVENT_ID_RE``,
+    ``AGENT_ID_RE``, ``FENCING_TOKEN_RE``, ``TS_RE``.
+
+Schemas
+    ``load_schema(name) -> dict``
+        ``schemas/<name>.schema.json`` relative to the skill root; missing
+        schema raises ``INTERNAL`` (exit 6) with a clear message.
+    ``validate_doc(name, doc) -> list[str]``
+        JSON-Schema subset from CONTRACT section 9; ``[]`` means valid, each
+        entry is ``"<json path>: <message>"``.
+    ``validate_instance(schema, doc) -> list[str]`` lower-level entry point.
+    ``validate_pointer(name, "/definitions/goal", doc) -> list[str]``
+        Validate a sub-schema while resolving ``$ref`` against the full root
+        schema.
+
+Hashing / text
+    ``sha256_file(path)``, ``sha256_bytes(b)``, ``sha256_text(s)``,
+    ``normalize_text(s)``, ``tokens(s)``, ``text_similarity(a, b)``,
+    ``jaccard(a, b)``, ``keyword_overlap(a, b)``,
+    ``goal_match_score(goal_text, deliverables, project_doc) -> dict``,
+    ``task_similarity(a, b) -> float``, ``dedup_relation(candidate, new) -> str``.
+
+Pheromone and scoring
+    ``decay_strength(p0, lam, created_at, now=None) -> float``
+        ``clamp(p0 * exp(-lam * age_days), 0, 1)``.
+    ``signal_strength(signal, now=None) -> float``
+    ``compute_components(task, agent_doc, now=None) -> dict``
+    ``normalize_score(base, weights) -> float`` (``base / sum(weights)``)
+    ``pheromone_boost(task, signals, config, now=None) -> (float, list)``
+    ``score_task(task, agent_doc, project, config, signals=None, now=None) -> dict``
+    ``exploration_ratio(project, config, override=None) -> float``
+    ``is_exploration_candidate(task, components) -> bool``.
+
+Events
+    ``emit_event(pdir, project_id, agent_id, client, session_id, event_type,
+    summary, task_id=None, details=None, evidence=None, config=None) -> dict|None``
+        Validates and appends under the ``events`` lock (fsync). Applies
+        heartbeat dedupe (<60s) and the per-agent rate limit
+        (``BUDGET_EXCEEDED`` exit 5; exempt types always recorded).
+        Returns ``None`` when a duplicate heartbeat was suppressed.
+    ``append_event(pdir, event, config=None) -> dict|None``
+    ``iter_events(pdir, since_date=None) -> iterator`` (oldest first),
+    ``read_event_files(pdir) -> [(path, lineno, text)]``,
+    ``last_event_for_agent(pdir, agent_id) -> dict|None``,
+    ``count_agent_events_since(pdir, agent_id, seconds) -> int``.
+
+Agents and project helpers
+    ``load_project(home, project_id, validate=False) -> dict``
+    ``read_task(pdir, task_id) -> dict``, ``all_tasks(pdir) -> list``
+    ``all_deliveries``, ``all_agents``, ``all_decisions``, ``all_handoffs``,
+    ``all_pheromone_signals``, ``live_claims``, ``project_summary(pdir)``,
+    ``read_agent(pdir, agent_id) -> dict|None``,
+    ``ensure_agent(pdir, project_id, agent_id, client, capabilities=None,
+    name=None, session_id="", max_concurrency=None) -> (dict, bool)``,
+    ``update_agent(pdir, agent_id, patch_fn) -> dict``,
+    ``update_agent_tasks(pdir, agent_id, add=None, remove=None) -> dict|None``,
+    ``task_deps_satisfied(pdir, task, tasks_by_id=None) -> (bool, list)``,
+    ``find_dependency_cycles(deps_by_id) -> list``,
+    ``claim_ref(claim) -> dict``, ``archive_claim(pdir, claim, status) -> dict``,
+    ``claim_is_expired(claim, now=None) -> bool``,
+    ``resolve_artifact_path(pdir, rel_path) -> Path`` (rejects escapes).
+
+Errors and CLI
+    ``SwarmError(code, message, exit_code=2, details=None)``
+    ``add_common_args(parser, suppressed=False)``, ``make_parser(prog, desc)``,
+    ``Ctx(args, script)``, ``Result(command, project_id, data, lines)``,
+    ``run(script, description, add_subcommands, handler, argv=None)``
+        Parses, invokes ``handler(args, ctx) -> Result``, prints exactly one
+        JSON envelope (CONTRACT 7.1) or human lines, and returns the exit code.
+    Exit-code constants: ``EXIT_OK=0``, ``EXIT_USAGE=2``, ``EXIT_CONFLICT=3``,
+    ``EXIT_NOT_FOUND=4``, ``EXIT_POLICY=5``, ``EXIT_INTERNAL=6``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import datetime
+import difflib
+import hashlib
+import json
+import math
+import os
+import pathlib
+import random
+import re
+import secrets
+import shutil
+import socket
+import sys
+import time
+import traceback
+import unicodedata
+
+# --------------------------------------------------------------------------- #
+# Constants
+# --------------------------------------------------------------------------- #
+
+SKILL_VERSION = "1.0.0"
+SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = SKILL_ROOT / "scripts"
+SCHEMAS_DIR = SKILL_ROOT / "schemas"
+TEMPLATES_DIR = SKILL_ROOT / "templates"
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_CONFLICT = 3
+EXIT_NOT_FOUND = 4
+EXIT_POLICY = 5
+EXIT_INTERNAL = 6
+
+TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+PROJECT_ID_RE = re.compile(r"^P-[a-z0-9][a-z0-9-]{0,39}-[0-9a-f]{6,16}$")
+GOAL_KEY_RE = re.compile(r"^[0-9a-f]{16}$")
+TRAILING_GOAL_PUNCT = "。．.,;；:：!?！？、)]}】》\"'`"
+TASK_ID_RE = re.compile(r"^T-[0-9]{3,}$")
+DELIVERY_ID_RE = re.compile(r"^DL-[0-9]{3,}$")
+DECISION_ID_RE = re.compile(r"^D-[0-9]{3,}$")
+HANDOFF_ID_RE = re.compile(r"^H-[0-9]{3,}$")
+SIGNAL_ID_RE = re.compile(r"^PH-[0-9]{3,}$")
+EVENT_ID_RE = re.compile(r"^E-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$")
+AGENT_ID_RE = re.compile(r"^A-[a-z0-9][a-z0-9-]{1,59}$")
+FENCING_TOKEN_RE = re.compile(r"^[0-9]+-[0-9a-f]{8}$")
+DEP_ID_RE = re.compile(r"^T-[0-9]{3,}$")
+
+PROJECT_STATUSES = ["active", "paused", "completed", "archived"]
+PROJECT_PHASES = ["discovery", "design", "implementation", "integration"]
+TASK_STATUSES = [
+    "proposed", "ready", "claimed", "in_progress", "review", "completed",
+    "blocked", "failed", "cancelled", "superseded", "needs_approval",
+]
+TASK_TYPES = [
+    "research", "design", "implementation", "testing", "integration",
+    "verification", "documentation", "operations",
+]
+RISK_LEVELS = ["low", "medium", "high"]
+CLAIM_STATUSES = ["active", "released", "expired", "taken_over", "completed"]
+CLIENTS = [
+    "dsh", "zcode", "workbuddy", "qwen", "claude-code", "codex", "doubao", "other",
+]
+CAPABILITIES = [
+    "research", "design", "implementation", "testing", "integration",
+    "verification", "documentation", "operations",
+]
+EVENT_TYPES = [
+    "project.created", "project.linked", "project.updated", "project.phase_changed",
+    "project.completed",
+    "agent.joined", "agent.heartbeat", "agent.left",
+    "task.created", "task.updated", "task.claimed", "task.renewed", "task.released",
+    "task.taken_over", "task.progress", "task.blocked", "task.unblocked",
+    "task.completed", "task.failed", "task.cancelled", "task.superseded",
+    "task.approved", "task.rejected",
+    "research.published", "decision.recorded", "handoff.created",
+    "delivery.submitted", "delivery.verified", "delivery.rejected",
+    "pheromone.adjusted", "budget.warning", "budget.exceeded", "error.reported",
+]
+PHEROMONE_KINDS = [
+    "success_path", "failure_path", "knowledge_reuse", "collaboration_need",
+    "congestion", "verified_constraint",
+]
+EVENT_RATE_EXEMPT = {
+    "task.completed", "task.failed", "delivery.verified", "error.reported",
+}
+TERMINAL_TASK_STATUSES = {"completed", "cancelled", "superseded"}
+CLAIM_BEARING_STATUSES = {"claimed", "in_progress", "review"}
+CLAIM_NULL_STATUSES = {
+    "proposed", "ready", "blocked", "failed", "needs_approval", "completed",
+    "cancelled", "superseded",
+}
+LOCK_TIMEOUT_SECONDS = 30.0
+STALE_LOCK_SECONDS = 120.0
+
+DEFAULT_CONFIG = {
+    "version": 1,
+    "defaults": {
+        "lease_seconds": 1800,
+        "claim_renew_seconds": 300,
+        "enter_poll_interval_seconds": 5,
+        "plan_lease_seconds": 900,
+        "lock_timeout_seconds": 30,
+        "stale_lock_seconds": 120,
+        "max_open_tasks": 60,
+        "max_task_depth": 4,
+        "max_events_per_minute": 40,
+        "max_agents_per_client": 4,
+        "agent_stale_seconds": 900,
+        "max_tasks_per_agent_session": 12,
+        "dedup_similarity_threshold": 0.6,
+        "goal_similarity_threshold": 0.92,
+        "score_weights": {
+            "capability": 0.30, "priority": 0.20, "urgency": 0.15,
+            "benefit": 0.20, "cost": 0.10, "load": 0.05,
+        },
+    },
+    "pheromone": {
+        "max_boost": 0.15,
+        "prune_below_strength": 0.05,
+        "prune_older_than_days": 30,
+        "decay_lambda_by_kind": {
+            "success_path": 0.01, "failure_path": 0.02, "knowledge_reuse": 0.005,
+            "collaboration_need": 0.05, "congestion": 0.2, "verified_constraint": 0.0002,
+        },
+    },
+    "exploration": {
+        "phase_ratios": {
+            "discovery": 0.7, "design": 0.5, "implementation": 0.25,
+            "integration": 0.15,
+        },
+        "pool_size": 5,
+    },
+    "budget": {"max_total_tasks": 500},
+}
+
+PROJECT_DIRS = [
+    "board/tasks", "board/claims/history", "board/events", "board/pheromone",
+    "board/pheromone/archive", "agents", "research", "decisions", "handoffs",
+    "artifacts", "tests", "delivery", ".lock",
+]
+
+STOPWORDS = {
+    "that", "this", "with", "from", "have", "will", "your", "yours", "their",
+    "there", "these", "those", "which", "while", "when", "where", "what",
+    "into", "over", "under", "about", "after", "before", "between", "through",
+    "should", "could", "would", "must", "need", "needs", "make", "made",
+    "then", "than", "them", "they", "also", "each", "every", "some", "such",
+    "only", "other", "same", "more", "most", "very", "just", "like", "well",
+    "task", "tasks", "work", "done", "use", "used", "using", "agent", "agents",
+    "swarm", "project",
+}
+
+MUTABLE_TASK_FIELDS = [
+    "title", "objective", "inputs", "outputs", "dependencies",
+    "acceptance_criteria", "required_capabilities", "priority",
+    "estimated_cost", "risk_level", "type", "parent_task_id", "deadline",
+    "benefit", "tags", "notes",
+]
+
+_PREFIX_KIND = {
+    "task": ("T", 3),
+    "delivery": ("DL", 3),
+    "decision": ("D", 3),
+    "pheromone": ("PH", 3),
+    "handoff": ("H", 3),
+}
+
+
+# --------------------------------------------------------------------------- #
+# Errors
+# --------------------------------------------------------------------------- #
+
+class SwarmError(Exception):
+    """A deterministic, contract-mapped failure.
+
+    ``code`` is the machine error code (SCHEMA_INVALID, CLAIM_TAKEN, ...),
+    ``exit_code`` is one of EXIT_USAGE/EXIT_CONFLICT/EXIT_NOT_FOUND/
+    EXIT_POLICY/EXIT_INTERNAL, ``details`` is a JSON-serialisable dict.
+    """
+
+    def __init__(self, code, message, exit_code=EXIT_USAGE, details=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.exit_code = int(exit_code)
+        self.details = details or {}
+
+    def to_dict(self):
+        return {"code": self.code, "message": self.message, "details": self.details}
+
+
+# --------------------------------------------------------------------------- #
+# Time helpers
+# --------------------------------------------------------------------------- #
+
+def now_utc():
+    """Current UTC time with microseconds removed (contract precision)."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+
+
+def ts_str(dt=None):
+    """Format an aware datetime (default: now) as ``YYYY-MM-DDTHH:MM:SSZ``."""
+    if dt is None:
+        dt = now_utc()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc).strftime(TS_FORMAT)
+
+
+def parse_ts(value):
+    """Strictly parse a contract timestamp; raise ``ValueError`` otherwise."""
+    if not isinstance(value, str) or not TS_RE.match(value):
+        raise ValueError("timestamp must match YYYY-MM-DDTHH:MM:SSZ: %r" % (value,))
+    return datetime.datetime.strptime(value, TS_FORMAT).replace(
+        tzinfo=datetime.timezone.utc)
+
+
+def ts_add(ts, seconds):
+    """Return ``ts`` moved forward by integer ``seconds`` (may be negative)."""
+    return ts_str(parse_ts(ts) + datetime.timedelta(seconds=int(seconds)))
+
+
+def ts_epoch(ts):
+    """Unix timestamp for a contract timestamp."""
+    return parse_ts(ts).timestamp()
+
+
+def day_of(ts):
+    """UTC date shard (``YYYY-MM-DD``) for a timestamp."""
+    return parse_ts(ts).strftime("%Y-%m-%d")
+
+
+def basic_ts(ts=None):
+    """Compact UTC timestamp used inside event ids."""
+    if ts is None:
+        return now_utc().strftime("%Y%m%dT%H%M%SZ")
+    return parse_ts(ts).strftime("%Y%m%dT%H%M%SZ")
+
+
+def hours_since(ts, now=None):
+    now = now or now_utc()
+    return (now - parse_ts(ts)).total_seconds() / 3600.0
+
+
+def age_days(ts, now=None):
+    now = now or now_utc()
+    return max(0.0, (now - parse_ts(ts)).total_seconds()) / 86400.0
+
+
+# --------------------------------------------------------------------------- #
+# JSON helpers and atomic writes
+# --------------------------------------------------------------------------- #
+
+def json_text(doc):
+    return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+
+
+def json_compact(doc):
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+
+
+def _read_text_with_retry(path):
+    """Read UTF-8 text, retrying transient Windows sharing violations."""
+    last_error = None
+    for attempt in range(25):
+        try:
+            return path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            last_error = exc
+            winerror = getattr(exc, "winerror", None)
+            transient = isinstance(exc, PermissionError) or winerror in (5, 32)
+            if not transient:
+                raise
+            time.sleep(0.005 * (attempt + 1) + random.uniform(0.0, 0.003))
+    raise last_error
+
+
+def read_json(path):
+    """Read a UTF-8 JSON document; NOT_FOUND (4) / SCHEMA_INVALID (2).
+
+    A UTF-8 BOM is tolerated on input (Windows editors add one); files written
+    by this library never contain a BOM. Transient Windows sharing violations
+    from concurrent atomic replaces are retried.
+    """
+    path = pathlib.Path(path)
+    try:
+        text = _read_text_with_retry(path)
+    except FileNotFoundError:
+        raise SwarmError("NOT_FOUND", "file not found: %s" % path,
+                         EXIT_NOT_FOUND, {"path": str(path)})
+    except OSError as exc:
+        raise SwarmError("INTERNAL", "cannot read %s: %s" % (path, exc),
+                         EXIT_INTERNAL, {"path": str(path)})
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SwarmError("SCHEMA_INVALID",
+                         "invalid JSON in %s: %s" % (path, exc),
+                         EXIT_USAGE, {"path": str(path)})
+
+
+def _replace_with_retry(tmp, path):
+    last_error = None
+    for attempt in range(25):
+        try:
+            os.replace(str(tmp), str(path))
+            return
+        except OSError as exc:
+            last_error = exc
+            winerror = getattr(exc, "winerror", None)
+            if not (isinstance(exc, PermissionError) or winerror in (5, 32)):
+                raise
+            time.sleep(0.005 * (attempt + 1) + random.uniform(0.0, 0.003))
+    raise last_error
+
+
+def _atomic_write_text(path, text):
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / (".%s.tmp.%d.%s" % (path.name, os.getpid(),
+                                            secrets.token_hex(4)))
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def write_json(path, doc):
+    """Atomically write a JSON document (temp file in the same dir + replace)."""
+    _atomic_write_text(path, json_text(doc))
+    return doc
+
+
+def write_json_versioned(path, doc, expected_version):
+    """CAS write. See module docstring; returns the written document."""
+    path = pathlib.Path(path)
+    current = read_json(path)
+    actual = current.get("version")
+    if actual != expected_version:
+        raise SwarmError(
+            "VERSION_CONFLICT",
+            "version conflict on %s: expected %s, found %s"
+            % (path.name, expected_version, actual),
+            EXIT_CONFLICT,
+            {"path": str(path), "expected": expected_version, "actual": actual})
+    new_doc = copy.deepcopy(doc)
+    new_doc["version"] = int(expected_version) + 1
+    if "updated_at" in new_doc:
+        new_doc["updated_at"] = ts_str()
+    write_json(path, new_doc)
+    return new_doc
+
+
+def create_json_exclusive(path, doc):
+    """Create a JSON file with O_CREAT|O_EXCL; raises FileExistsError if taken."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json_text(doc)).encode("utf-8")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(str(path), flags, 0o644)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(str(path))
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+    return doc
+
+
+# --------------------------------------------------------------------------- #
+# Directory mutex
+# --------------------------------------------------------------------------- #
+
+@contextlib.contextmanager
+def lock(base_dir, name, timeout=None, stale_seconds=None):
+    """Directory mutex under ``<base_dir>/.lock/<name>.lock``.
+
+    Atomic ``os.mkdir`` acquisition, owner.json metadata, exponential backoff
+    with jitter, stale recovery by rename, LOCK_TIMEOUT (exit 3). Always
+    released in a ``finally`` block. Missing lock dir on release is fine.
+    """
+    base = pathlib.Path(base_dir)
+    lock_root = base / ".lock"
+    lock_root.mkdir(parents=True, exist_ok=True)
+    path = lock_root / (name + ".lock")
+    timeout = LOCK_TIMEOUT_SECONDS if timeout is None else float(timeout)
+    stale = STALE_LOCK_SECONDS if stale_seconds is None else float(stale_seconds)
+    deadline = time.monotonic() + timeout
+    attempt = 0
+    acquired = False
+    while not acquired:
+        try:
+            os.mkdir(str(path))
+            acquired = True
+        except FileExistsError:
+            try:
+                mtime = path.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if (time.time() - mtime) > stale:
+                stale_name = lock_root / ("%s.lock.stale.%x" % (name, int(time.time())))
+                try:
+                    os.rename(str(path), str(stale_name))
+                    shutil.rmtree(str(stale_name), ignore_errors=True)
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                raise SwarmError(
+                    "LOCK_TIMEOUT",
+                    "could not acquire '%s' lock within %ss" % (name, timeout),
+                    EXIT_CONFLICT, {"lock": name, "timeout_seconds": timeout})
+            delay = min(0.4, 0.05 * (2 ** attempt))
+            attempt += 1
+            time.sleep(delay + random.uniform(0.0, 0.02))
+        except OSError as exc:
+            raise SwarmError("LOCK_TIMEOUT",
+                             "cannot create lock '%s': %s" % (name, exc),
+                             EXIT_CONFLICT, {"lock": name})
+    try:
+        owner = {
+            "pid": os.getpid(),
+            "host": socket.gethostname(),
+            "agent_id": os.environ.get("AGENT_SWARM_AGENT", ""),
+            "acquired_at": ts_str(),
+        }
+        try:
+            (path / "owner.json").write_text(json_compact(owner), encoding="utf-8")
+        except OSError:
+            pass
+        yield path
+    finally:
+        if acquired:
+            try:
+                (path / "owner.json").unlink()
+            except OSError:
+                pass
+            try:
+                os.rmdir(str(path))
+            except OSError:
+                pass
+
+
+# --------------------------------------------------------------------------- #
+# Home and config
+# --------------------------------------------------------------------------- #
+
+def normalize_home_path(value):
+    """Absolute home path for local drives, UNC paths and relative input.
+
+    CONTRACT A16.1: ``\\\\server\\share\\dir`` and ``//server/share/dir`` are
+    accepted; no symlink resolution is performed (a share mount is not a local
+    canonical path, and resolving it would touch the network).
+    """
+    text = os.path.expanduser(str(value).strip())
+    return pathlib.Path(os.path.abspath(text))
+
+
+def _path_key(value):
+    """Case/format-insensitive absolute key used ONLY for local containment checks."""
+    return os.path.normcase(os.path.abspath(os.path.normpath(str(value))))
+
+
+def _inside_skill_root(path):
+    target = _path_key(path)
+    root = _path_key(SKILL_ROOT)
+    return target == root or target.startswith(root + os.sep)
+
+
+def resolve_home(home=None):
+    """Resolve the swarm home and return the absolute :class:`pathlib.Path`.
+
+    Resolution order (CONTRACT A14/A16.1): explicit flag, ``AGENT_SWARM_HOME``,
+    ``~/.agent-swarm.json`` ``{"home": ...}``, ``<cwd>/.agent-swarm`` only when
+    that directory already exists, else ``~/.agent-swarm``. A home is never
+    resolved inside the skill directory. UNC and mounted-share paths are
+    accepted unchanged (no drive-letter assumption, no symlink resolution).
+    """
+    return resolve_home_detail(home)[0]
+
+
+def resolve_home_detail(home=None):
+    """Resolve the home; returns ``(absolute Path, source, hint)``.
+
+    ``source`` is one of ``flag|env|config|cwd|default`` (CONTRACT A14).
+    ``hint`` is a human-readable warning when a candidate inside the skill
+    directory was rejected (empty string otherwise).
+    """
+    hint = ""
+    source = "default"
+    if home:
+        path = normalize_home_path(home)
+        source = "flag"
+    else:
+        env = os.environ.get("AGENT_SWARM_HOME")
+        if env:
+            path = normalize_home_path(env)
+            source = "env"
+        else:
+            cfg_path = pathlib.Path.home() / ".agent-swarm.json"
+            if cfg_path.is_file():
+                try:
+                    doc = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError) as exc:
+                    raise SwarmError(
+                        "HOME_UNAVAILABLE",
+                        "cannot read %s: %s" % (cfg_path, exc),
+                        EXIT_NOT_FOUND, {"path": str(cfg_path)})
+                if isinstance(doc, dict) and doc.get("home"):
+                    path = normalize_home_path(doc["home"])
+                    source = "config"
+                else:
+                    raise SwarmError(
+                        "HOME_UNAVAILABLE",
+                        "%s must be a JSON object with a non-empty 'home' field"
+                        % cfg_path,
+                        EXIT_NOT_FOUND, {"path": str(cfg_path)})
+            else:
+                cwd_candidate = normalize_home_path(
+                    pathlib.Path.cwd() / ".agent-swarm")
+                if cwd_candidate.is_dir():
+                    path = cwd_candidate
+                    source = "cwd"
+                else:
+                    path = normalize_home_path(
+                        pathlib.Path.home() / ".agent-swarm")
+                    source = "default"
+    if _inside_skill_root(path):
+        fallback = normalize_home_path(pathlib.Path.home() / ".agent-swarm")
+        hint = ("swarm home %s is inside the skill directory %s; using %s "
+                "instead (pass --home or set AGENT_SWARM_HOME)"
+                % (path, SKILL_ROOT, fallback))
+        path = fallback
+        source = "default"
+    return path, source, hint
+
+
+def resolve_home_with_source(home=None):
+    """Like :func:`resolve_home` but returns ``(absolute Path, source)``."""
+    path, source, _hint = resolve_home_detail(home)
+    return path, source
+
+
+def ensure_home(home):
+    home = pathlib.Path(home)
+    (home / ".lock").mkdir(parents=True, exist_ok=True)
+    (home / "projects").mkdir(parents=True, exist_ok=True)
+    return home
+
+
+def require_home(home):
+    home = pathlib.Path(home)
+    if not home.is_dir():
+        raise SwarmError(
+            "HOME_UNAVAILABLE",
+            "swarm home does not exist: %s (fix: python scripts/init_swarm.py "
+            "init --home %s)" % (home, home),
+            EXIT_NOT_FOUND, {"home": str(home)})
+    return home
+
+
+def deep_merge(base, override):
+    """Recursively merge ``override`` into a copy of ``base``."""
+    if not isinstance(override, dict):
+        return copy.deepcopy(override)
+    out = copy.deepcopy(base) if isinstance(base, dict) else {}
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def config_get(config, dotted, default=None):
+    node = config
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return default
+        node = node[part]
+    return node
+
+
+def load_config(home):
+    """Load + validate the home config (defaults deep-merged underneath)."""
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    path = pathlib.Path(home) / "swarm.config.json"
+    if path.is_file():
+        doc = read_json(path)
+        if not isinstance(doc, dict):
+            raise SwarmError("SCHEMA_INVALID",
+                             "%s must contain a JSON object" % path,
+                             EXIT_USAGE, {"path": str(path)})
+        cfg = deep_merge(cfg, doc)
+    errors = validate_doc("config", cfg)
+    if errors:
+        raise SwarmError(
+            "SCHEMA_INVALID",
+            "swarm.config.json is invalid: %s" % "; ".join(errors[:5]),
+            EXIT_USAGE, {"errors": errors, "path": str(path)})
+    return cfg
+
+
+def lock_timeout_of(config):
+    try:
+        return float(config_get(config, "defaults.lock_timeout_seconds",
+                                LOCK_TIMEOUT_SECONDS))
+    except (TypeError, ValueError):
+        return LOCK_TIMEOUT_SECONDS
+
+
+def stale_lock_of(config):
+    try:
+        return float(config_get(config, "defaults.stale_lock_seconds",
+                                STALE_LOCK_SECONDS))
+    except (TypeError, ValueError):
+        return STALE_LOCK_SECONDS
+
+
+# --------------------------------------------------------------------------- #
+# Project paths
+# --------------------------------------------------------------------------- #
+
+def project_dir(home, project_id):
+    return pathlib.Path(home) / "projects" / project_id
+
+
+def project_json_path(pdir):
+    return pathlib.Path(pdir) / "PROJECT.json"
+
+
+def board_dir(pdir):
+    return pathlib.Path(pdir) / "board"
+
+
+def task_path(pdir, task_id):
+    return pathlib.Path(pdir) / "board" / "tasks" / (task_id + ".json")
+
+
+def claim_path(pdir, task_id):
+    return pathlib.Path(pdir) / "board" / "claims" / (task_id + ".json")
+
+
+def claim_history_path(pdir, task_id, claim_seq):
+    return pathlib.Path(pdir) / "board" / "claims" / "history" / (
+        "%s.%d.json" % (task_id, int(claim_seq)))
+
+
+def events_day_path(pdir, ts=None):
+    ts = ts or ts_str()
+    return pathlib.Path(pdir) / "board" / "events" / (day_of(ts) + ".jsonl")
+
+
+def pheromone_dir(pdir):
+    return pathlib.Path(pdir) / "board" / "pheromone"
+
+
+def pheromone_path(pdir, signal_id):
+    return pheromone_dir(pdir) / (signal_id + ".json")
+
+
+def agent_path(pdir, agent_id):
+    return pathlib.Path(pdir) / "agents" / (agent_id + ".json")
+
+
+def decision_path(pdir, decision_id):
+    return pathlib.Path(pdir) / "decisions" / (decision_id + ".json")
+
+
+def delivery_path(pdir, delivery_id):
+    return pathlib.Path(pdir) / "delivery" / (delivery_id + ".json")
+
+
+def handoff_path(pdir, task_id, seq):
+    return pathlib.Path(pdir) / "handoffs" / ("%s.%03d.json" % (task_id, int(seq)))
+
+
+def artifacts_dir(pdir):
+    return pathlib.Path(pdir) / "artifacts"
+
+
+def ensure_project_dirs(pdir):
+    created = []
+    pdir = pathlib.Path(pdir)
+    for rel in PROJECT_DIRS:
+        target = pdir / rel
+        target.mkdir(parents=True, exist_ok=True)
+        created.append(target)
+    return created
+
+
+# --------------------------------------------------------------------------- #
+# Identifiers
+# --------------------------------------------------------------------------- #
+
+def slugify(name, fallback="project"):
+    value = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
+    return value[:40] or fallback
+
+
+def new_project_id(name):
+    return "P-%s-%s" % (slugify(name), secrets.token_hex(3))
+
+
+def next_numeric_id(names, prefix):
+    """``max(existing)+1`` for ids like ``PREFIX-007``."""
+    pattern = re.compile(r"^" + re.escape(prefix) + r"-(\d+)")
+    best = 0
+    for name in names:
+        match = pattern.match(pathlib.Path(str(name)).name)
+        if match:
+            best = max(best, int(match.group(1)))
+    return best + 1
+
+
+def _numeric_prefix(kind):
+    try:
+        return _PREFIX_KIND[kind]
+    except KeyError:
+        raise SwarmError("INTERNAL", "unknown numbered id kind: %r" % kind,
+                         EXIT_INTERNAL)
+
+
+def maximum_numeric_id(pdir, kind):
+    pdir = pathlib.Path(pdir)
+    prefix, _ = _numeric_prefix(kind)
+    if kind == "task":
+        directory, pattern = pdir / "board" / "tasks", "T-*.json"
+    elif kind == "delivery":
+        directory, pattern = pdir / "delivery", "DL-*.json"
+    elif kind == "decision":
+        directory, pattern = pdir / "decisions", "D-*.json"
+    elif kind == "pheromone":
+        directory, pattern = pheromone_dir(pdir), "PH-*.json"
+    elif kind == "handoff":
+        directory, pattern = pdir / "handoffs", "*.json"
+    else:  # pragma: no cover - guarded by _numeric_prefix
+        return 0
+    if not directory.is_dir():
+        return 0
+    names = [p.name for p in directory.glob(pattern) if p.is_file()]
+    if kind == "handoff":
+        best = 0
+        for name in names:
+            stem = name[:-5] if name.endswith(".json") else name
+            tail = stem.rsplit(".", 1)[-1]
+            if tail.isdigit():
+                best = max(best, int(tail))
+        return best
+    return max(0, next_numeric_id(names, prefix) - 1)
+
+
+def allocate_numbered(pdir, kind, build_doc, path_fn=None):
+    """Allocate ``kind`` numeric id and create the file with O_EXCL.
+
+    The caller MUST hold the project lock. ``build_doc(id_string)`` returns the
+    document; ``path_fn(id_string, doc)`` returns the target path (defaults to
+    the standard path for the kind). Retries up to 20 times on a race.
+    """
+    prefix, digits = _numeric_prefix(kind)
+    if path_fn is None:
+        def path_fn(id_string, doc):
+            if kind == "task":
+                return task_path(pdir, id_string)
+            if kind == "delivery":
+                return delivery_path(pdir, id_string)
+            if kind == "decision":
+                return decision_path(pdir, id_string)
+            if kind == "pheromone":
+                return pheromone_path(pdir, id_string)
+            raise SwarmError("INTERNAL", "path_fn required for kind %s" % kind,
+                             EXIT_INTERNAL)
+    for _ in range(20):
+        number = maximum_numeric_id(pdir, kind) + 1
+        id_string = "%s-%0*d" % (prefix, digits, number)
+        doc = build_doc(id_string)
+        try:
+            create_json_exclusive(path_fn(id_string, doc), doc)
+            return doc
+        except FileExistsError:
+            continue
+    raise SwarmError("INTERNAL",
+                     "could not allocate a %s id after 20 attempts" % kind,
+                     EXIT_INTERNAL)
+
+
+def next_claim_seq(pdir, task_id):
+    """Next claim_seq for a task (max of history + live) + 1. Project lock held."""
+    history_dir = pathlib.Path(pdir) / "board" / "claims" / "history"
+    best = 0
+    if history_dir.is_dir():
+        pattern = re.compile(r"^" + re.escape(task_id) + r"\.(\d+)\.json$")
+        for entry in history_dir.iterdir():
+            match = pattern.match(entry.name)
+            if match:
+                best = max(best, int(match.group(1)))
+    live = claim_path(pdir, task_id)
+    if live.is_file():
+        try:
+            best = max(best, int(read_json(live).get("claim_seq") or 0))
+        except Exception:
+            pass
+    return best + 1
+
+
+def event_id(ts=None):
+    ts = ts or ts_str()
+    return "E-%s-%s" % (basic_ts(ts), secrets.token_hex(2))
+
+
+def new_fencing_token(claim_seq):
+    """Fencing token for a claim: ``<claim_seq>-<8hex>`` (CONTRACT section 3)."""
+    return "%d-%s" % (int(claim_seq), secrets.token_hex(4))
+
+
+def handoff_seq_for_task(pdir, task_id):
+    """Next per-task handoff_seq (A7) = max existing seq for that task + 1."""
+    directory = pathlib.Path(pdir) / "handoffs"
+    best = 0
+    if directory.is_dir():
+        pattern = re.compile(r"^" + re.escape(task_id) + r"\.(\d+)\.json$")
+        for entry in directory.iterdir():
+            match = pattern.match(entry.name)
+            if match:
+                best = max(best, int(match.group(1)))
+    return best + 1
+
+
+def maximum_handoff_id(pdir):
+    """Largest numeric part of all handoff ids (project-wide, A7)."""
+    best = 0
+    for doc in all_handoffs(pdir):
+        value = doc.get("handoff_id") or ""
+        match = re.match(r"^H-(\d+)$", value)
+        if match:
+            best = max(best, int(match.group(1)))
+    return best
+
+
+def allocate_handoff(pdir, task_id, build_doc):
+    """Allocate a project-wide H-### id and a per-task seq file with O_EXCL.
+
+    The caller MUST hold the project lock. ``build_doc(handoff_id, seq)``
+    returns the document. Returns ``(doc, seq, path)``.
+    """
+    for _ in range(20):
+        number = maximum_handoff_id(pdir) + 1
+        seq = handoff_seq_for_task(pdir, task_id)
+        handoff_id = "H-%03d" % number
+        doc = build_doc(handoff_id, seq)
+        path = handoff_path(pdir, task_id, seq)
+        try:
+            create_json_exclusive(path, doc)
+            return doc, seq, path
+        except FileExistsError:
+            continue
+    raise SwarmError("INTERNAL",
+                     "could not allocate a handoff id after 20 attempts",
+                     EXIT_INTERNAL)
+
+
+# --------------------------------------------------------------------------- #
+# JSON Schema subset validator (CONTRACT section 9)
+# --------------------------------------------------------------------------- #
+
+def load_schema(name):
+    """Load ``schemas/<name>.schema.json``; missing schema -> INTERNAL (exit 6)."""
+    clean = str(name)
+    if clean.endswith(".schema.json"):
+        clean = clean[: -len(".schema.json")]
+    elif clean.endswith(".json"):
+        clean = clean[: -len(".json")]
+    path = SCHEMAS_DIR / (clean + ".schema.json")
+    if not path.is_file():
+        raise SwarmError(
+            "INTERNAL",
+            "schema file missing: %s (the skill package is incomplete; schemas/ "
+            "must contain %s.schema.json)" % (path, clean),
+            EXIT_INTERNAL, {"schema": clean, "path": str(path)})
+    return read_json(path)
+
+
+def _json_type_name(value):
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def _matches_type(value, expected):
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    return True
+
+
+def _resolve_ref(schema, ref):
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        raise SwarmError("INTERNAL",
+                         "unsupported $ref (only local #/... refs): %r" % (ref,),
+                         EXIT_INTERNAL)
+    node = schema
+    for part in ref[2:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            raise SwarmError("INTERNAL",
+                             "unresolvable $ref: %s" % ref, EXIT_INTERNAL)
+        node = node[part]
+    return node
+
+
+def _is_datetime(value):
+    if not isinstance(value, str) or not TS_RE.match(value):
+        return False
+    try:
+        parse_ts(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_schema(schema, value, path, root):
+    if not isinstance(schema, dict):
+        return []
+    errors = []
+    ref = schema.get("$ref")
+    if ref:
+        errors.extend(_validate_schema(_resolve_ref(root, ref), value, path, root))
+
+    expected = schema.get("type")
+    if expected is not None:
+        types = expected if isinstance(expected, list) else [expected]
+        if not any(_matches_type(value, item) for item in types):
+            errors.append("%s: expected type %s, got %s"
+                          % (path, "/".join(types), _json_type_name(value)))
+            return errors
+
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append("%s: value %r is not one of %r"
+                      % (path, value, schema["enum"]))
+    if "const" in schema and value != schema["const"]:
+        errors.append("%s: value %r is not const %r"
+                      % (path, value, schema["const"]))
+
+    if "allOf" in schema:
+        for item in schema["allOf"] or []:
+            errors.extend(_validate_schema(item, value, path, root))
+    if "anyOf" in schema:
+        subs = schema["anyOf"] or []
+        if subs and not any(not _validate_schema(item, value, path, root)
+                            for item in subs):
+            errors.append("%s: does not match any of the anyOf schemas" % path)
+    if "oneOf" in schema:
+        subs = schema["oneOf"] or []
+        matches = sum(1 for item in subs
+                      if not _validate_schema(item, value, path, root))
+        if matches != 1:
+            errors.append("%s: oneOf matched %d schemas, expected exactly 1"
+                          % (path, matches))
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            errors.append("%s: %r < minimum %r" % (path, value, schema["minimum"]))
+        if "maximum" in schema and value > schema["maximum"]:
+            errors.append("%s: %r > maximum %r" % (path, value, schema["maximum"]))
+        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+            errors.append("%s: %r <= exclusiveMinimum %r"
+                          % (path, value, schema["exclusiveMinimum"]))
+        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+            errors.append("%s: %r >= exclusiveMaximum %r"
+                          % (path, value, schema["exclusiveMaximum"]))
+
+    if isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            errors.append("%s: string shorter than minLength %r"
+                          % (path, schema["minLength"]))
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errors.append("%s: string longer than maxLength %r"
+                          % (path, schema["maxLength"]))
+        pattern = schema.get("pattern")
+        if pattern is not None:
+            try:
+                if re.search(pattern, value) is None:
+                    errors.append("%s: string does not match pattern %r"
+                                  % (path, pattern))
+            except re.error as exc:
+                errors.append("%s: schema pattern %r is invalid: %s"
+                              % (path, pattern, exc))
+        if schema.get("format") == "date-time" and not _is_datetime(value):
+            errors.append("%s: expected RFC3339 UTC date-time, got %r"
+                          % (path, value))
+
+    if isinstance(value, list):
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            errors.append("%s: fewer than minItems %r"
+                          % (path, schema["minItems"]))
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errors.append("%s: more than maxItems %r"
+                          % (path, schema["maxItems"]))
+        if schema.get("uniqueItems"):
+            seen = []
+            for index, item in enumerate(value):
+                key = json_compact(item)
+                if key in seen:
+                    errors.append("%s[%d]: duplicate items not allowed"
+                                  % (path, index))
+                else:
+                    seen.append(key)
+        items = schema.get("items")
+        if isinstance(items, dict):
+            for index, item in enumerate(value):
+                errors.extend(_validate_schema(items, item,
+                                               "%s[%d]" % (path, index), root))
+        elif isinstance(items, list):
+            for index, item in enumerate(value):
+                if index < len(items):
+                    errors.extend(_validate_schema(items[index], item,
+                                                   "%s[%d]" % (path, index), root))
+
+    if isinstance(value, dict):
+        required = schema.get("required") or []
+        for key in required:
+            if key not in value:
+                errors.append("%s: missing required property %r" % (path, key))
+        properties = schema.get("properties") or {}
+        for key, item in value.items():
+            if key in properties:
+                errors.extend(_validate_schema(properties[key], item,
+                                               "%s.%s" % (path, key), root))
+        additional = schema.get("additionalProperties", True)
+        extras = [key for key in value if key not in properties]
+        if additional is False:
+            for key in extras:
+                errors.append("%s: additional property %r is not allowed"
+                              % (path, key))
+        elif isinstance(additional, dict):
+            for key in extras:
+                errors.extend(_validate_schema(additional, value[key],
+                                               "%s.%s" % (path, key), root))
+    return errors
+
+
+def validate_instance(schema, doc):
+    """Validate ``doc`` against a schema dict; returns list of error strings."""
+    return _validate_schema(schema, doc, "$", schema)
+
+
+def validate_doc(name, doc):
+    """Validate a document against ``schemas/<name>.schema.json``."""
+    return validate_instance(load_schema(name), doc)
+
+
+def validate_pointer(name, pointer, doc):
+    """Validate ``doc`` against a sub-schema selected by a JSON pointer.
+
+    ``$ref`` values inside the sub-schema are resolved against the full root
+    schema (e.g. ``validate_pointer("project", "/definitions/goal", goal)``).
+    """
+    root = load_schema(name)
+    node = root
+    for part in str(pointer).strip("/").split("/"):
+        if not part:
+            continue
+        part = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(node, dict) or part not in node:
+            raise SwarmError("INTERNAL",
+                             "schema pointer %r not found in %s" % (pointer, name),
+                             EXIT_INTERNAL, {"schema": name, "pointer": pointer})
+        node = node[part]
+    return _validate_schema(node, doc, "$", root)
+
+
+# --------------------------------------------------------------------------- #
+# Hashing and text similarity
+# --------------------------------------------------------------------------- #
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_text(text):
+    return sha256_bytes(text.encode("utf-8"))
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def normalize_text(value):
+    return re.sub(r"\s+", " ", (value or "").lower()).strip()
+
+
+# --------------------------------------------------------------------------- #
+# Deterministic goal identity (CONTRACT A15.1 / A17.1)
+# --------------------------------------------------------------------------- #
+
+def normalize_goal(text):
+    """A17.1: wrapper/prefix and path-separator tolerant goal normalization."""
+    normalized = unicodedata.normalize("NFKC", text or "").strip().lower()
+    normalized = re.sub(r"^/agent-swarm\b\s*[:：]?\s*", "", normalized)
+    normalized = re.sub(r"^用\s*agent-swarm\s*执行\s*[:：]\s*", "", normalized)
+    normalized = normalized.replace("\\", "/")
+    normalized = re.sub(r"/+", "/", normalized)
+    normalized = re.sub(r"\s+", " ", normalized)
+    return normalized.strip(TRAILING_GOAL_PUNCT)
+
+
+def goal_similarity(left, right):
+    """difflib ratio over normalized goal text (A17.2)."""
+    return difflib.SequenceMatcher(None, normalize_goal(left),
+                                   normalize_goal(right)).ratio()
+
+
+def goal_key(text):
+    """Deterministic 16-hex identity of a goal text (A15.1)."""
+    return hashlib.sha256(normalize_goal(text).encode("utf-8")).hexdigest()[:16]
+
+
+def deterministic_project_id(text):
+    """``P-goal-<goal_key[:12]>`` for one-command entry (A15.1)."""
+    return "P-goal-" + goal_key(text)[:12]
+
+
+def derive_goal_name(text):
+    """Project name from the first non-empty line (A15.1): <=80 chars."""
+    for line in (text or "").splitlines():
+        collapsed = re.sub(r"\s+", " ", line).strip()
+        collapsed = collapsed.rstrip(TRAILING_GOAL_PUNCT).strip()
+        if collapsed:
+            return collapsed[:80].strip() or "swarm goal"
+    return "swarm goal"
+
+
+def tokens(value):
+    words = re.findall(r"[a-z0-9]+", normalize_text(value))
+    return set(word for word in words
+               if len(word) >= 4 and word not in STOPWORDS)
+
+
+def text_similarity(a, b):
+    return difflib.SequenceMatcher(None, normalize_text(a),
+                                   normalize_text(b)).ratio()
+
+
+def jaccard(a, b):
+    a, b = set(a), set(b)
+    if not a and not b:
+        return 1.0
+    union = a | b
+    return len(a & b) / len(union) if union else 0.0
+
+
+def keyword_overlap(a, b):
+    ta, tb = tokens(a), tokens(b)
+    if not ta and not tb:
+        return 0.0
+    return jaccard(ta, tb)
+
+
+def goal_match_score(goal_text, deliverables, project_doc):
+    """Discovery matching score (CONTRACT 7.3) for one project."""
+    goal = project_doc.get("goal") or {}
+    statement = goal.get("statement") or ""
+    sim = text_similarity(goal_text, statement)
+    ta, tb = tokens(goal_text), tokens(statement)
+    keyword = jaccard(ta, tb) if (ta or tb) else 0.0
+    mine = set(normalize_text(item) for item in (deliverables or []))
+    theirs = set(normalize_text(item) for item in (goal.get("deliverables") or []))
+    deliverable_overlap = jaccard(mine, theirs)
+    score = 0.5 * sim + 0.3 * keyword + 0.2 * deliverable_overlap
+    matched = sorted(ta & tb)[:10]
+    return {
+        "score": round(score, 6),
+        "text_similarity": round(sim, 6),
+        "keyword_overlap": round(keyword, 6),
+        "deliverable_overlap": round(deliverable_overlap, 6),
+        "matched_terms": matched,
+    }
+
+
+def _normalized_set(items):
+    return set(normalize_text(item) for item in (items or []))
+
+
+def task_similarity(candidate, new_task):
+    left = "%s | %s" % (candidate.get("title") or "", candidate.get("objective") or "")
+    right = "%s | %s" % (new_task.get("title") or "", new_task.get("objective") or "")
+    sim = text_similarity(left, right)
+    outputs = jaccard(_normalized_set(candidate.get("outputs")),
+                      _normalized_set(new_task.get("outputs")))
+    return min(1.0, 0.6 * sim + 0.4 * outputs)
+
+
+INDEPENDENT_VERIFICATION_RE = re.compile(
+    r"independent|verify|verification|复核|独立验证|独立校验|独立复核", re.IGNORECASE)
+
+
+def dedup_relation(candidate, new_task):
+    """Classify the relation of ``new_task`` to ``candidate`` (CONTRACT 7.4)."""
+    text = "%s %s" % (new_task.get("title") or "", new_task.get("objective") or "")
+    if INDEPENDENT_VERIFICATION_RE.search(text):
+        return "independent_verification"
+    same_outputs = (_normalized_set(candidate.get("outputs"))
+                    == _normalized_set(new_task.get("outputs")))
+    if same_outputs and bool(candidate.get("outputs")):
+        return "duplicate_of"
+    if normalize_text(candidate.get("objective") or "") == normalize_text(
+            new_task.get("objective") or ""):
+        return "partial_overlap"
+    return "related"
+
+
+# --------------------------------------------------------------------------- #
+# Pheromone decay and scoring
+# --------------------------------------------------------------------------- #
+
+def clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def decay_strength(p0, lam, created_at, now=None):
+    """``clamp(p0 * exp(-lambda * age_days), 0, 1)`` (CONTRACT 8.3)."""
+    now = now or now_utc()
+    try:
+        p0 = float(p0)
+        lam = float(lam)
+    except (TypeError, ValueError):
+        return 0.0
+    days = age_days(created_at, now)
+    try:
+        value = p0 * math.exp(-lam * days)
+    except OverflowError:
+        value = 0.0
+    return clamp(value, 0.0, 1.0)
+
+
+def signal_strength(signal, now=None):
+    return decay_strength(signal.get("p0"), signal.get("lambda"),
+                          signal.get("created_at"), now)
+
+
+def compute_components(task, agent_doc, now=None):
+    """Normalized scoring components C, P, U, R, K, L (CONTRACT 8.1)."""
+    now = now or now_utc()
+    agent_doc = agent_doc or {}
+    required = task.get("required_capabilities") or []
+    capabilities = set(agent_doc.get("capabilities") or [])
+    coverage = 1.0 if not required else len(set(required) & capabilities) / len(required)
+    priority = clamp(float(task.get("priority") or 0) / 100.0, 0.0, 1.0)
+    deadline = task.get("deadline")
+    if deadline:
+        hours_until = (parse_ts(deadline) - now).total_seconds() / 3600.0
+        urgency = clamp((168.0 - hours_until) / 168.0, 0.0, 1.0)
+    else:
+        urgency = clamp(hours_since(task.get("created_at") or ts_str(), now)
+                        / 168.0, 0.0, 1.0) * 0.5
+    benefit = clamp(float(task.get("benefit") if task.get("benefit") is not None
+                          else 50) / 100.0, 0.0, 1.0)
+    cost = clamp(float(task.get("estimated_cost") or 0) / 10.0, 0.0, 1.0)
+    max_concurrency = max(int(agent_doc.get("max_concurrency") or 1), 1)
+    load = clamp(len(agent_doc.get("current_tasks") or []) / float(max_concurrency),
+                 0.0, 1.0)
+    return {
+        "capability": coverage,
+        "priority": priority,
+        "urgency": urgency,
+        "benefit": benefit,
+        "cost": cost,
+        "load": load,
+        "capability_coverage": coverage,
+    }
+
+
+def normalize_score(base, weights):
+    """Normalize a weighted score by ``sum(weights)`` (CONTRACT 8.1)."""
+    total = sum(float(weights.get(key) or 0) for key in
+                ("capability", "priority", "urgency", "benefit", "cost", "load"))
+    if total <= 0:
+        return float(base)
+    return float(base) / total
+
+
+def pheromone_boost(task, signals, config, now=None):
+    """Sum of matching decayed strengths with sign, clamped to max_boost."""
+    now = now or now_utc()
+    try:
+        max_boost = float(config_get(config, "pheromone.max_boost", 0.15))
+    except (TypeError, ValueError):
+        max_boost = 0.15
+    required = set(task.get("required_capabilities") or [])
+    task_id = task.get("task_id")
+    total = 0.0
+    matched = []
+    for signal in signals or []:
+        tag_match = bool(set(signal.get("capability_tags") or []) & required)
+        id_match = task_id is not None and task_id in (signal.get("task_ids") or [])
+        if not (tag_match or id_match):
+            continue
+        strength = signal_strength(signal, now)
+        sign = -1.0 if signal.get("kind") == "failure_path" else 1.0
+        total += sign * strength
+        matched.append({
+            "signal_id": signal.get("signal_id"),
+            "kind": signal.get("kind"),
+            "strength": round(strength, 6),
+            "sign": int(sign),
+            "matched_by": "capability" if tag_match else "task",
+        })
+    return clamp(total, -max_boost, max_boost), matched
+
+
+def score_task(task, agent_doc, project, config, signals=None, now=None):
+    """Full explainable score for one task (CONTRACT 8.1/8.3)."""
+    now = now or now_utc()
+    weights = copy.deepcopy(
+        config_get(config, "defaults.score_weights",
+                   DEFAULT_CONFIG["defaults"]["score_weights"]))
+    components = compute_components(task, agent_doc, now)
+    base = (
+        components["capability"] * float(weights["capability"])
+        + components["priority"] * float(weights["priority"])
+        + components["urgency"] * float(weights["urgency"])
+        + components["benefit"] * float(weights["benefit"])
+        - components["cost"] * float(weights["cost"])
+        - components["load"] * float(weights["load"])
+    )
+    score = normalize_score(base, weights)
+    boost, matched = pheromone_boost(task, signals, config, now)
+    return {
+        "components": {key: round(value, 6) for key, value in components.items()},
+        "weights": weights,
+        "base": round(base, 6),
+        "score": round(score, 6),
+        "pheromone_boost": round(boost, 6),
+        "pheromone_signals": matched,
+        "final": round(clamp(score + boost, -1.0, 1.0), 6),
+        "capability_coverage": round(components["capability_coverage"], 6),
+    }
+
+
+def exploration_ratio(project, config, override=None):
+    if override is not None:
+        return clamp(float(override), 0.0, 1.0)
+    ratios = config_get(config, "exploration.phase_ratios", {}) or {}
+    phase = (project or {}).get("phase") or "discovery"
+    try:
+        return clamp(float(ratios.get(phase, 0.25)), 0.0, 1.0)
+    except (TypeError, ValueError):
+        return 0.25
+
+
+def is_exploration_candidate(task, components):
+    if float(components.get("capability_coverage") or 0.0) < 0.5:
+        return True
+    if task.get("type") in ("verification", "research"):
+        return True
+    if "explore" in (task.get("tags") or []):
+        return True
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# Documents: project, tasks, agents, claims
+# --------------------------------------------------------------------------- #
+
+def load_project(home, project_id, validate=False):
+    pdir = project_dir(home, project_id)
+    path = project_json_path(pdir)
+    if not path.is_file():
+        raise SwarmError("PROJECT_NOT_FOUND",
+                         "project %r not found under %s" % (project_id, home),
+                         EXIT_NOT_FOUND,
+                         {"project_id": project_id, "home": str(home)})
+    doc = read_json(path)
+    if validate:
+        errors = validate_doc("project", doc)
+        if errors:
+            raise SwarmError("SCHEMA_INVALID",
+                             "PROJECT.json is invalid: %s" % "; ".join(errors[:5]),
+                             EXIT_USAGE, {"errors": errors})
+    return doc
+
+
+def read_task(pdir, task_id):
+    path = task_path(pdir, task_id)
+    if not path.is_file():
+        raise SwarmError("TASK_NOT_FOUND", "task %r not found" % task_id,
+                         EXIT_NOT_FOUND, {"task_id": task_id})
+    return read_json(path)
+
+
+def _load_dir(dir_path, pattern):
+    directory = pathlib.Path(dir_path)
+    if not directory.is_dir():
+        return []
+    docs = []
+    for path in sorted(directory.glob(pattern)):
+        if path.is_file():
+            try:
+                docs.append(read_json(path))
+            except SwarmError:
+                raise
+    return docs
+
+
+def all_tasks(pdir):
+    return _load_dir(pathlib.Path(pdir) / "board" / "tasks", "T-*.json")
+
+
+def all_deliveries(pdir):
+    return _load_dir(pathlib.Path(pdir) / "delivery", "DL-*.json")
+
+
+def all_agents(pdir):
+    return _load_dir(pathlib.Path(pdir) / "agents", "A-*.json")
+
+
+def all_decisions(pdir):
+    return _load_dir(pathlib.Path(pdir) / "decisions", "D-*.json")
+
+
+def all_handoffs(pdir):
+    return _load_dir(pathlib.Path(pdir) / "handoffs", "*.json")
+
+
+def all_pheromone_signals(pdir):
+    return _load_dir(pheromone_dir(pdir), "PH-*.json")
+
+
+def live_claims(pdir):
+    return _load_dir(pathlib.Path(pdir) / "board" / "claims", "*.json")
+
+
+def count_tasks_by_status(tasks):
+    counts = {status: 0 for status in TASK_STATUSES}
+    for task in tasks:
+        status = task.get("status")
+        counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
+def project_summary(pdir):
+    """Counts and health snapshot used by show/list/status."""
+    pdir = pathlib.Path(pdir)
+    tasks = all_tasks(pdir)
+    claims = live_claims(pdir)
+    deliveries = all_deliveries(pdir)
+    agents = all_agents(pdir)
+    now = now_utc()
+    stale = []
+    for claim in claims:
+        try:
+            if parse_ts(claim.get("lease_until")) <= now:
+                stale.append(claim.get("task_id"))
+        except ValueError:
+            stale.append(claim.get("task_id"))
+    counts = count_tasks_by_status(tasks)
+    return {
+        "tasks": len(tasks),
+        "tasks_by_status": counts,
+        "open_tasks": sum(counts.get(s, 0) for s in
+                          ("proposed", "ready", "claimed", "in_progress",
+                           "review", "blocked", "failed", "needs_approval")),
+        "blocked": counts.get("blocked", 0),
+        "open_claims": len(claims),
+        "stale_leases": sorted(set(stale)),
+        "agents": len(agents),
+        "deliveries": len(deliveries),
+        "decisions": len(all_decisions(pdir)),
+        "handoffs": len(all_handoffs(pdir)),
+        "pheromone": len(all_pheromone_signals(pdir)),
+        "events": len(read_event_files(pdir)),
+        "last_event_at": last_event_at(pdir),
+    }
+
+
+def last_event_at(pdir):
+    events_dir = pathlib.Path(pdir) / "board" / "events"
+    if not events_dir.is_dir():
+        return None
+    files = sorted(events_dir.glob("*.jsonl"))
+    for path in reversed(files):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                doc = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(doc, dict) and doc.get("ts"):
+                return doc["ts"]
+    return None
+
+
+def read_agent(pdir, agent_id):
+    path = agent_path(pdir, agent_id)
+    if not path.is_file():
+        return None
+    return read_json(path)
+
+
+def normalize_client(client):
+    """Map an arbitrary --client value onto the contract client enum."""
+    if client in CLIENTS:
+        return client
+    return "other"
+
+
+def _validate_agent_fields(agent_id, client, capabilities):
+    if not AGENT_ID_RE.match(agent_id or ""):
+        raise SwarmError("SEMANTIC_INVALID",
+                         "invalid agent id %r (expected A-<client>-<slug>)" % agent_id,
+                         EXIT_USAGE, {"agent_id": agent_id})
+    if client not in CLIENTS:
+        raise SwarmError("SEMANTIC_INVALID",
+                         "invalid client %r (allowed: %s)"
+                         % (client, ", ".join(CLIENTS)),
+                         EXIT_USAGE, {"client": client})
+    if capabilities:
+        bad = [cap for cap in capabilities if cap not in CAPABILITIES]
+        if bad:
+            raise SwarmError("SEMANTIC_INVALID",
+                             "invalid capabilities: %s (allowed: %s)"
+                             % (", ".join(bad), ", ".join(CAPABILITIES)),
+                             EXIT_USAGE, {"capabilities": bad})
+
+
+def agent_role(agent_doc):
+    """A18.1: metadata.role, defaulting to coordinator."""
+    metadata = (agent_doc or {}).get("metadata") or {}
+    return metadata.get("role") or "coordinator"
+
+
+def derive_client_slot(agent_id):
+    """A18.1: worker slot from ``A-<client>-<host>-w<N>`` (or None)."""
+    match = re.search(r"-w([0-9]{1,2})$", str(agent_id or ""))
+    return int(match.group(1)) if match else None
+
+
+def max_agents_per_client(config):
+    try:
+        return int(config_get(config, "defaults.max_agents_per_client", 4))
+    except (TypeError, ValueError):
+        return 4
+
+
+def agent_stale_seconds(config):
+    try:
+        return int(config_get(config, "defaults.agent_stale_seconds", 900))
+    except (TypeError, ValueError):
+        return 900
+
+
+def agent_is_stale(agent_doc, config, now=None):
+    try:
+        age = ((now or now_utc())
+               - parse_ts(agent_doc.get("last_seen"))).total_seconds()
+    except (ValueError, TypeError):
+        return True
+    return age > agent_stale_seconds(config)
+
+
+def client_agent_stats(pdir, client, config):
+    """A18.2: per-client capacity accounting (stale agents free a slot)."""
+    client = normalize_client(client)
+    agents = [doc for doc in all_agents(pdir)
+              if doc.get("client") == client]
+    now = now_utc()
+    active = [doc for doc in agents if not agent_is_stale(doc, config, now)]
+    capacity = max_agents_per_client(config)
+    return {
+        "client": client,
+        "capacity": capacity,
+        "agents": len(agents),
+        "active": len(active),
+        "slots_free": max(0, capacity - len(active)),
+    }
+
+
+def check_client_capacity(pdir, client, config):
+    """A18.2: raise exit 5 when a NEW agent would exceed client capacity."""
+    stats = client_agent_stats(pdir, client, config)
+    if stats["active"] >= stats["capacity"]:
+        raise SwarmError(
+            "CLIENT_CAPACITY_EXCEEDED",
+            "client %s already has %d active agent(s); capacity is %d"
+            % (stats["client"], stats["active"], stats["capacity"]),
+            EXIT_POLICY,
+            {"client": stats["client"], "capacity": stats["capacity"],
+             "active_agents": stats["active"]})
+    return stats
+
+
+def ensure_agent(pdir, project_id, agent_id, client, capabilities=None,
+                 name=None, session_id="", max_concurrency=None,
+                 config=None, role=None, parent_agent=None, client_slot=None):
+    """Upsert the project agent registry entry. Returns ``(doc, created)``.
+
+    A18: new registrations honour ``defaults.max_agents_per_client`` (exit 5
+    ``CLIENT_CAPACITY_EXCEEDED``); existing agents/heartbeats are always
+    allowed. ``role``/``parent_agent``/``client_slot`` live in
+    ``metadata`` and are only overwritten when explicitly provided.
+    """
+    client = normalize_client(client)
+    config = config or DEFAULT_CONFIG
+    _validate_agent_fields(agent_id, client, capabilities)
+    existing = read_agent(pdir, agent_id)
+    if existing is None:
+        with lock(pdir, "project", timeout=lock_timeout_of(config),
+                  stale_seconds=stale_lock_of(config)):
+            existing = read_agent(pdir, agent_id)
+            if existing is None:
+                check_client_capacity(pdir, client, config)
+                effective_role = role or "coordinator"
+                slot = client_slot
+                if slot is None and effective_role == "worker":
+                    slot = derive_client_slot(agent_id)
+                if max_concurrency is None:
+                    max_concurrency = 1 if effective_role == "worker" else 2
+                metadata = {"role": effective_role,
+                            "parent_agent": parent_agent,
+                            "client_slot": slot}
+                doc = {
+                    "agent_id": agent_id,
+                    "name": name or agent_id,
+                    "client": client,
+                    "session_id": session_id or "",
+                    "capabilities": list(capabilities or []),
+                    "status": "active",
+                    "max_concurrency": int(max_concurrency),
+                    "current_tasks": [],
+                    "joined_at": ts_str(),
+                    "last_seen": ts_str(),
+                    "metadata": metadata,
+                    "version": 1,
+                }
+                try:
+                    create_json_exclusive(agent_path(pdir, agent_id), doc)
+                    return doc, True
+                except FileExistsError:
+                    existing = read_agent(pdir, agent_id)
+    if capabilities is not None:
+        merged_caps = sorted(set(existing.get("capabilities") or [])
+                             | set(capabilities))
+    else:
+        merged_caps = list(existing.get("capabilities") or [])
+
+    def patch(doc):
+        doc["capabilities"] = merged_caps
+        if name:
+            doc["name"] = name
+        if session_id:
+            doc["session_id"] = session_id
+        if max_concurrency:
+            doc["max_concurrency"] = int(max_concurrency)
+        metadata = dict(doc.get("metadata") or {})
+        if role:
+            metadata["role"] = role
+        if "role" not in metadata:
+            metadata["role"] = "coordinator"
+        if parent_agent is not None:
+            metadata["parent_agent"] = parent_agent
+        if client_slot is not None:
+            metadata["client_slot"] = client_slot
+        doc["metadata"] = metadata
+        doc["status"] = "active"
+
+    return update_agent(pdir, agent_id, patch), False
+
+
+def update_agent(pdir, agent_id, patch_fn, retries=6):
+    """CAS-patch an agent doc; ``patch_fn(doc)`` mutates a copy in place."""
+    path = agent_path(pdir, agent_id)
+    last_error = None
+    for _ in range(retries):
+        current = read_json(path)
+        new_doc = copy.deepcopy(current)
+        patch_fn(new_doc)
+        new_doc["last_seen"] = ts_str()
+        try:
+            return write_json_versioned(path, new_doc, current.get("version"))
+        except SwarmError as exc:
+            if exc.code != "VERSION_CONFLICT":
+                raise
+            last_error = exc
+            time.sleep(0.01)
+    raise last_error or SwarmError("VERSION_CONFLICT",
+                                   "agent update failed for %s" % agent_id,
+                                   EXIT_CONFLICT)
+
+
+def update_agent_tasks(pdir, agent_id, add=None, remove=None):
+    if read_agent(pdir, agent_id) is None:
+        return None
+
+    def patch(doc):
+        current = list(doc.get("current_tasks") or [])
+        if add and add not in current:
+            current.append(add)
+        if remove:
+            current = [item for item in current if item != remove]
+        doc["current_tasks"] = current
+
+    return update_agent(pdir, agent_id, patch)
+
+
+def claim_ref(claim):
+    """The 7-field claim object embedded in ``task.claim``."""
+    return {
+        "agent_id": claim.get("agent_id"),
+        "client": claim.get("client"),
+        "session_id": claim.get("session_id", ""),
+        "claimed_at": claim.get("claimed_at"),
+        "lease_until": claim.get("lease_until"),
+        "fencing_token": claim.get("fencing_token"),
+        "claim_seq": claim.get("claim_seq"),
+    }
+
+
+def claim_is_expired(claim, now=None):
+    now = now or now_utc()
+    try:
+        return parse_ts(claim.get("lease_until")) <= now
+    except ValueError:
+        return True
+
+
+def archive_claim(pdir, claim, status):
+    """Write a terminal record into claims/history and return it."""
+    record = copy.deepcopy(claim)
+    record["status"] = status
+    write_json(claim_history_path(pdir, record["task_id"], record["claim_seq"]),
+               record)
+    return record
+
+
+def task_deps_satisfied(pdir, task, tasks_by_id=None):
+    """Return ``(ok, problems)``; problems carry CONTRACT codes."""
+    deps = task.get("dependencies") or []
+    if not deps:
+        return True, []
+    cache = tasks_by_id
+    problems = []
+    for dep in deps:
+        if cache is not None:
+            other = cache.get(dep)
+        else:
+            path = task_path(pdir, dep)
+            other = read_json(path) if path.is_file() else None
+        if other is None:
+            problems.append({"code": "DEP_UNSATISFIED", "task_id": dep,
+                             "detail": "missing"})
+            continue
+        status = other.get("status")
+        if status == "completed":
+            continue
+        if status in ("cancelled", "superseded"):
+            problems.append({"code": "DEP_FAILED", "task_id": dep,
+                             "detail": status})
+        else:
+            problems.append({"code": "DEP_UNSATISFIED", "task_id": dep,
+                             "detail": status})
+    return not problems, problems
+
+
+def find_dependency_cycles(deps_by_id):
+    """Return dependency cycles as lists of task ids (each cycle appears once)."""
+    cycles = []
+    seen = set()
+    visiting = []
+    visited = set()
+
+    def visit(node):
+        if node in visited:
+            return
+        if node in visiting:
+            start = visiting.index(node)
+            cycle = visiting[start:] + [node]
+            key = tuple(sorted(cycle))
+            if key not in seen:
+                seen.add(key)
+                cycles.append(cycle)
+            return
+        visiting.append(node)
+        for dep in deps_by_id.get(node, []):
+            if dep in deps_by_id:
+                visit(dep)
+        visiting.pop()
+        visited.add(node)
+
+    for node in sorted(deps_by_id):
+        visit(node)
+    return cycles
+
+
+def read_profile_tasks(tasks):
+    return {task.get("task_id"): task for task in tasks if task.get("task_id")}
+
+
+def resolve_artifact_path(pdir, rel_path):
+    """Resolve a project-relative artifact path; reject absolute / escaping."""
+    raw = str(rel_path or "")
+    if not raw:
+        raise SwarmError("SEMANTIC_INVALID", "artifact path is empty",
+                         EXIT_USAGE, {"path": raw})
+    normalized = raw.replace("\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        raise SwarmError("SEMANTIC_INVALID",
+                         "artifact path must be relative: %r" % raw,
+                         EXIT_USAGE, {"path": raw})
+    parts = normalized.split("/")
+    if ".." in parts:
+        raise SwarmError("SEMANTIC_INVALID",
+                         "artifact path must stay inside the project: %r" % raw,
+                         EXIT_USAGE, {"path": raw})
+    base = pathlib.Path(pdir)
+    target = pathlib.Path(os.path.abspath(os.path.join(str(base), normalized)))
+    base_key = _path_key(base)
+    target_key = _path_key(target)
+    if target_key != base_key and not target_key.startswith(base_key + os.sep):
+        raise SwarmError("SEMANTIC_INVALID",
+                         "artifact path escapes the project: %r" % raw,
+                         EXIT_USAGE, {"path": raw})
+    return target
+
+
+# --------------------------------------------------------------------------- #
+# Archived projects and single-planner lease (CONTRACT A17.3/A17.4)
+# --------------------------------------------------------------------------- #
+
+def plan_lease_path(pdir):
+    return board_dir(pdir) / "plan.lease.json"
+
+
+def archive_reason(pdir):
+    """Reason recorded by the project.updated event that archived the project."""
+    for event in reversed(list(iter_events(pdir))):
+        if event.get("type") != "project.updated":
+            continue
+        details = event.get("details") or {}
+        changes = details.get("changes") or {}
+        if (changes.get("status") or {}).get("to") == "archived":
+            return details.get("reason") or ""
+    return ""
+
+
+def ensure_project_active(project, pdir=None):
+    """A17.4: refuse mutating work on an archived project (exit 4)."""
+    if project.get("status") != "archived":
+        return project
+    reason = archive_reason(pdir) if pdir is not None else ""
+    message = "project %s is archived" % project.get("project_id")
+    if reason:
+        message += " (%s)" % reason
+    raise SwarmError("PROJECT_ARCHIVED", message, EXIT_NOT_FOUND,
+                     {"project_id": project.get("project_id"),
+                      "status": "archived", "reason": reason})
+
+
+def read_plan_lease(pdir):
+    path = plan_lease_path(pdir)
+    if not path.is_file():
+        return None
+    return read_json(path)
+
+
+def plan_lease_seconds(config):
+    try:
+        return int(config_get(config, "defaults.plan_lease_seconds", 900))
+    except (TypeError, ValueError):
+        return 900
+
+
+def is_plan_lease_valid(lease, now=None):
+    if not isinstance(lease, dict):
+        return False
+    try:
+        return parse_ts(lease.get("lease_until")) > (now or now_utc())
+    except (ValueError, TypeError):
+        return False
+
+
+def acquire_plan_lease(pdir, project_id, agent_id, client, session_id, config):
+    """Acquire or renew the single-planner lease (A17.3).
+
+    Returns ``(lease_doc, owner_bool)``. O_EXCL creates, CAS renews; a valid
+    lease held by another agent is returned with ``owner=False``.
+    """
+    seconds = plan_lease_seconds(config)
+    timeout = lock_timeout_of(config)
+    stale = stale_lock_of(config)
+    with lock(pdir, "project", timeout=timeout, stale_seconds=stale):
+        for _attempt in range(10):
+            existing = read_plan_lease(pdir)
+            now = now_utc()
+            stamp = ts_str(now)
+            expiry = ts_add(stamp, seconds)
+            if existing is None:
+                doc = {
+                    "project_id": project_id,
+                    "agent_id": agent_id,
+                    "client": normalize_client(client),
+                    "session_id": session_id or "",
+                    "token": secrets.token_hex(4),
+                    "created_at": stamp,
+                    "lease_until": expiry,
+                    "version": 1,
+                }
+                try:
+                    create_json_exclusive(plan_lease_path(pdir), doc)
+                    return doc, True
+                except FileExistsError:
+                    continue
+            valid = is_plan_lease_valid(existing, now)
+            if valid and existing.get("agent_id") != agent_id:
+                return existing, False
+            renewed = copy.deepcopy(existing)
+            renewed["agent_id"] = agent_id
+            renewed["client"] = normalize_client(client)
+            renewed["session_id"] = session_id or ""
+            renewed["lease_until"] = expiry
+            if not valid:
+                renewed["token"] = secrets.token_hex(4)
+                renewed["created_at"] = stamp
+            expected = existing.get("version")
+            renewed["version"] = int(expected or 0) + 1
+            try:
+                written = write_json_versioned(plan_lease_path(pdir), renewed,
+                                               expected)
+                return written, True
+            except SwarmError as exc:
+                if exc.code != "VERSION_CONFLICT":
+                    raise
+                continue
+        raise SwarmError("VERSION_CONFLICT",
+                         "could not acquire planning lease on %s" % project_id,
+                         EXIT_CONFLICT, {"project_id": project_id})
+
+
+def release_plan_lease(pdir, agent_id, config=None):
+    """Delete the lease when it is held by ``agent_id`` (planning done)."""
+    path = plan_lease_path(pdir)
+    if not path.is_file():
+        return False
+    config = config or DEFAULT_CONFIG
+    with lock(pdir, "project", timeout=lock_timeout_of(config),
+              stale_seconds=stale_lock_of(config)):
+        lease = read_plan_lease(pdir)
+        if lease is not None and lease.get("agent_id") == agent_id:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return True
+    return False
+
+
+def check_planning_lease(pdir, agent_id):
+    """A17.3 guard for creating the FIRST task of a project."""
+    lease = read_plan_lease(pdir)
+    if lease is None or not is_plan_lease_valid(lease):
+        return
+    if lease.get("agent_id") == agent_id:
+        return
+    raise SwarmError(
+        "PLANNING_LEASE_HELD",
+        "project planning lease is held by %s until %s; only the planner may "
+        "create the first task" % (lease.get("agent_id"),
+                                   lease.get("lease_until")),
+        EXIT_CONFLICT,
+        {"owner": lease.get("agent_id"),
+         "lease_until": lease.get("lease_until")})
+
+
+def planning_payload(lease, agent_id):
+    if lease is None:
+        return {"owner": False, "holder": None, "lease_until": None}
+    return {
+        "owner": lease.get("agent_id") == agent_id,
+        "holder": lease.get("agent_id"),
+        "lease_until": lease.get("lease_until"),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Events
+# --------------------------------------------------------------------------- #
+
+def read_event_files(pdir):
+    """Return ``[(path, lineno, text)]`` for every event line (append order)."""
+    events_dir = pathlib.Path(pdir) / "board" / "events"
+    if not events_dir.is_dir():
+        return []
+    records = []
+    for path in sorted(events_dir.glob("*.jsonl")):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for lineno, line in enumerate(lines, 1):
+            if line.strip():
+                records.append((path, lineno, line))
+    return records
+
+
+def iter_events(pdir, since_date=None):
+    """Yield parsed events oldest-first (skips malformed lines)."""
+    for path, _lineno, text in read_event_files(pdir):
+        if since_date and path.stem < since_date:
+            continue
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(doc, dict):
+            yield doc
+
+
+def last_event_for_agent(pdir, agent_id):
+    for event in reversed(list(iter_events(pdir))):
+        if event.get("agent_id") == agent_id:
+            return event
+    return None
+
+
+def count_agent_events_since(pdir, agent_id, seconds=60):
+    now = now_utc()
+    count = 0
+    for event in reversed(list(iter_events(pdir))):
+        if event.get("agent_id") != agent_id:
+            continue
+        try:
+            if (now - parse_ts(event.get("ts"))).total_seconds() > seconds:
+                break
+        except ValueError:
+            continue
+        count += 1
+    return count
+
+
+def append_event(pdir, event, config=None):
+    """Append one event under the ``events`` lock (fsync, append-only)."""
+    config = config or DEFAULT_CONFIG
+    pdir = pathlib.Path(pdir)
+    errors = validate_doc("event", event)
+    if errors:
+        raise SwarmError("SCHEMA_INVALID",
+                         "event is invalid: %s" % "; ".join(errors[:5]),
+                         EXIT_USAGE, {"errors": errors})
+    with lock(pdir, "events", timeout=lock_timeout_of(config),
+              stale_seconds=stale_lock_of(config)):
+        if event.get("type") == "agent.heartbeat":
+            previous = last_event_for_agent(pdir, event.get("agent_id"))
+            if previous and previous.get("type") == "agent.heartbeat":
+                try:
+                    delta = (parse_ts(event.get("ts"))
+                             - parse_ts(previous.get("ts"))).total_seconds()
+                except ValueError:
+                    delta = 999
+                if 0 <= delta < 60:
+                    return None
+        if event.get("type") not in EVENT_RATE_EXEMPT:
+            try:
+                limit = int(config_get(config, "defaults.max_events_per_minute", 40))
+            except (TypeError, ValueError):
+                limit = 40
+            if count_agent_events_since(pdir, event.get("agent_id"), 60) >= limit:
+                raise SwarmError(
+                    "BUDGET_EXCEEDED",
+                    "event rate limit hit for agent %s (%d events/minute)"
+                    % (event.get("agent_id"), limit),
+                    EXIT_POLICY,
+                    {"agent_id": event.get("agent_id"), "limit": limit})
+        path = events_day_path(pdir, event.get("ts"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json_compact(event) + "\n"
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+    return event
+
+
+def emit_event(pdir, project_id, agent_id, client, session_id, event_type,
+               summary, task_id=None, details=None, evidence=None,
+               config=None):
+    """Build, validate and append one event; returns the doc or None (dedupe)."""
+    if event_type not in EVENT_TYPES:
+        raise SwarmError("SEMANTIC_INVALID",
+                         "unknown event type %r" % event_type,
+                         EXIT_USAGE, {"type": event_type})
+    ts = ts_str()
+    event = {
+        "event_id": event_id(ts),
+        "project_id": project_id,
+        "ts": ts,
+        "agent_id": agent_id,
+        "client": client,
+        "session_id": session_id or "",
+        "type": event_type,
+        "task_id": task_id,
+        "summary": (summary or "")[:400],
+        "details": details or {},
+        "evidence": list(evidence or []),
+    }
+    return append_event(pdir, event, config)
+
+
+# --------------------------------------------------------------------------- #
+# CLI plumbing
+# --------------------------------------------------------------------------- #
+
+class Result(object):
+    """Return value of a CLI handler."""
+
+    __slots__ = ("command", "project_id", "data", "lines")
+
+    def __init__(self, command, project_id=None, data=None, lines=None):
+        self.command = command
+        self.project_id = project_id
+        self.data = {} if data is None else data
+        self.lines = [] if lines is None else lines
+
+
+class _Parser(argparse.ArgumentParser):
+    """argparse that reports usage errors as SwarmError (JSON-safe, exit 2)."""
+
+    def error(self, message):
+        raise SwarmError("USAGE", message, EXIT_USAGE)
+
+
+def add_common_args(parser, suppressed=False):
+    default = argparse.SUPPRESS if suppressed else None
+    flag_default = argparse.SUPPRESS if suppressed else False
+    parser.add_argument("--home", default=default, metavar="PATH",
+                        help="swarm home override")
+    parser.add_argument("--project", default=default, metavar="PROJECT_ID",
+                        help="project id")
+    parser.add_argument("--agent", default=default, metavar="AGENT_ID",
+                        help="acting agent id (env AGENT_SWARM_AGENT)")
+    parser.add_argument("--client", default=default, metavar="NAME",
+                        help="client name (env AGENT_SWARM_CLIENT)")
+    parser.add_argument("--session", default=default, metavar="ID",
+                        help="session id (env AGENT_SWARM_SESSION)")
+    parser.add_argument("--json", action="store_true", default=flag_default,
+                        help="machine-readable stdout")
+    parser.add_argument("--quiet", action="store_true", default=flag_default,
+                        help="suppress human output")
+
+
+def common_parent_parser():
+    parent = argparse.ArgumentParser(add_help=False)
+    add_common_args(parent, suppressed=True)
+    return parent
+
+
+def make_parser(prog, description):
+    parser = _Parser(prog=prog, description=description,
+                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_common_args(parser)
+    return parser
+
+
+def add_subcommand(subparsers, name, help_text, description=None):
+    return subparsers.add_parser(name, help=help_text,
+                                 description=description or help_text,
+                                 parents=[common_parent_parser()])
+
+
+def _project_from_cwd():
+    candidate = pathlib.Path.cwd() / "PROJECT.json"
+    if candidate.is_file():
+        try:
+            doc = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(doc, dict) and doc.get("project_id"):
+            return doc["project_id"]
+    return None
+
+
+class Ctx(object):
+    """Parsed common flags plus resolved home/project/agent/client/session."""
+
+    def __init__(self, args, script):
+        self.script = script
+        self.home, self.home_source, self.home_hint = resolve_home_detail(
+            getattr(args, "home", None))
+        self.project_id = (getattr(args, "project", None)
+                           or os.environ.get("AGENT_SWARM_PROJECT")
+                           or _project_from_cwd())
+        self.agent_id = getattr(args, "agent", None) or os.environ.get(
+            "AGENT_SWARM_AGENT")
+        # A13: --client -> AGENT_SWARM_CLIENT -> agents/<agent>.client -> other
+        self._client_flag = (getattr(args, "client", None)
+                             or os.environ.get("AGENT_SWARM_CLIENT"))
+        self._client_cache = None
+        self.session_id = (getattr(args, "session", None)
+                           or os.environ.get("AGENT_SWARM_SESSION") or "")
+        self.json_mode = bool(getattr(args, "json", False))
+        self.quiet = bool(getattr(args, "quiet", False))
+        self._config = None
+
+    @property
+    def client(self):
+        if self._client_cache is not None:
+            return self._client_cache
+        value = self._client_flag
+        if not value and self.project_id and self.agent_id:
+            try:
+                doc = read_agent(project_dir(self.home, self.project_id),
+                                 self.agent_id)
+                if doc and doc.get("client"):
+                    value = doc["client"]
+            except (SwarmError, OSError):
+                value = None
+        self._client_cache = normalize_client(value or "other")
+        return self._client_cache
+
+    @property
+    def config(self):
+        if self._config is None:
+            self._config = load_config(self.home)
+        return self._config
+
+    def require_project_id(self):
+        if not self.project_id:
+            raise SwarmError(
+                "USAGE",
+                "--project is required (or set AGENT_SWARM_PROJECT, or run from "
+                "a project directory)",
+                EXIT_USAGE)
+        return self.project_id
+
+    def require_agent(self):
+        if not self.agent_id:
+            raise SwarmError(
+                "USAGE",
+                "--agent is required for mutating commands (or set "
+                "AGENT_SWARM_AGENT)",
+                EXIT_USAGE)
+        return self.agent_id
+
+    def project_path(self, require=True):
+        if self.project_id is None and not require:
+            return None
+        return project_dir(self.home, self.require_project_id())
+
+    def load_project_doc(self, validate=False):
+        return load_project(self.home, self.require_project_id(), validate=validate)
+
+    def pdir(self):
+        return self.project_path(require=True)
+
+
+def _command_name(script, subcommand, args=None):
+    leaf = getattr(args, "pheromone_command", None) if args is not None else None
+    if subcommand and leaf:
+        return "%s.%s.%s" % (script, subcommand, leaf)
+    if subcommand:
+        return "%s.%s" % (script, subcommand)
+    return script
+
+
+def _emit_json(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _emit_error(command, error, json_mode, quiet):
+    if json_mode:
+        _emit_json({
+            "ok": False,
+            "command": command,
+            "error": error.to_dict(),
+        })
+    elif not quiet:
+        sys.stderr.write("ERROR [%s] %s\n" % (error.code, error.message))
+        sys.stderr.flush()
+
+
+def _configure_stdio():
+    """A12: make stdio UTF-8-safe, independent of the console code page."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+def run(script, description, add_subcommands, handler, argv=None):
+    """Parse argv, run handler, print the contract envelope and return exit code."""
+    _configure_stdio()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    json_mode = "--json" in argv
+    quiet = "--quiet" in argv
+    parser = make_parser(script, description)
+    subparsers = parser.add_subparsers(dest="subcommand")
+    add_subcommands(subparsers, parser)
+    args = None
+    command = script
+    try:
+        args = parser.parse_args(argv)
+        command = _command_name(script, getattr(args, "subcommand", None), args)
+        ctx = Ctx(args, script)
+        json_mode = ctx.json_mode
+        quiet = ctx.quiet
+        result = handler(args, ctx)
+        if result is None:
+            result = Result(command, ctx.project_id, {}, [])
+        if json_mode:
+            _emit_json({
+                "ok": True,
+                "command": result.command,
+                "project_id": result.project_id,
+                "data": result.data,
+            })
+        elif not quiet:
+            for line in result.lines:
+                sys.stdout.write(str(line) + "\n")
+            sys.stdout.flush()
+        return EXIT_OK
+    except SwarmError as error:
+        _emit_error(command, error, json_mode, quiet)
+        return error.exit_code
+    except BrokenPipeError:  # pragma: no cover
+        return EXIT_OK
+    except SystemExit:
+        raise
+    except Exception as error:  # noqa: BLE001 - internal errors are mapped
+        if os.environ.get("AGENT_SWARM_DEBUG"):
+            traceback.print_exc()
+        wrapped = SwarmError("INTERNAL", "%s: %s" % (type(error).__name__, error),
+                             EXIT_INTERNAL)
+        _emit_error(command, wrapped, json_mode, quiet)
+        return EXIT_INTERNAL

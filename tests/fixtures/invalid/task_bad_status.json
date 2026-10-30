@@ -1,0 +1,48 @@
+{
+  "task_id": "T-001",
+  "project_id": "P-agent-swarm-3f9a2c",
+  "parent_task_id": null,
+  "title": "Define task board protocol",
+  "type": "design",
+  "status": "done",
+  "objective": "Produce the normative task/event/claim protocol used by all clients.",
+  "inputs": [
+    "agent-swarm-skill-design.md#6-9"
+  ],
+  "outputs": [
+    "protocols/task-market.md",
+    "schemas/task.schema.json"
+  ],
+  "dependencies": [],
+  "acceptance_criteria": [
+    "Every state transition is defined",
+    "Atomic claim + lease + fencing are specified"
+  ],
+  "required_capabilities": [
+    "research",
+    "documentation"
+  ],
+  "estimated_cost": 4,
+  "priority": 80,
+  "risk_level": "medium",
+  "deadline": null,
+  "benefit": 70,
+  "discovery_reason": null,
+  "dedup": null,
+  "approval": null,
+  "retry": {
+    "count": 0,
+    "max": 3
+  },
+  "supersedes": null,
+  "notes": "",
+  "tags": [
+    "protocol"
+  ],
+  "claim": null,
+  "result": null,
+  "created_by": "A-dsh-host01",
+  "created_at": "2026-10-30T02:23:49Z",
+  "updated_at": "2026-10-30T02:23:49Z",
+  "version": 1
+}

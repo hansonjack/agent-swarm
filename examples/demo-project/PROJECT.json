@@ -1,0 +1,51 @@
+{
+  "project_id": "P-goal-d2da9b021254",
+  "name": "Produce a verified cross-client capability matrix for the agent-swarm skill",
+  "status": "active",
+  "phase": "discovery",
+  "created_at": "2026-10-30T04:26:10Z",
+  "created_by": "A-dsh-demo",
+  "updated_at": "2026-10-30T04:26:10Z",
+  "version": 2,
+  "goal_key": "d2da9b021254f98c",
+  "owner": "A-dsh-demo",
+  "plan_version": 1,
+  "goal": {
+    "statement": "Produce a verified cross-client capability matrix for the agent-swarm skill.\nConstraints: no network access required; python standard library only.\nAcceptance: matrix lists at least 3 clients with a verified/assumed column, and every row cites evidence.",
+    "outcomes": [
+      "A capability matrix covering at least three clients exists and is committed.",
+      "Every matrix row cites a verifiable evidence source."
+    ],
+    "deliverables": [
+      "artifacts/capability-matrix.md",
+      "artifacts/research-notes.md"
+    ],
+    "acceptance_criteria": [
+      "matrix lists at least 3 clients with a verified/assumed column",
+      "every matrix row cites an evidence source"
+    ],
+    "constraints": [
+      "no network access required",
+      "python standard library only"
+    ],
+    "risks": [
+      "some client behaviours cannot be verified from this machine"
+    ]
+  },
+  "policy": {
+    "lease_seconds": 1800,
+    "require_verification": true,
+    "require_independent_verification_for_high_risk": true,
+    "high_impact_actions": [
+      "deploy",
+      "payment",
+      "delete-data",
+      "publish"
+    ],
+    "allowed_clients": []
+  },
+  "links": [],
+  "memory": {
+    "openviking_enabled": true
+  }
+}

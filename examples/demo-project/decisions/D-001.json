@@ -1,0 +1,49 @@
+{
+  "title": "Keep assumed rows instead of upgrading them by majority",
+  "status": "decided",
+  "options": [
+    {
+      "option": "Upgrade by majority vote",
+      "pros": [
+        "faster"
+      ],
+      "cons": [
+        "not evidence"
+      ],
+      "evidence": []
+    },
+    {
+      "option": "Keep assumed until locally verified",
+      "pros": [
+        "truthful",
+        "re-checkable"
+      ],
+      "cons": [
+        "slower"
+      ],
+      "evidence": [
+        "artifacts/verification-notes.md"
+      ]
+    }
+  ],
+  "decision": "Keep assumed until locally verified",
+  "rationale": "Consensus is not evidence; unverified claims must stay marked.",
+  "evidence": [
+    "artifacts/verification-notes.md"
+  ],
+  "dissent": [
+    "Majority-vote upgrade was proposed and rejected for lack of evidence."
+  ],
+  "affected_tasks": [
+    "T-001",
+    "T-002",
+    "T-003"
+  ],
+  "decided_by": "A-dsh-demo",
+  "decision_id": "D-001",
+  "project_id": "P-goal-d2da9b021254",
+  "proposed_by": "A-dsh-demo",
+  "proposed_at": "2026-10-30T04:26:12Z",
+  "decided_at": "2026-10-30T04:26:12Z",
+  "version": 1
+}

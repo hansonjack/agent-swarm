@@ -1,0 +1,77 @@
+{
+  "title": "Write capability matrix",
+  "type": "implementation",
+  "objective": "Turn the research notes into a decision-ready capability matrix with evidence links.",
+  "inputs": [
+    "board/tasks/T-001.json",
+    "artifacts/research-notes.md"
+  ],
+  "outputs": [
+    "artifacts/capability-matrix.md"
+  ],
+  "dependencies": [
+    "T-001"
+  ],
+  "acceptance_criteria": [
+    "matrix lists at least 3 clients with a verified/assumed column",
+    "every matrix row cites an evidence source"
+  ],
+  "required_capabilities": [
+    "implementation",
+    "documentation"
+  ],
+  "estimated_cost": 4,
+  "priority": 70,
+  "risk_level": "medium",
+  "benefit": 70,
+  "tags": [
+    "implementation"
+  ],
+  "task_id": "T-002",
+  "project_id": "P-goal-d2da9b021254",
+  "created_by": "A-dsh-demo",
+  "created_at": "2026-10-30T04:26:11Z",
+  "updated_at": "2026-10-30T04:26:12Z",
+  "version": 5,
+  "claim": null,
+  "result": {
+    "summary": "Capability matrix with verified/assumed column and rule for promotion.",
+    "artifacts": [
+      {
+        "path": "artifacts/capability-matrix.md",
+        "sha256": "a844c4f975420e002e6635e214e46334d4fe699ca448e9341ef07fc56bbe5ee0",
+        "bytes": 439
+      }
+    ],
+    "evidence": [
+      "artifacts/capability-matrix.md table",
+      "artifacts/capability-matrix.md intro links research notes"
+    ],
+    "tests": [
+      {
+        "command": "python -c \"import pathlib; t=pathlib.Path('artifacts/capability-matrix.md').read_text(encoding='utf-8'); assert t.count('|') > 12\"",
+        "exit_code": 0,
+        "result_path": null
+      }
+    ],
+    "known_limits": [
+      "Assumed rows are not runtime-verified."
+    ],
+    "follow_ups": [],
+    "delivery_id": "DL-002",
+    "verified_by": "A-claude-demo",
+    "verified_at": "2026-10-30T04:26:12Z"
+  },
+  "parent_task_id": null,
+  "deadline": null,
+  "discovery_reason": null,
+  "dedup": null,
+  "supersedes": null,
+  "notes": "",
+  "retry": {
+    "count": 0,
+    "max": 3
+  },
+  "approval": null,
+  "status": "completed"
+}

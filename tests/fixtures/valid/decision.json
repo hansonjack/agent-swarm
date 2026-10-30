@@ -1,0 +1,44 @@
+{
+  "decision_id": "D-001",
+  "project_id": "P-agent-swarm-3f9a2c",
+  "title": "Use JSON for machine state, Markdown for narrative",
+  "status": "decided",
+  "proposed_by": "A-dsh-host01",
+  "proposed_at": "2026-10-30T02:40:00Z",
+  "options": [
+    {
+      "option": "JSON",
+      "pros": [
+        "stdlib-parseable everywhere"
+      ],
+      "cons": [
+        "less pretty"
+      ],
+      "evidence": [
+        "stdlib json"
+      ]
+    },
+    {
+      "option": "YAML",
+      "pros": [
+        "nicer"
+      ],
+      "cons": [
+        "needs third-party parser"
+      ],
+      "evidence": []
+    }
+  ],
+  "decision": "JSON",
+  "rationale": "Portability beats formatting.",
+  "evidence": [
+    "schemas/task.schema.json"
+  ],
+  "dissent": [],
+  "decided_by": "A-dsh-host01",
+  "decided_at": "2026-10-30T02:41:00Z",
+  "affected_tasks": [
+    "T-001"
+  ],
+  "version": 1
+}

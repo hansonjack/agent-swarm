@@ -1,0 +1,622 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-swarm Task",
+  "description": "Task document at projects/<project_id>/board/tasks/<task_id>.json (CONTRACT §4.3). additionalProperties is false at every level.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_id",
+    "project_id",
+    "title",
+    "type",
+    "status",
+    "objective",
+    "inputs",
+    "outputs",
+    "dependencies",
+    "acceptance_criteria",
+    "required_capabilities",
+    "estimated_cost",
+    "priority",
+    "risk_level",
+    "claim",
+    "result",
+    "created_by",
+    "created_at",
+    "updated_at",
+    "version"
+  ],
+  "properties": {
+    "task_id": {
+      "$ref": "#/definitions/task_id"
+    },
+    "project_id": {
+      "$ref": "#/definitions/project_id"
+    },
+    "parent_task_id": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/task_id"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional; default null. Parent task for decomposition depth checks (CONTRACT §7.4)."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Short task title."
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "research",
+        "design",
+        "implementation",
+        "testing",
+        "integration",
+        "verification",
+        "documentation",
+        "operations"
+      ],
+      "description": "Task type enum (CONTRACT §4.3)."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "proposed",
+        "ready",
+        "claimed",
+        "in_progress",
+        "review",
+        "completed",
+        "blocked",
+        "failed",
+        "cancelled",
+        "superseded",
+        "needs_approval"
+      ],
+      "description": "Task status enum (CONTRACT §4.3). Transitions and invariants are enforced semantically per CONTRACT §5."
+    },
+    "objective": {
+      "type": "string",
+      "minLength": 1,
+      "description": "What the task must achieve."
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Inputs to read first; array of non-empty strings (CONTRACT §4.3)."
+    },
+    "outputs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Expected products; array of non-empty strings (CONTRACT §4.3)."
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/task_id"
+      },
+      "uniqueItems": true,
+      "description": "Task ids that must be completed first; no self-reference (CONTRACT §4.3, §5)."
+    },
+    "acceptance_criteria": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "description": "Verifiable criteria; >= 1 item, each non-empty (CONTRACT §4.3)."
+    },
+    "required_capabilities": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/capability"
+      },
+      "uniqueItems": true,
+      "description": "Capabilities needed; empty = any agent (CONTRACT §8.1)."
+    },
+    "estimated_cost": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 20,
+      "description": "Integer cost estimate 0-20 (CONTRACT §4.3)."
+    },
+    "priority": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Integer priority 0-100 (CONTRACT §4.3)."
+    },
+    "risk_level": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "description": "Risk enum (CONTRACT §4.3). risk_level high requires approval (CONTRACT §5)."
+    },
+    "deadline": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional; default null. UTC deadline timestamp or null."
+    },
+    "benefit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Optional; default 50. Integer benefit 0-100 (CONTRACT §4.3, §8.1)."
+    },
+    "discovery_reason": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional; default null. Why the task was discovered during execution (CONTRACT §7.4 dynamic task creation)."
+    },
+    "dedup": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/dedup"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional; default null. Dedup result recorded when a similar task exists (CONTRACT §4.3, §7.4)."
+    },
+    "approval": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/approval"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional; default null. Approval state for high-risk tasks (CONTRACT §4.3)."
+    },
+    "retry": {
+      "$ref": "#/definitions/retry",
+      "description": "Optional; default {\"count\": 0, \"max\": 3}."
+    },
+    "supersedes": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/task_id"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional; default null. Task id this task replaces."
+    },
+    "notes": {
+      "type": "string",
+      "description": "Optional; default \"\". Free-text notes."
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true,
+      "description": "Optional; default []. Free-form labels; tag explore marks exploration candidates (CONTRACT §8.2)."
+    },
+    "claim": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/claim_embedded"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Required. null when unclaimed; otherwise the embedded claim fields. Invariant: claimed/in_progress require a live claim whose fencing_token equals this value (CONTRACT §5)."
+    },
+    "result": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/result"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Required. null until verification passes; populated on completed (CONTRACT §4.3, §5)."
+    },
+    "created_by": {
+      "$ref": "#/definitions/agent_id"
+    },
+    "created_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "updated_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "CAS version, incremented on every write (CONTRACT §6.2)."
+    }
+  },
+  "definitions": {
+    "project_id": {
+      "type": "string",
+      "pattern": "^P-[a-z0-9][a-z0-9-]{0,39}-[0-9a-f]{6,16}$",
+      "description": "Format P-<slug>-<6..16 hex> (CONTRACT §3; A15.1 deterministic ids are P-goal-<12hex>)."
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^T-[0-9]{3,}$",
+      "description": "Format T-<3+ digits> (CONTRACT §3)."
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]{1,59}$",
+      "description": "Format A-<client>-<slug> (CONTRACT §3)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC RFC3339 with seconds precision (CONTRACT §3)."
+    },
+    "client": {
+      "type": "string",
+      "enum": [
+        "dsh",
+        "zcode",
+        "workbuddy",
+        "qwen",
+        "claude-code",
+        "codex",
+        "doubao",
+        "other"
+      ],
+      "description": "Client name enum (CONTRACT §4.7)."
+    },
+    "capability": {
+      "type": "string",
+      "enum": [
+        "research",
+        "design",
+        "implementation",
+        "testing",
+        "integration",
+        "verification",
+        "documentation",
+        "operations"
+      ],
+      "description": "Capability enum (CONTRACT §4.7)."
+    },
+    "fencing_token": {
+      "type": "string",
+      "pattern": "^[0-9]+-[0-9a-f]{8}$",
+      "description": "Format <claim_seq>-<8hex> (CONTRACT §3)."
+    },
+    "artifact_path": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.(?:/|$))[^/].*$",
+      "description": "Relative to the project directory, '/' separators, no leading '/', no '..' segment and no backslash (CONTRACT §4.6)."
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "description": "One delivered artifact entry (CONTRACT §4.6).",
+      "properties": {
+        "path": {
+          "$ref": "#/definitions/artifact_path"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Lowercase hex SHA-256 of the file bytes; recomputed during verification."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "File size in bytes (>= 0)."
+        }
+      }
+    },
+    "test_case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "command",
+        "exit_code",
+        "result_path"
+      ],
+      "description": "One test record (CONTRACT §4.3, §4.6). exit_code 0 = passed.",
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Exact command that was run."
+        },
+        "exit_code": {
+          "type": "integer",
+          "description": "Process exit code; 0 = passed."
+        },
+        "result_path": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Path to captured test output, or null when not captured."
+        }
+      }
+    },
+    "claim_embedded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "agent_id",
+        "client",
+        "session_id",
+        "claimed_at",
+        "lease_until",
+        "fencing_token",
+        "claim_seq"
+      ],
+      "description": "Claim object embedded in a task (CONTRACT §4.3). The named fields are exactly those listed by the contract.",
+      "properties": {
+        "agent_id": {
+          "$ref": "#/definitions/agent_id"
+        },
+        "client": {
+          "$ref": "#/definitions/client"
+        },
+        "session_id": {
+          "type": "string",
+          "description": "Client session id; \"\" when unknown."
+        },
+        "claimed_at": {
+          "$ref": "#/definitions/timestamp"
+        },
+        "lease_until": {
+          "$ref": "#/definitions/timestamp"
+        },
+        "fencing_token": {
+          "$ref": "#/definitions/fencing_token"
+        },
+        "claim_seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Claim sequence >= 1 (CONTRACT §3)."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "released",
+            "expired",
+            "taken_over",
+            "completed"
+          ],
+          "description": "Optional; present only when the full claim document (CONTRACT §4.4) is embedded. A live embedded claim is active."
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional; present only when the full claim document (CONTRACT §4.4) is embedded."
+        }
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summary",
+        "artifacts",
+        "evidence",
+        "tests",
+        "known_limits",
+        "follow_ups",
+        "delivery_id",
+        "verified_by",
+        "verified_at"
+      ],
+      "description": "Task result block, set when verification passes (CONTRACT §4.3).",
+      "properties": {
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What was actually delivered."
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/artifact"
+          },
+          "description": "Verified artifact entries."
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Evidence references (paths/anchors). Default []."
+        },
+        "tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/test_case"
+          },
+          "description": "Test records; empty when the task type requires none."
+        },
+        "known_limits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Known limitations. Default []."
+        },
+        "follow_ups": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Suggested follow-up work. Default []."
+        },
+        "delivery_id": {
+          "type": "string",
+          "pattern": "^DL-[0-9]{3,}$",
+          "description": "The verified delivery that produced this result (CONTRACT §5)."
+        },
+        "verified_by": {
+          "$ref": "#/definitions/agent_id",
+          "description": "Agent that verified the delivery (required for completed, CONTRACT §5)."
+        },
+        "verified_at": {
+          "$ref": "#/definitions/timestamp",
+          "description": "Verification timestamp."
+        }
+      }
+    },
+    "dedup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "relation",
+        "related_tasks",
+        "similarity",
+        "checked_at"
+      ],
+      "description": "Dedup outcome recorded on a task (CONTRACT §4.3, §7.4).",
+      "properties": {
+        "relation": {
+          "type": "string",
+          "enum": [
+            "none",
+            "duplicate_of",
+            "partial_overlap",
+            "related",
+            "independent_verification"
+          ],
+          "description": "Dedup relation enum (CONTRACT §4.3)."
+        },
+        "related_tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/task_id"
+          },
+          "uniqueItems": true,
+          "description": "Tasks the dedup check matched."
+        },
+        "similarity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Best-candidate similarity in [0,1] (CONTRACT §7.4)."
+        },
+        "checked_at": {
+          "$ref": "#/definitions/timestamp"
+        }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "approved_by",
+        "approved_at",
+        "note"
+      ],
+      "description": "Approval state for high-risk tasks (CONTRACT §4.3, §5).",
+      "properties": {
+        "required": {
+          "type": "boolean",
+          "description": "Whether approval is required (true for risk_level high)."
+        },
+        "approved_by": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Agent id or \"user:<id>\"; null until approved."
+        },
+        "approved_at": {
+          "oneOf": [
+            {
+              "$ref": "#/definitions/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Approval timestamp; null until approved."
+        },
+        "note": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Approval note; null when absent."
+        }
+      }
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "count",
+        "max"
+      ],
+      "description": "Retry state. Optional; default {\"count\": 0, \"max\": 3}.",
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Retries already used. Default 0."
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum retries allowed. Default 3."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "agent_id": "A-dsh-host01",
+  "name": "dsh-host01",
+  "client": "vscode",
+  "session_id": "sess-abc",
+  "capabilities": [
+    "research",
+    "implementation",
+    "testing",
+    "verification"
+  ],
+  "status": "active",
+  "max_concurrency": 2,
+  "current_tasks": [
+    "T-001"
+  ],
+  "joined_at": "2026-10-30T02:23:49Z",
+  "last_seen": "2026-10-30T03:00:00Z",
+  "metadata": {
+    "host": "host01",
+    "note": ""
+  },
+  "version": 1
+}

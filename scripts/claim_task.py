@@ -1,0 +1,688 @@
+#!/usr/bin/env python3
+"""Atomic task claims: claim, takeover, renew, release, start, status, available.
+
+Commands
+--------
+claim      --task T [--lease N] [--takeover]
+takeover   --task T --reason TEXT
+renew      --task T [--lease N] [--fencing-token TOKEN]
+release    --task T --reason TEXT [--fencing-token TOKEN]
+start      --task T [--reason TEXT] [--fencing-token TOKEN]
+status     --task T
+available  [--limit N]
+"""
+
+from __future__ import annotations
+
+import copy
+import pathlib
+import sys
+
+import swarmlib as lib
+
+
+# --------------------------------------------------------------------------- #
+# Claim helpers
+# --------------------------------------------------------------------------- #
+
+def _read_live_claim(pdir, task_id):
+    path = lib.claim_path(pdir, task_id)
+    if not path.is_file():
+        return None
+    return lib.read_json(path)
+
+
+def _fencing_token(args):
+    return getattr(args, "fencing_token", None)
+
+
+def _require_live_claim(pdir, task_id, agent_id, token=None,
+                        allow_expired=False):
+    """Fencing + ownership + lease check shared by renew/release/start."""
+    claim = _read_live_claim(pdir, task_id)
+    if claim is None:
+        raise lib.SwarmError(
+            "LEASE_LOST",
+            "%s has no live claim" % task_id,
+            lib.EXIT_CONFLICT, {"task_id": task_id})
+    if token and claim.get("fencing_token") != token:
+        raise lib.SwarmError(
+            "LEASE_LOST",
+            "fencing token mismatch for %s (presented %r, live %r)"
+            % (task_id, token, claim.get("fencing_token")),
+            lib.EXIT_CONFLICT,
+            {"task_id": task_id, "presented": token,
+             "live": claim.get("fencing_token")})
+    if claim.get("agent_id") != agent_id:
+        raise lib.SwarmError(
+            "LEASE_LOST",
+            "%s is held by %s, not %s" % (task_id, claim.get("agent_id"),
+                                          agent_id),
+            lib.EXIT_CONFLICT,
+            {"task_id": task_id, "holder": claim.get("agent_id"),
+             "actor": agent_id})
+    if lib.claim_is_expired(claim) and not allow_expired:
+        raise lib.SwarmError(
+            "LEASE_EXPIRED",
+            "the claim on %s expired at %s; take it over with "
+            "claim_task.py takeover --task %s --reason ..."
+            % (task_id, claim.get("lease_until"), task_id),
+            lib.EXIT_CONFLICT,
+            {"task_id": task_id, "lease_until": claim.get("lease_until")})
+    return claim
+
+
+def _agent_doc_or_default(pdir, project_id, agent_id, client):
+    doc = lib.read_agent(pdir, agent_id)
+    if doc is None:
+        doc = {
+            "agent_id": agent_id,
+            "client": lib.normalize_client(client),
+            "capabilities": [],
+            "max_concurrency": 1,
+            "current_tasks": [],
+        }
+    return doc
+
+
+def _deps_and_approval(pdir, task, project, tasks_by_id):
+    ok, problems = lib.task_deps_satisfied(pdir, task, tasks_by_id)
+    if not ok:
+        failed = [item for item in problems if item["code"] == "DEP_FAILED"]
+        if failed:
+            raise lib.SwarmError(
+                "DEP_FAILED",
+                "%s depends on failed task(s): %s"
+                % (task.get("task_id"),
+                   ", ".join(item["task_id"] for item in failed)),
+                lib.EXIT_USAGE, {"problems": problems})
+        raise lib.SwarmError(
+            "DEP_UNSATISFIED",
+            "%s has unsatisfied dependencies: %s"
+            % (task.get("task_id"),
+               ", ".join("%s=%s" % (item["task_id"], item["detail"])
+                         for item in problems)),
+            lib.EXIT_USAGE, {"problems": problems})
+    policy = project.get("policy") or {}
+    if (task.get("risk_level") == "high"
+            and policy.get("require_verification", True)):
+        approval = task.get("approval") or {}
+        if not approval.get("approved_by"):
+            raise lib.SwarmError(
+                "APPROVAL_REQUIRED",
+                "%s is risk_level high and has no recorded approval"
+                % task.get("task_id"),
+                lib.EXIT_POLICY,
+                {"task_id": task.get("task_id")})
+
+
+def _preconditions(pdir, task, project, tasks_by_id, takeover):
+    task_id = task.get("task_id")
+    status = task.get("status")
+    if takeover:
+        if status not in ("claimed", "in_progress"):
+            raise lib.SwarmError(
+                "LEASE_LOST",
+                "%s is %r; there is no expired claim to take over"
+                % (task_id, status),
+                lib.EXIT_CONFLICT, {"task_id": task_id, "status": status})
+    else:
+        if status == "needs_approval":
+            raise lib.SwarmError(
+                "APPROVAL_REQUIRED",
+                "%s needs approval before it can be claimed" % task_id,
+                lib.EXIT_POLICY, {"task_id": task_id})
+        if status != "ready":
+            raise lib.SwarmError(
+                "ILLEGAL_TRANSITION",
+                "task %s is %r; only ready tasks can be claimed"
+                % (task_id, status),
+                lib.EXIT_USAGE, {"task_id": task_id, "status": status})
+    _deps_and_approval(pdir, task, project, tasks_by_id)
+
+
+def _build_claim(task_id, project_id, claim_seq, agent, client, session_id,
+                 lease_seconds, agent_name="", takeover_of=None):
+    now = lib.now_utc()
+    token = lib.new_fencing_token(claim_seq)
+    ts = lib.ts_str(now)
+    return {
+        "task_id": task_id,
+        "project_id": project_id,
+        "claim_seq": claim_seq,
+        "agent_id": agent,
+        "agent_name": agent_name or agent,
+        "client": lib.normalize_client(client),
+        "session_id": session_id or "",
+        "claimed_at": ts,
+        "lease_until": lib.ts_add(ts, lease_seconds),
+        "renewed_at": ts,
+        "fencing_token": token,
+        "status": "active",
+        "takeover_of": takeover_of,
+        "release_reason": None,
+        "version": 1,
+    }
+
+
+def _concurrency_check(pdir, agent_id, task_id):
+    doc = lib.read_agent(pdir, agent_id)
+    if doc is None:
+        return
+    if task_id in (doc.get("current_tasks") or []):
+        return
+    max_concurrency = max(int(doc.get("max_concurrency") or 1), 1)
+    if len(doc.get("current_tasks") or []) >= max_concurrency:
+        raise lib.SwarmError(
+            "BUDGET_EXCEEDED",
+            "agent %s already holds %d task(s) (max_concurrency %d)"
+            % (agent_id, len(doc.get("current_tasks") or []), max_concurrency),
+            lib.EXIT_POLICY,
+            {"agent_id": agent_id, "max_concurrency": max_concurrency,
+             "current_tasks": doc.get("current_tasks")})
+
+
+def _claim_task(pdir, project, task_id, agent, client, session_id, config,
+                lease_seconds, takeover=False):
+    """Core atomic claim/takeover. Returns ``(claim, task)``."""
+    lib.ensure_project_active(project, pdir)
+    tasks_by_id = lib.read_profile_tasks(lib.all_tasks(pdir))
+    task = tasks_by_id.get(task_id)
+    if task is None:
+        raise lib.SwarmError("TASK_NOT_FOUND", "task %r not found" % task_id,
+                             lib.EXIT_NOT_FOUND, {"task_id": task_id})
+    # CONTRACT 6.3.2 + 11.4: a live claim always wins the conflict path, even if
+    # the task status has not been flipped to 'claimed' yet by the winner.
+    live = _read_live_claim(pdir, task_id)
+    if live is not None:
+        if not lib.claim_is_expired(live):
+            raise lib.SwarmError(
+                "CLAIM_TAKEN",
+                "%s is held by %s until %s"
+                % (task_id, live.get("agent_id"), live.get("lease_until")),
+                lib.EXIT_CONFLICT,
+                {"task_id": task_id, "holder": live.get("agent_id"),
+                 "lease_until": live.get("lease_until"),
+                 "fencing_token": live.get("fencing_token")})
+        if not takeover:
+            raise lib.SwarmError(
+                "LEASE_EXPIRED",
+                "the claim on %s expired at %s; take it over with "
+                "claim_task.py takeover --task %s --reason ..."
+                % (task_id, live.get("lease_until"), task_id),
+                lib.EXIT_CONFLICT,
+                {"task_id": task_id, "lease_until": live.get("lease_until")})
+    _preconditions(pdir, task, project, tasks_by_id, takeover)
+    _concurrency_check(pdir, agent, task_id)
+
+    created_claim = False
+    claim = None
+    try:
+        claim_seq = None
+        with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
+                      stale_seconds=lib.stale_lock_of(config)):
+            claim_seq = lib.next_claim_seq(pdir, task_id)
+            if takeover:
+                live = _read_live_claim(pdir, task_id)
+                if live is None:
+                    raise lib.SwarmError(
+                        "LEASE_LOST",
+                        "%s has no live claim to take over" % task_id,
+                        lib.EXIT_CONFLICT, {"task_id": task_id})
+                if not lib.claim_is_expired(live):
+                    raise lib.SwarmError(
+                        "CLAIM_TAKEN",
+                        "%s is still held by %s until %s"
+                        % (task_id, live.get("agent_id"),
+                           live.get("lease_until")),
+                        lib.EXIT_CONFLICT,
+                        {"task_id": task_id, "holder": live.get("agent_id"),
+                         "lease_until": live.get("lease_until")})
+                claim_seq = int(live.get("claim_seq") or claim_seq) + 1
+            else:
+                claim = _build_claim(task_id, project["project_id"], claim_seq,
+                                     agent, client, session_id, lease_seconds,
+                                     agent_name=agent)
+                try:
+                    lib.create_json_exclusive(lib.claim_path(pdir, task_id),
+                                              claim)
+                    created_claim = True
+                except FileExistsError:
+                    live = _read_live_claim(pdir, task_id)
+                    if live is not None and not lib.claim_is_expired(live):
+                        raise lib.SwarmError(
+                            "CLAIM_TAKEN",
+                            "%s is held by %s until %s"
+                            % (task_id, live.get("agent_id"),
+                               live.get("lease_until")),
+                            lib.EXIT_CONFLICT,
+                            {"task_id": task_id,
+                             "holder": live.get("agent_id"),
+                             "lease_until": live.get("lease_until"),
+                             "fencing_token": live.get("fencing_token")})
+                    raise lib.SwarmError(
+                        "LEASE_EXPIRED",
+                        "the claim on %s expired; use --takeover to take it over"
+                        % task_id,
+                        lib.EXIT_CONFLICT,
+                        {"task_id": task_id,
+                         "lease_until": (live or {}).get("lease_until")})
+
+        with lib.lock(pdir, "task-{}".format(task_id),
+                      timeout=lib.lock_timeout_of(config),
+                      stale_seconds=lib.stale_lock_of(config)):
+            current = lib.read_task(pdir, task_id)
+            tasks_by_id = lib.read_profile_tasks(lib.all_tasks(pdir))
+            _preconditions(pdir, current, project, tasks_by_id, takeover)
+            if takeover:
+                live = _read_live_claim(pdir, task_id)
+                if live is None:
+                    raise lib.SwarmError(
+                        "LEASE_LOST",
+                        "%s lost its live claim during takeover" % task_id,
+                        lib.EXIT_CONFLICT, {"task_id": task_id})
+                if not lib.claim_is_expired(live):
+                    raise lib.SwarmError(
+                        "CLAIM_TAKEN",
+                        "%s is still held by %s" % (task_id, live.get("agent_id")),
+                        lib.EXIT_CONFLICT,
+                        {"task_id": task_id, "holder": live.get("agent_id")})
+                old_token = live.get("fencing_token")
+                lib.archive_claim(pdir, live, "expired")
+                lib.claim_path(pdir, task_id).unlink()
+                claim = _build_claim(
+                    task_id, project["project_id"],
+                    int(live.get("claim_seq") or 0) + 1, agent, client,
+                    session_id, lease_seconds, agent_name=agent,
+                    takeover_of=old_token)
+                try:
+                    lib.create_json_exclusive(lib.claim_path(pdir, task_id),
+                                              claim)
+                    created_claim = True
+                except FileExistsError:
+                    raise lib.SwarmError(
+                        "CLAIM_TAKEN",
+                        "another agent took over %s first" % task_id,
+                        lib.EXIT_CONFLICT, {"task_id": task_id})
+            merged = copy.deepcopy(current)
+            merged["status"] = "claimed"
+            merged["claim"] = lib.claim_ref(claim)
+            written = lib.write_json_versioned(
+                lib.task_path(pdir, task_id), merged, current.get("version"))
+        return claim, written
+    except Exception:
+        if created_claim and claim is not None:
+            path = lib.claim_path(pdir, task_id)
+            if path.is_file():
+                try:
+                    on_disk = lib.read_json(path)
+                    if on_disk.get("fencing_token") == claim.get("fencing_token"):
+                        path.unlink()
+                except Exception:
+                    pass
+        raise
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+
+def cmd_claim(args, ctx):
+    agent = ctx.require_agent()
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    config = ctx.config
+    lib.ensure_project_active(project, pdir)
+    task_id = args.task
+    lib.ensure_agent(pdir, project["project_id"], agent, ctx.client,
+                     session_id=ctx.session_id, config=config)
+    default_lease = int((project.get("policy") or {}).get(
+        "lease_seconds") or lib.config_get(config, "defaults.lease_seconds", 1800))
+    lease = int(args.lease or default_lease)
+    if lease <= 0:
+        raise lib.SwarmError("USAGE", "--lease must be a positive integer",
+                             lib.EXIT_USAGE)
+    takeover = bool(getattr(args, "takeover", False))
+    claim, task = _claim_task(pdir, project, task_id, agent, ctx.client,
+                              ctx.session_id, config, lease, takeover=takeover)
+    lib.update_agent_tasks(pdir, agent, add=task_id)
+    event_type = "task.taken_over" if takeover else "task.claimed"
+    details = {"fencing_token": claim["fencing_token"],
+               "lease_until": claim["lease_until"],
+               "claim_seq": claim["claim_seq"]}
+    if takeover:
+        details["takeover_of"] = claim.get("takeover_of")
+        details["reason"] = getattr(args, "reason", "") or ""
+    lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
+                   event_type,
+                   "%s %s for %ss (fencing %s)"
+                   % ("took over" if takeover else "claimed", task_id, lease,
+                      claim["fencing_token"]),
+                   task_id=task_id, details=details, config=config)
+    data = {"claim": claim, "task_status": task.get("status"),
+            "task_id": task_id, "lease_seconds": lease}
+    lines = ["%s %s until %s (fencing %s)"
+             % ("took over" if takeover else "claimed", task_id,
+                claim["lease_until"], claim["fencing_token"])]
+    return lib.Result("claim_task." + ("takeover" if takeover else "claim"),
+                      project["project_id"], data, lines)
+
+
+def cmd_takeover(args, ctx):
+    args.takeover = True
+    args.lease = getattr(args, "lease", None)
+    result = cmd_claim(args, ctx)
+    result.command = "claim_task.takeover"
+    return result
+
+
+def cmd_renew(args, ctx):
+    agent = ctx.require_agent()
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    config = ctx.config
+    lib.ensure_project_active(project, pdir)
+    task_id = args.task
+    token = _fencing_token(args)
+    default_lease = int((project.get("policy") or {}).get(
+        "lease_seconds") or lib.config_get(config, "defaults.lease_seconds", 1800))
+    lease = int(args.lease or default_lease)
+    if lease <= 0:
+        raise lib.SwarmError("USAGE", "--lease must be a positive integer",
+                             lib.EXIT_USAGE)
+    with lib.lock(pdir, "task-{}".format(task_id),
+                  timeout=lib.lock_timeout_of(config),
+                  stale_seconds=lib.stale_lock_of(config)):
+        claim = _require_live_claim(pdir, task_id, agent, token)
+        now = lib.ts_str()
+        updated_claim = copy.deepcopy(claim)
+        updated_claim["renewed_at"] = now
+        updated_claim["lease_until"] = lib.ts_add(now, lease)
+        written_claim = lib.write_json_versioned(
+            lib.claim_path(pdir, task_id), updated_claim, claim.get("version"))
+        current = lib.read_task(pdir, task_id)
+        for _ in range(6):
+            if not isinstance(current.get("claim"), dict):
+                raise lib.SwarmError(
+                    "LEASE_LOST",
+                    "%s no longer carries a claim" % task_id,
+                    lib.EXIT_CONFLICT, {"task_id": task_id})
+            if current["claim"].get("fencing_token") != claim["fencing_token"]:
+                raise lib.SwarmError(
+                    "LEASE_LOST",
+                    "%s was taken over by someone else" % task_id,
+                    lib.EXIT_CONFLICT, {"task_id": task_id})
+            merged = copy.deepcopy(current)
+            merged["claim"]["lease_until"] = written_claim["lease_until"]
+            try:
+                lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
+                                         current.get("version"))
+                break
+            except lib.SwarmError as exc:
+                if exc.code != "VERSION_CONFLICT":
+                    raise
+                current = lib.read_task(pdir, task_id)
+    lib.update_agent_tasks(pdir, agent)
+    lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
+                   "task.renewed",
+                   "renewed %s until %s" % (task_id, written_claim["lease_until"]),
+                   task_id=task_id,
+                   details={"lease_until": written_claim["lease_until"],
+                            "fencing_token": claim["fencing_token"]},
+                   config=config)
+    data = {"claim": written_claim, "task_id": task_id, "lease_seconds": lease}
+    lines = ["renewed %s until %s" % (task_id, written_claim["lease_until"])]
+    return lib.Result("claim_task.renew", project["project_id"], data, lines)
+
+
+def cmd_release(args, ctx):
+    agent = ctx.require_agent()
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    config = ctx.config
+    lib.ensure_project_active(project, pdir)
+    task_id = args.task
+    reason = args.reason or ""
+    if not reason:
+        raise lib.SwarmError("USAGE", "--reason is required", lib.EXIT_USAGE)
+    token = _fencing_token(args)
+    with lib.lock(pdir, "task-{}".format(task_id),
+                  timeout=lib.lock_timeout_of(config),
+                  stale_seconds=lib.stale_lock_of(config)):
+        claim = _require_live_claim(pdir, task_id, agent, token)
+        current = lib.read_task(pdir, task_id)
+        if current.get("status") not in ("claimed", "in_progress"):
+            raise lib.SwarmError(
+                "ILLEGAL_TRANSITION",
+                "cannot release %s while it is %r"
+                % (task_id, current.get("status")),
+                lib.EXIT_USAGE,
+                {"task_id": task_id, "status": current.get("status")})
+        claim = copy.deepcopy(claim)
+        claim["release_reason"] = reason
+        lib.archive_claim(pdir, claim, "released")
+        lib.claim_path(pdir, task_id).unlink()
+        merged = copy.deepcopy(current)
+        merged["status"] = "ready"
+        merged["claim"] = None
+        lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
+                                 current.get("version"))
+    lib.update_agent_tasks(pdir, agent, remove=task_id)
+    lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
+                   "task.released",
+                   "released %s: %s" % (task_id, reason),
+                   task_id=task_id,
+                   details={"reason": reason,
+                            "fencing_token": claim["fencing_token"]},
+                   config=config)
+    data = {"task_id": task_id, "from": current.get("status"), "to": "ready",
+            "reason": reason}
+    lines = ["released %s -> ready" % task_id]
+    return lib.Result("claim_task.release", project["project_id"], data, lines)
+
+
+def cmd_start(args, ctx):
+    """Amendment A2: holder-only claimed -> in_progress."""
+    agent = ctx.require_agent()
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    config = ctx.config
+    lib.ensure_project_active(project, pdir)
+    task_id = args.task
+    token = _fencing_token(args)
+    reason = getattr(args, "reason", None) or ""
+    with lib.lock(pdir, "task-{}".format(task_id),
+                  timeout=lib.lock_timeout_of(config),
+                  stale_seconds=lib.stale_lock_of(config)):
+        claim = _require_live_claim(pdir, task_id, agent, token)
+        current = lib.read_task(pdir, task_id)
+        if current.get("status") != "claimed":
+            raise lib.SwarmError(
+                "ILLEGAL_TRANSITION",
+                "claim_task.py start requires status claimed, %s is %r"
+                % (task_id, current.get("status")),
+                lib.EXIT_USAGE,
+                {"task_id": task_id, "status": current.get("status")})
+        embedded = current.get("claim") or {}
+        if embedded.get("fencing_token") != claim["fencing_token"]:
+            raise lib.SwarmError(
+                "LEASE_LOST",
+                "task claim fencing token does not match the live claim",
+                lib.EXIT_CONFLICT, {"task_id": task_id})
+        merged = copy.deepcopy(current)
+        merged["status"] = "in_progress"
+        lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
+                                 current.get("version"))
+    lib.update_agent_tasks(pdir, agent)
+    lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
+                   "task.updated", "%s claimed -> in_progress" % task_id,
+                   task_id=task_id,
+                   details={"from": "claimed", "to": "in_progress",
+                            "reason": reason},
+                   config=config)
+    data = {"task_id": task_id, "from": "claimed", "to": "in_progress",
+            "reason": reason, "fencing_token": claim["fencing_token"]}
+    lines = ["%s: claimed -> in_progress" % task_id]
+    return lib.Result("claim_task.start", project["project_id"], data, lines)
+
+
+def cmd_status(args, ctx):
+    lib.require_home(ctx.home)
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    task = lib.read_task(pdir, args.task)
+    claim = _read_live_claim(pdir, args.task)
+    expired = lib.claim_is_expired(claim) if claim else False
+    holder = claim.get("agent_id") if claim else None
+    data = {
+        "task_id": args.task,
+        "task_status": task.get("status"),
+        "claim": claim,
+        "live": claim is not None,
+        "expired": expired,
+        "holder": holder,
+    }
+    if claim is None:
+        lines = ["%s: %s, no live claim" % (args.task, task.get("status"))]
+    else:
+        lines = ["%s: %s, held by %s until %s%s"
+                 % (args.task, task.get("status"), holder,
+                    claim.get("lease_until"),
+                    " (EXPIRED)" if expired else "")]
+    return lib.Result("claim_task.status", project["project_id"], data, lines)
+
+
+def _claimable_tasks(pdir, project, agent_doc):
+    tasks_by_id = lib.read_profile_tasks(lib.all_tasks(pdir))
+    claimable = []
+    for task in lib.all_tasks(pdir):
+        if task.get("status") != "ready" or task.get("claim") is not None:
+            continue
+        if lib.claim_path(pdir, task.get("task_id")).is_file():
+            continue
+        ok, _problems = lib.task_deps_satisfied(pdir, task, tasks_by_id)
+        if not ok:
+            continue
+        policy = project.get("policy") or {}
+        if (task.get("risk_level") == "high"
+                and policy.get("require_verification", True)
+                and not (task.get("approval") or {}).get("approved_by")):
+            continue
+        if task.get("task_id") in (agent_doc.get("current_tasks") or []):
+            continue
+        claimable.append(task)
+    return claimable, tasks_by_id
+
+
+def cmd_available(args, ctx):
+    agent = ctx.require_agent()
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    config = ctx.config
+    agent_doc = _agent_doc_or_default(pdir, project["project_id"], agent,
+                                      ctx.client)
+    tasks, _tasks_by_id = _claimable_tasks(pdir, project, agent_doc)
+    signals = lib.all_pheromone_signals(pdir)
+    scored = []
+    for task in tasks:
+        result = lib.score_task(task, agent_doc, project, config, signals)
+        scored.append({
+            "task_id": task.get("task_id"),
+            "title": task.get("title"),
+            "type": task.get("type"),
+            "priority": task.get("priority"),
+            "risk_level": task.get("risk_level"),
+            "estimated_cost": task.get("estimated_cost"),
+            "benefit": task.get("benefit"),
+            "deadline": task.get("deadline"),
+            "dependencies": task.get("dependencies") or [],
+            "required_capabilities": task.get("required_capabilities") or [],
+            "score": result["score"],
+            "final": result["final"],
+            "components": result["components"],
+            "pheromone_boost": result["pheromone_boost"],
+            "exploration_pick": lib.is_exploration_candidate(task,
+                                                             result["components"]),
+        })
+    scored.sort(key=lambda item: item["final"], reverse=True)
+    limit = int(getattr(args, "limit", 10) or 10)
+    scored = scored[: max(1, limit)]
+    data = {
+        "agent": {"agent_id": agent,
+                  "capabilities": agent_doc.get("capabilities") or [],
+                  "max_concurrency": agent_doc.get("max_concurrency"),
+                  "current_tasks": agent_doc.get("current_tasks") or []},
+        "tasks": scored,
+        "count": len(scored),
+    }
+    lines = ["%s  %-8s final=%+.3f  %s"
+             % (item["task_id"], item["type"], item["final"], item["title"])
+             for item in scored]
+    if not lines:
+        lines = ["no claimable tasks"]
+    return lib.Result("claim_task.available", project["project_id"], data, lines)
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def add_subcommands(subparsers, top):
+    claim = lib.add_subcommand(subparsers, "claim", "atomically claim a task")
+    claim.add_argument("--task", required=True)
+    claim.add_argument("--lease", type=int)
+    claim.add_argument("--takeover", action="store_true")
+    claim.set_defaults(handler=cmd_claim)
+
+    takeover = lib.add_subcommand(subparsers, "takeover",
+                                  "take over an expired claim")
+    takeover.add_argument("--task", required=True)
+    takeover.add_argument("--lease", type=int)
+    takeover.add_argument("--reason", required=True)
+    takeover.set_defaults(handler=cmd_takeover)
+
+    renew = lib.add_subcommand(subparsers, "renew", "extend a live lease")
+    renew.add_argument("--task", required=True)
+    renew.add_argument("--lease", type=int)
+    renew.add_argument("--fencing-token", dest="fencing_token")
+    renew.set_defaults(handler=cmd_renew)
+
+    release = lib.add_subcommand(subparsers, "release", "release a live claim")
+    release.add_argument("--task", required=True)
+    release.add_argument("--reason", required=True)
+    release.add_argument("--fencing-token", dest="fencing_token")
+    release.set_defaults(handler=cmd_release)
+
+    start = lib.add_subcommand(subparsers, "start",
+                               "claimed -> in_progress (holder only)")
+    start.add_argument("--task", required=True)
+    start.add_argument("--reason")
+    start.add_argument("--fencing-token", dest="fencing_token")
+    start.set_defaults(handler=cmd_start)
+
+    status = lib.add_subcommand(subparsers, "status", "show the live claim")
+    status.add_argument("--task", required=True)
+    status.set_defaults(handler=cmd_status)
+
+    available = lib.add_subcommand(subparsers, "available",
+                                   "list claimable tasks with scores")
+    available.add_argument("--limit", type=int, default=10)
+    available.set_defaults(handler=cmd_available)
+
+
+def _handler(args, ctx):
+    handler = getattr(args, "handler", None)
+    if handler is None:
+        raise lib.SwarmError(
+            "USAGE",
+            "a subcommand is required: claim|takeover|renew|release|start|status|available",
+            lib.EXIT_USAGE)
+    return handler(args, ctx)
+
+
+def main(argv=None):
+    return lib.run("claim_task", __doc__, add_subcommands, _handler, argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,46 @@
+{
+  "delivery_id": "DL-___",
+  "project_id": "{{PROJECT_ID}}",
+  "task_id": "T-___",
+  "agent_id": "{{AGENT_ID}}",
+  "status": "submitted",
+  "summary": "What was delivered, in two sentences.",
+  "artifacts": [
+    {
+      "path": "artifacts/example.md",
+      "sha256": "<64 hex chars, from publish_event.py or sha256sum>",
+      "bytes": 0
+    }
+  ],
+  "tests": [
+    {
+      "command": "python -m unittest discover -s tests",
+      "exit_code": 0,
+      "result_path": "tests/unit.out"
+    }
+  ],
+  "acceptance": [
+    {
+      "criterion": "Exact copy of one task acceptance_criteria entry",
+      "passed": true,
+      "evidence": "artifacts/example.md#L10 or tests/unit.out"
+    }
+  ],
+  "known_limits": [
+    "What this delivery intentionally does not cover."
+  ],
+  "follow_ups": [
+    "Suggested next task, if any."
+  ],
+  "checks": {
+    "artifacts_exist": true,
+    "hashes_match": true,
+    "tests_passed": true,
+    "acceptance_complete": true
+  },
+  "submitted_at": "{{CREATED_AT}}",
+  "verified_at": null,
+  "verified_by": null,
+  "notes": "",
+  "version": 1
+}

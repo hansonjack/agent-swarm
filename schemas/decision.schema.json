@@ -1,0 +1,185 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-swarm Decision",
+  "description": "Decision record at decisions/<decision_id>.json (CONTRACT §4.9). Additional properties are rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "decision_id",
+    "project_id",
+    "title",
+    "status",
+    "proposed_by",
+    "proposed_at",
+    "options",
+    "decision",
+    "rationale",
+    "evidence",
+    "dissent",
+    "decided_by",
+    "decided_at",
+    "affected_tasks",
+    "version"
+  ],
+  "properties": {
+    "decision_id": {
+      "$ref": "#/definitions/decision_id"
+    },
+    "project_id": {
+      "$ref": "#/definitions/project_id"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Decision title."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "proposed",
+        "decided",
+        "revisiting",
+        "superseded"
+      ],
+      "description": "Decision status enum (CONTRACT §4.9)."
+    },
+    "proposed_by": {
+      "$ref": "#/definitions/agent_id"
+    },
+    "proposed_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "options": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/option"
+      },
+      "minItems": 1,
+      "description": "Considered options; >= 1 item (CONTRACT §4.9)."
+    },
+    "decision": {
+      "type": "string",
+      "description": "Chosen option text; \"\" while status is proposed (CONTRACT §4.9)."
+    },
+    "rationale": {
+      "type": "string",
+      "description": "Why the decision was made; \"\" when not yet decided."
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Evidence references. Default []."
+    },
+    "dissent": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Recorded dissent. Default []."
+    },
+    "decided_by": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Agent id or \"user:<id>\" that decided; null while status is proposed (CONTRACT §4.9)."
+    },
+    "decided_at": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Decision timestamp; null while status is proposed (CONTRACT §4.9)."
+    },
+    "affected_tasks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/task_id"
+      },
+      "uniqueItems": true,
+      "description": "Task ids affected by the decision. Default []."
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "CAS version, incremented on every write (CONTRACT §6.2)."
+    }
+  },
+  "definitions": {
+    "decision_id": {
+      "type": "string",
+      "pattern": "^D-[0-9]{3,}$",
+      "description": "Format D-<3+ digits> (CONTRACT §3)."
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^P-[a-z0-9][a-z0-9-]{0,39}-[0-9a-f]{6,16}$",
+      "description": "Format P-<slug>-<6..16 hex> (CONTRACT §3; A15.1 deterministic ids are P-goal-<12hex>)."
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^T-[0-9]{3,}$",
+      "description": "Format T-<3+ digits> (CONTRACT §3)."
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]{1,59}$",
+      "description": "Format A-<client>-<slug> (CONTRACT §3)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC RFC3339 with seconds precision (CONTRACT §3)."
+    },
+    "option": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "option",
+        "pros",
+        "cons",
+        "evidence"
+      ],
+      "description": "One decision option (CONTRACT §4.9).",
+      "properties": {
+        "option": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Option name/text."
+        },
+        "pros": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Advantages. Default []."
+        },
+        "cons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Disadvantages. Default []."
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Evidence for this option. Default []."
+        }
+      }
+    }
+  }
+}

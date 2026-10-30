@@ -1,0 +1,304 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-swarm PROJECT.json",
+  "description": "Project document at projects/<project_id>/PROJECT.json (CONTRACT §4.2). Keys are written in this order; additionalProperties is false.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "project_id",
+    "name",
+    "status",
+    "phase",
+    "created_at",
+    "created_by",
+    "updated_at",
+    "version",
+    "goal",
+    "policy"
+  ],
+  "properties": {
+    "project_id": {
+      "$ref": "#/definitions/project_id"
+    },
+    "goal_key": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "Deterministic goal identity (sha256 of normalized goal text, first 16 hex). Optional; written by discover_project.py enter."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable project name."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "active",
+        "paused",
+        "completed",
+        "archived"
+      ],
+      "description": "Project status enum (CONTRACT §4.2)."
+    },
+    "phase": {
+      "type": "string",
+      "enum": [
+        "discovery",
+        "design",
+        "implementation",
+        "integration"
+      ],
+      "description": "Project phase enum (CONTRACT §4.2). Drives the exploration ratio (§8.2)."
+    },
+    "created_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "created_by": {
+      "$ref": "#/definitions/agent_id"
+    },
+    "updated_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "CAS version, incremented on every write (CONTRACT §6.2)."
+    },
+    "owner": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/agent_id"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional; default null. Agent id of the current project owner, or null."
+    },
+    "plan_version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional; default 1. Plan revision counter (PLAN.md)."
+    },
+    "goal": {
+      "$ref": "#/definitions/goal"
+    },
+    "policy": {
+      "$ref": "#/definitions/policy"
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/link"
+      },
+      "description": "Optional; default []. Cross-project links appended by discover_project.py link."
+    },
+    "memory": {
+      "$ref": "#/definitions/memory",
+      "description": "Optional; absent means {\"openviking_enabled\": false}."
+    }
+  },
+  "definitions": {
+    "project_id": {
+      "type": "string",
+      "pattern": "^P-[a-z0-9][a-z0-9-]{0,39}-[0-9a-f]{6,16}$",
+      "description": "Format P-<slug>-<6..16 hex> (CONTRACT §3; A15.1 deterministic ids are P-goal-<12hex>)."
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]{1,59}$",
+      "description": "Format A-<client>-<slug> (CONTRACT §3)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC RFC3339 with seconds precision (CONTRACT §3)."
+    },
+    "client": {
+      "type": "string",
+      "enum": [
+        "dsh",
+        "zcode",
+        "workbuddy",
+        "qwen",
+        "claude-code",
+        "codex",
+        "doubao",
+        "other"
+      ],
+      "description": "Client name enum (CONTRACT §4.7)."
+    },
+    "link": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project_id",
+        "relation",
+        "reason",
+        "created_at",
+        "created_by"
+      ],
+      "description": "One entry of PROJECT.json links[]. CONTRACT §4.2 does not define the link object shape; this matches the shape emitted by discover_project.py link (§7.3).",
+      "properties": {
+        "project_id": {
+          "$ref": "#/definitions/project_id",
+          "description": "The linked project id (the --to PROJECT_ID argument)."
+        },
+        "relation": {
+          "type": "string",
+          "enum": [
+            "related",
+            "supersedes",
+            "superseded_by"
+          ],
+          "description": "Link relation enum (CONTRACT §7.3)."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the link exists."
+        },
+        "created_at": {
+          "$ref": "#/definitions/timestamp"
+        },
+        "created_by": {
+          "$ref": "#/definitions/agent_id"
+        }
+      }
+    },
+    "goal_budget": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Free-form map explicitly allowed by CONTRACT §4. Known keys are typed; other keys are preserved.",
+      "properties": {
+        "max_tasks": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Goal-level task cap."
+        },
+        "max_agent_sessions": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Goal-level agent-session cap."
+        }
+      }
+    },
+    "goal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "statement",
+        "outcomes",
+        "deliverables",
+        "acceptance_criteria",
+        "constraints",
+        "risks"
+      ],
+      "description": "Project goal block (CONTRACT §4.2, A15.1). Text lists are arrays of non-empty strings; empty arrays are valid (discover_project.py enter defaults them to []).",
+      "properties": {
+        "statement": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8000,
+          "description": "End state / raw goal text, trimmed; non-empty, max 8000 chars (CONTRACT §4.2, A15.1)."
+        },
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Observable outcomes. Default []."
+        },
+        "deliverables": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Paths or artifact names. Default []."
+        },
+        "acceptance_criteria": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Verifiable project-level criteria. Default []."
+        },
+        "constraints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Constraints. Default []."
+        },
+        "risks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Risks. Default []."
+        },
+        "budget": {
+          "$ref": "#/definitions/goal_budget",
+          "description": "Optional; free-form goal budget map (e.g. {\"max_tasks\": 40, \"max_agent_sessions\": 10})."
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Free-form map explicitly allowed by CONTRACT §4. Known keys are typed; other keys are preserved.",
+      "properties": {
+        "lease_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Project-level lease override in seconds (CONTRACT §4.2 example: 1800)."
+        },
+        "require_verification": {
+          "type": "boolean",
+          "description": "Whether completed requires a verified delivery (CONTRACT §4.2 example: true)."
+        },
+        "require_independent_verification_for_high_risk": {
+          "type": "boolean",
+          "description": "Self-verification guard for risk_level high (CONTRACT §4.2 example: true)."
+        },
+        "high_impact_actions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Actions needing human approval (CONTRACT §4.2 example: deploy, payment, delete-data, publish)."
+        },
+        "allowed_clients": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/client"
+          },
+          "uniqueItems": true,
+          "description": "Empty array = all clients allowed (CONTRACT §4.2)."
+        }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "openviking_enabled"
+      ],
+      "description": "Project memory wiring. Optional top-level field; absent means {\"openviking_enabled\": false}.",
+      "properties": {
+        "openviking_enabled": {
+          "type": "boolean",
+          "description": "Whether OpenViking long-term memory is used for this project. Default false."
+        }
+      }
+    }
+  }
+}

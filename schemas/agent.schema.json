@@ -1,0 +1,130 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-swarm Agent",
+  "description": "Agent registry document at agents/<agent_id>.json (CONTRACT §4.7). Additional properties are rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "agent_id",
+    "client",
+    "capabilities",
+    "status",
+    "max_concurrency",
+    "current_tasks",
+    "joined_at",
+    "last_seen",
+    "metadata",
+    "version"
+  ],
+  "properties": {
+    "agent_id": {
+      "$ref": "#/definitions/agent_id"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional; default = agent_id. Display name (e.g. \"dsh-host01\")."
+    },
+    "client": {
+      "$ref": "#/definitions/client"
+    },
+    "session_id": {
+      "type": "string",
+      "description": "Optional; default \"\". Client session id."
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/capability"
+      },
+      "uniqueItems": true,
+      "description": "Capabilities this agent offers; subset of the capability enum (CONTRACT §4.7)."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "active",
+        "idle",
+        "offline",
+        "busy"
+      ],
+      "description": "Agent status enum (CONTRACT §4.7)."
+    },
+    "max_concurrency": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum concurrent tasks (positive integer); claim fails with BUDGET_EXCEEDED when current_tasks is full (CONTRACT §7.5)."
+    },
+    "current_tasks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/task_id"
+      },
+      "uniqueItems": true,
+      "description": "Task ids currently claimed by this agent."
+    },
+    "joined_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "last_seen": {
+      "$ref": "#/definitions/timestamp",
+      "description": "Last heartbeat/join timestamp."
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Free-form map explicitly allowed by CONTRACT §4. Known keys are typed; other keys are preserved."
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "CAS version, incremented on every write (CONTRACT §6.2)."
+    }
+  },
+  "definitions": {
+    "agent_id": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]{1,59}$",
+      "description": "Format A-<client>-<slug> (CONTRACT §3)."
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^T-[0-9]{3,}$",
+      "description": "Format T-<3+ digits> (CONTRACT §3)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC RFC3339 with seconds precision (CONTRACT §3)."
+    },
+    "client": {
+      "type": "string",
+      "enum": [
+        "dsh",
+        "zcode",
+        "workbuddy",
+        "qwen",
+        "claude-code",
+        "codex",
+        "doubao",
+        "other"
+      ],
+      "description": "Client name enum (CONTRACT §4.7)."
+    },
+    "capability": {
+      "type": "string",
+      "enum": [
+        "research",
+        "design",
+        "implementation",
+        "testing",
+        "integration",
+        "verification",
+        "documentation",
+        "operations"
+      ],
+      "description": "Capability enum (CONTRACT §4.7)."
+    }
+  }
+}

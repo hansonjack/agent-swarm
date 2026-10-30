@@ -1,0 +1,78 @@
+{
+  "title": "Research client capabilities",
+  "type": "research",
+  "objective": "Collect official evidence about skill loading and script execution for at least three clients.",
+  "inputs": [
+    "GOAL.md",
+    "reference/cross-client-setup.md"
+  ],
+  "outputs": [
+    "artifacts/research-notes.md"
+  ],
+  "dependencies": [],
+  "acceptance_criteria": [
+    "notes name at least three clients",
+    "each finding is marked verified or assumed",
+    "every finding cites a source"
+  ],
+  "required_capabilities": [
+    "research"
+  ],
+  "estimated_cost": 3,
+  "priority": 80,
+  "risk_level": "low",
+  "benefit": 80,
+  "tags": [
+    "research"
+  ],
+  "task_id": "T-001",
+  "project_id": "P-goal-d2da9b021254",
+  "created_by": "A-dsh-demo",
+  "created_at": "2026-10-30T04:26:10Z",
+  "updated_at": "2026-10-30T04:26:11Z",
+  "version": 4,
+  "claim": null,
+  "result": {
+    "summary": "Capability research notes with an evidence table and explicit assumption list.",
+    "artifacts": [
+      {
+        "path": "artifacts/research-notes.md",
+        "sha256": "6883756089d2e76f44c351449f5b18c52afddc576e1a76bd2d6a6c44846cf1c6",
+        "bytes": 832
+      }
+    ],
+    "evidence": [
+      "artifacts/research-notes.md table rows",
+      "artifacts/research-notes.md table columns",
+      "artifacts/research-notes.md Evidence column"
+    ],
+    "tests": [
+      {
+        "command": "python -c \"import pathlib; assert pathlib.Path('artifacts/research-notes.md').exists()\"",
+        "exit_code": 0,
+        "result_path": null
+      }
+    ],
+    "known_limits": [
+      "Only DSH was directly testable on this machine."
+    ],
+    "follow_ups": [
+      "Re-verify assumed rows on machines that have those clients."
+    ],
+    "delivery_id": "DL-001",
+    "verified_by": "A-claude-demo",
+    "verified_at": "2026-10-30T04:26:11Z"
+  },
+  "parent_task_id": null,
+  "deadline": null,
+  "discovery_reason": null,
+  "dedup": null,
+  "supersedes": null,
+  "notes": "",
+  "retry": {
+    "count": 0,
+    "max": 3
+  },
+  "approval": null,
+  "status": "completed"
+}

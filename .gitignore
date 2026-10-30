@@ -1,0 +1,10 @@
+# Windows / editor junk
+__pycache__/
+*.py[cod]
+*.tmp.*
+.DS_Store
+Thumbs.db
+
+# local swarm runtime state (never commit)
+.agent-swarm/
+*.log

@@ -1,0 +1,146 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-swarm Pheromone signal",
+  "description": "Pheromone signal document at board/pheromone/<signal_id>.json (CONTRACT §4.10). Additional properties are rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "signal_id",
+    "project_id",
+    "kind",
+    "capability_tags",
+    "task_ids",
+    "p0",
+    "lambda",
+    "created_at",
+    "note",
+    "evidence_refs",
+    "version"
+  ],
+  "properties": {
+    "signal_id": {
+      "$ref": "#/definitions/signal_id"
+    },
+    "project_id": {
+      "$ref": "#/definitions/project_id"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "success_path",
+        "failure_path",
+        "knowledge_reuse",
+        "collaboration_need",
+        "congestion",
+        "verified_constraint"
+      ],
+      "description": "Pheromone kind enum (CONTRACT §4.10)."
+    },
+    "capability_tags": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/capability"
+      },
+      "uniqueItems": true,
+      "description": "Capabilities this signal applies to; matched against task.required_capabilities (CONTRACT §8.1)."
+    },
+    "task_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/task_id"
+      },
+      "uniqueItems": true,
+      "description": "Tasks this signal was learned from; matched against task_id (CONTRACT §8.1)."
+    },
+    "p0": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1,
+      "description": "Initial strength in (0,1]; decayed strength = clamp(p0 * exp(-lambda * age_days), 0, 1) (CONTRACT §4.10, §8.3). Never mutated."
+    },
+    "lambda": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Decay lambda (>= 0); default per kind from swarm.config.json pheromone.decay_lambda_by_kind (CONTRACT §8.3)."
+    },
+    "created_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "updated_at": {
+      "$ref": "#/definitions/timestamp",
+      "description": "Optional; default = created_at."
+    },
+    "note": {
+      "type": "string",
+      "description": "Human-readable signal note; may be \"\" when none was given (CONTRACT §7.8 --note is optional)."
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Evidence references; must be non-empty — evidence or it is not a signal (CONTRACT §4.10)."
+    },
+    "agent_id": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/agent_id"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional; default null. Agent that observed the signal."
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "CAS version, incremented on every write (CONTRACT §6.2)."
+    }
+  },
+  "definitions": {
+    "signal_id": {
+      "type": "string",
+      "pattern": "^PH-[0-9]{3,}$",
+      "description": "Format PH-<3+ digits> (CONTRACT §3)."
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^P-[a-z0-9][a-z0-9-]{0,39}-[0-9a-f]{6,16}$",
+      "description": "Format P-<slug>-<6..16 hex> (CONTRACT §3; A15.1 deterministic ids are P-goal-<12hex>)."
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^T-[0-9]{3,}$",
+      "description": "Format T-<3+ digits> (CONTRACT §3)."
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]{1,59}$",
+      "description": "Format A-<client>-<slug> (CONTRACT §3)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC RFC3339 with seconds precision (CONTRACT §3)."
+    },
+    "capability": {
+      "type": "string",
+      "enum": [
+        "research",
+        "design",
+        "implementation",
+        "testing",
+        "integration",
+        "verification",
+        "documentation",
+        "operations"
+      ],
+      "description": "Capability enum (CONTRACT §4.7)."
+    }
+  }
+}

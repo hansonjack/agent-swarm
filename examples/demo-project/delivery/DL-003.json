@@ -1,0 +1,49 @@
+{
+  "task_id": "T-003",
+  "summary": "Independent verification notes; assumed rows left assumed.",
+  "artifacts": [
+    {
+      "path": "artifacts/verification-notes.md",
+      "sha256": "6be8fc400a447ebc59e5f5b0457db0af384fd18075776b2e96f8cf653afe1989",
+      "bytes": 385
+    }
+  ],
+  "tests": [
+    {
+      "command": "python -c \"import pathlib; t=pathlib.Path('artifacts/verification-notes.md').read_text(encoding='utf-8'); assert 'assumed' in t\"",
+      "exit_code": 0,
+      "result_path": null
+    }
+  ],
+  "acceptance": [
+    {
+      "criterion": "every matrix row is cross-checked against an evidence source",
+      "passed": true,
+      "evidence": "artifacts/verification-notes.md bullets"
+    },
+    {
+      "criterion": "unsupported or unverifiable rows are listed explicitly",
+      "passed": true,
+      "evidence": "artifacts/verification-notes.md"
+    }
+  ],
+  "known_limits": [
+    "Verification could only cover evidence present in the shared project."
+  ],
+  "follow_ups": [],
+  "delivery_id": "DL-003",
+  "project_id": "P-goal-d2da9b021254",
+  "agent_id": "A-claude-demo",
+  "status": "verified",
+  "notes": "",
+  "checks": {
+    "artifacts_exist": true,
+    "hashes_match": true,
+    "tests_passed": true,
+    "acceptance_complete": true
+  },
+  "submitted_at": "2026-10-30T04:26:12Z",
+  "verified_at": "2026-10-30T04:26:12Z",
+  "verified_by": "A-dsh-demo",
+  "version": 2
+}

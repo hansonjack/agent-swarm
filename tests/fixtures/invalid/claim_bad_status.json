@@ -1,0 +1,17 @@
+{
+  "task_id": "T-001",
+  "project_id": "P-agent-swarm-3f9a2c",
+  "claim_seq": 2,
+  "agent_id": "A-dsh-host01",
+  "agent_name": "dsh-host01",
+  "client": "dsh",
+  "session_id": "sess-abc",
+  "claimed_at": "2026-10-30T02:30:00Z",
+  "lease_until": "2026-10-30T03:00:00Z",
+  "renewed_at": "2026-10-30T02:30:00Z",
+  "fencing_token": "2-9f3a2b7c",
+  "status": "weird",
+  "takeover_of": "1-1a2b3c4d",
+  "release_reason": null,
+  "version": 1
+}

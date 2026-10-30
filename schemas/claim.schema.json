@@ -1,0 +1,144 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-swarm Claim",
+  "description": "Claim document at board/claims/<task_id>.json while live; terminal claims live in board/claims/history/ (CONTRACT §4.4). Additional properties are rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_id",
+    "project_id",
+    "claim_seq",
+    "agent_id",
+    "client",
+    "claimed_at",
+    "lease_until",
+    "renewed_at",
+    "fencing_token",
+    "status",
+    "version"
+  ],
+  "properties": {
+    "task_id": {
+      "$ref": "#/definitions/task_id"
+    },
+    "project_id": {
+      "$ref": "#/definitions/project_id"
+    },
+    "claim_seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Claim sequence >= 1; never reused (CONTRACT §3, §2.2)."
+    },
+    "agent_id": {
+      "$ref": "#/definitions/agent_id"
+    },
+    "agent_name": {
+      "type": "string",
+      "description": "Optional; default \"\". Display name of the claiming agent."
+    },
+    "client": {
+      "$ref": "#/definitions/client"
+    },
+    "session_id": {
+      "type": "string",
+      "description": "Optional; default \"\". Client session id."
+    },
+    "claimed_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "lease_until": {
+      "$ref": "#/definitions/timestamp",
+      "description": "Lease expiry timestamp; lease_until <= now means expired (CONTRACT §6.3)."
+    },
+    "renewed_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "fencing_token": {
+      "$ref": "#/definitions/fencing_token"
+    },
+    "status": {
+      "$ref": "#/definitions/claim_status",
+      "description": "Claim status. Live claim files always store active; history files record the terminal status (CONTRACT §4.4)."
+    },
+    "takeover_of": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/fencing_token"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional; default null. Fencing token of the expired claim this claim took over (CONTRACT §6.3)."
+    },
+    "release_reason": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional; default null. Reason recorded on release (CONTRACT §7.5)."
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "CAS version, incremented on every write (CONTRACT §6.2)."
+    }
+  },
+  "definitions": {
+    "project_id": {
+      "type": "string",
+      "pattern": "^P-[a-z0-9][a-z0-9-]{0,39}-[0-9a-f]{6,16}$",
+      "description": "Format P-<slug>-<6..16 hex> (CONTRACT §3; A15.1 deterministic ids are P-goal-<12hex>)."
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^T-[0-9]{3,}$",
+      "description": "Format T-<3+ digits> (CONTRACT §3)."
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]{1,59}$",
+      "description": "Format A-<client>-<slug> (CONTRACT §3)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC RFC3339 with seconds precision (CONTRACT §3)."
+    },
+    "client": {
+      "type": "string",
+      "enum": [
+        "dsh",
+        "zcode",
+        "workbuddy",
+        "qwen",
+        "claude-code",
+        "codex",
+        "doubao",
+        "other"
+      ],
+      "description": "Client name enum (CONTRACT §4.7)."
+    },
+    "fencing_token": {
+      "type": "string",
+      "pattern": "^[0-9]+-[0-9a-f]{8}$",
+      "description": "Format <claim_seq>-<8hex> (CONTRACT §3). Any renew/release/complete must present the live token (CONTRACT §6.3)."
+    },
+    "claim_status": {
+      "type": "string",
+      "enum": [
+        "active",
+        "released",
+        "expired",
+        "taken_over",
+        "completed"
+      ],
+      "description": "Claim status enum (CONTRACT §4.4)."
+    }
+  }
+}

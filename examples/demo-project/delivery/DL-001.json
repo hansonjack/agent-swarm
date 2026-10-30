@@ -1,0 +1,56 @@
+{
+  "task_id": "T-001",
+  "summary": "Capability research notes with an evidence table and explicit assumption list.",
+  "artifacts": [
+    {
+      "path": "artifacts/research-notes.md",
+      "sha256": "6883756089d2e76f44c351449f5b18c52afddc576e1a76bd2d6a6c44846cf1c6",
+      "bytes": 832
+    }
+  ],
+  "tests": [
+    {
+      "command": "python -c \"import pathlib; assert pathlib.Path('artifacts/research-notes.md').exists()\"",
+      "exit_code": 0,
+      "result_path": null
+    }
+  ],
+  "acceptance": [
+    {
+      "criterion": "notes name at least three clients",
+      "passed": true,
+      "evidence": "artifacts/research-notes.md table rows"
+    },
+    {
+      "criterion": "each finding is marked verified or assumed",
+      "passed": true,
+      "evidence": "artifacts/research-notes.md table columns"
+    },
+    {
+      "criterion": "every finding cites a source",
+      "passed": true,
+      "evidence": "artifacts/research-notes.md Evidence column"
+    }
+  ],
+  "known_limits": [
+    "Only DSH was directly testable on this machine."
+  ],
+  "follow_ups": [
+    "Re-verify assumed rows on machines that have those clients."
+  ],
+  "delivery_id": "DL-001",
+  "project_id": "P-goal-d2da9b021254",
+  "agent_id": "A-dsh-demo",
+  "status": "verified",
+  "notes": "",
+  "checks": {
+    "artifacts_exist": true,
+    "hashes_match": true,
+    "tests_passed": true,
+    "acceptance_complete": true
+  },
+  "submitted_at": "2026-10-30T04:26:11Z",
+  "verified_at": "2026-10-30T04:26:11Z",
+  "verified_by": "A-claude-demo",
+  "version": 2
+}

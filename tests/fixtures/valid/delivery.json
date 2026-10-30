@@ -1,0 +1,45 @@
+{
+  "delivery_id": "DL-001",
+  "project_id": "P-agent-swarm-3f9a2c",
+  "task_id": "T-001",
+  "agent_id": "A-dsh-host01",
+  "status": "submitted",
+  "summary": "What was actually delivered.",
+  "artifacts": [
+    {
+      "path": "artifacts/report.md",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "bytes": 1234
+    }
+  ],
+  "tests": [
+    {
+      "command": "python -m unittest discover -s tests",
+      "exit_code": 0,
+      "result_path": "tests/out.txt"
+    }
+  ],
+  "acceptance": [
+    {
+      "criterion": "Every state transition is defined",
+      "passed": true,
+      "evidence": "artifacts/report.md#L10"
+    }
+  ],
+  "known_limits": [
+    "..."
+  ],
+  "follow_ups": [
+    "..."
+  ],
+  "checks": {
+    "artifacts_exist": true,
+    "hashes_match": true,
+    "tests_passed": true,
+    "acceptance_complete": true
+  },
+  "submitted_at": "2026-10-30T03:00:00Z",
+  "verified_at": null,
+  "verified_by": null,
+  "version": 1
+}

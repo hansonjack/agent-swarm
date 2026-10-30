@@ -1,0 +1,32 @@
+{
+  "task_id": "T-003",
+  "from_agent": "A-claude-demo",
+  "to_agent": null,
+  "created_at": "2026-10-30T04:26:12Z",
+  "completed_work": [
+    "Independent verification finished; matrix checked row by row."
+  ],
+  "artifact_paths": [
+    "artifacts/verification-notes.md"
+  ],
+  "verification": {
+    "status": "passed",
+    "notes": "Evidence cross-check recorded per row."
+  },
+  "open_issues": [
+    "Claude Code and Codex rows remain assumed until tested on hosts that have them."
+  ],
+  "risks": [
+    "A later agent might treat assumed rows as verified."
+  ],
+  "recommended_next_steps": [
+    "Run reference/cross-client-setup.md on hosts with those clients."
+  ],
+  "unverified_assumptions": [
+    "Official skill-directory paths for Claude Code and Codex."
+  ],
+  "claim_fencing_token": "1-71109764",
+  "handoff_id": "H-001",
+  "project_id": "P-goal-d2da9b021254",
+  "version": 1
+}

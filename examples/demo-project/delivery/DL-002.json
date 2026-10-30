@@ -1,0 +1,49 @@
+{
+  "task_id": "T-002",
+  "summary": "Capability matrix with verified/assumed column and rule for promotion.",
+  "artifacts": [
+    {
+      "path": "artifacts/capability-matrix.md",
+      "sha256": "a844c4f975420e002e6635e214e46334d4fe699ca448e9341ef07fc56bbe5ee0",
+      "bytes": 439
+    }
+  ],
+  "tests": [
+    {
+      "command": "python -c \"import pathlib; t=pathlib.Path('artifacts/capability-matrix.md').read_text(encoding='utf-8'); assert t.count('|') > 12\"",
+      "exit_code": 0,
+      "result_path": null
+    }
+  ],
+  "acceptance": [
+    {
+      "criterion": "matrix lists at least 3 clients with a verified/assumed column",
+      "passed": true,
+      "evidence": "artifacts/capability-matrix.md table"
+    },
+    {
+      "criterion": "every matrix row cites an evidence source",
+      "passed": true,
+      "evidence": "artifacts/capability-matrix.md intro links research notes"
+    }
+  ],
+  "known_limits": [
+    "Assumed rows are not runtime-verified."
+  ],
+  "follow_ups": [],
+  "delivery_id": "DL-002",
+  "project_id": "P-goal-d2da9b021254",
+  "agent_id": "A-dsh-demo",
+  "status": "verified",
+  "notes": "",
+  "checks": {
+    "artifacts_exist": true,
+    "hashes_match": true,
+    "tests_passed": true,
+    "acceptance_complete": true
+  },
+  "submitted_at": "2026-10-30T04:26:11Z",
+  "verified_at": "2026-10-30T04:26:12Z",
+  "verified_by": "A-claude-demo",
+  "version": 2
+}

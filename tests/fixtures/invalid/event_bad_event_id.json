@@ -1,0 +1,16 @@
+{
+  "event_id": "E-2026-10-30-9a3f",
+  "project_id": "P-agent-swarm-3f9a2c",
+  "ts": "2026-10-30T02:30:00Z",
+  "agent_id": "A-dsh-host01",
+  "client": "dsh",
+  "session_id": "sess-abc",
+  "type": "task.claimed",
+  "task_id": "T-001",
+  "summary": "claimed T-001 for 1800s (fencing 2-9f3a2b7c)",
+  "details": {
+    "fencing_token": "2-9f3a2b7c",
+    "lease_until": "2026-10-30T03:00:00Z"
+  },
+  "evidence": []
+}
