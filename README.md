@@ -7,7 +7,18 @@ WorkBuddy、豆包等）各自的 Agent，在**同一条 `/agent-swarm <目标>`
 独立蜂群成员（自己的 agent id、认领、租约、交付），所以 3 个客户端可以形成 12 个 Agent 的蜂群。
 客户端可以**先后陆续入场**、随时领取新任务，不要求同时在线，也不要求同时输入。
 
-跨机器（共享网络盘）是**可选/预留能力**，本机模式不需要任何配置。
+v1.1 参考 Microsoft **Agensh**（*A Decentralized, Scalable Multiagent Harness*）的协作机制做了三项
+强化（映射与取舍见 [reference/optimization-report.md](reference/optimization-report.md)）：
+
+- **短共享上下文** `scripts/board.py`：`FACT / OBSERVED / FAIL / CLAIM / PATCH_SUMMARY` 五类短 gist
+  （100/300 字符上限）、`FAIL` 失效最新 patch、CLAIM 带 TTL、未读游标、布尔 grep、detail/unfold。
+  目标是把「同伴已经证伪的路径」压缩成一行，避免重复探索。
+- **截止期三档降级** `swarm.py deadline`：`normal → delivery → final/expired`，到点停发新功能、
+  只做集成与收尾；`enter` 返回 `deadline` 与 `nudge`，`claim/create` 在 final 阶段硬拒绝。
+- **交付证据质量门** `validate_delivery.py`：占位/模糊证据（`TBD`、`未验证`、`should work`）与
+  无锚点证据一律 `EVIDENCE_INVALID`；`--by` 必须是已注册 Agent；`result_path` 必须真实存在。
+
+跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）
 
@@ -15,7 +26,7 @@ WorkBuddy、豆包等）各自的 Agent，在**同一条 `/agent-swarm <目标>`
 
 ```bash
 cd C:\Users\<user>\.agents\skills\agent-swarm
-python scripts/swarm.py doctor          # 环境自检
+python scripts/swarm.py doctor          # 环境自检（home/schema/模板/可写性）
 python scripts/swarm.py home            # 默认共享目录：C:\Users\<user>\.agent-swarm
 ```
 
@@ -40,17 +51,67 @@ python scripts/discover_project.py enter \
 
 - 同一段文本 → 同一个 `goal_key` / `project_id`：先到者 `created`，后到者 `joined`。
 - 先到者分解 5–9 个任务并补齐验收标准；后到者直接看到任务板，不重做、不重置。
-- 没活时 `--follow` 等（默认最多 10 分钟），有活就随机领一个并加抖动，避免同时抢同一个任务。
-- 领到后：`start` → 干活 → 交付 → 另一个 Agent 验收 → 再 `enter --follow` 领下一项。
+- 没活时 `--follow` 等（默认 600s），有活就随机领一个并加抖动，避免同时抢同一个任务。
+- 领到后：`start` → 干活 → 共享上下文 → 交付 → 另一个 Agent 验收 → 再 `enter --follow` 领下一项。
 
 你不需要：建项目、分配任务、指定执行者、维护依赖、通知其他客户端。
+
+## 短共享上下文（v1.1）
+
+每轮开工前收未读（读完游标自动前进，`--peek` 只读）；有可复用结论就发一条：
+
+```bash
+python scripts/board.py snapshot --project <P> --agent <A> --json
+python scripts/board.py note --project <P> --agent <A> --type FAIL \
+  --content "tests/test_x.py::test_retry fails on Windows: os.replace PermissionError" --json
+python scripts/board.py note --project <P> --agent <A> --type PATCH_SUMMARY \
+  --content "files=swarmlib.py | idea=retry replace | evidence=unittest 30 passed" \
+  --delegation-id T-004 --json
+python scripts/board.py grep --project <P> --words "(timeout|lease)&fencing" --types FAIL|FACT --json
+python scripts/board.py unfold --project <P> --labels N-000123 --json
+```
+
+- `FAIL` 是最高价值条目：它阻止同伴重复浪费时间，并会失效同作者同 delegation 的最新 patch。
+- 上限 100 字符（`PATCH_SUMMARY` 300），超长截断；长内容放 `--detail-file`。
+- board 的 `CLAIM` 只是「我在做什么」的提示，**执行权仍只属于 `claim_task.py` 的 claim/lease/fencing**。
+
+## 截止期三档（v1.1，可选）
+
+```bash
+python scripts/swarm.py deadline --project <P> --set 2026-11-01T08:00:00Z --agent <A> --json   # UTC
+python scripts/swarm.py deadline --project <P> --json                                          # 只读
+```
+
+| 阶段 | 触发 | 行为 |
+|---|---|---|
+| `normal` | 剩余 > 2700s | 正常探索/实现 |
+| `delivery` | 剩余 ≤ 2700s（长任务） | 停发新功能，只做集成/收尾；新建新功能任务被 `PHASE_RESTRICTED` 拒绝（`--allow-delivery-task` 可放行） |
+| `final` | 剩余 ≤ 300s | 只允许 submit/verify/handoff/release；新 claim/create → `BUDGET_EXHAUSTED` |
+| `expired` | 剩余 ≤ 0 | 只读 + 报告，禁止写 |
+
+`enter` / `swarm.py status` 返回 `deadline`，`enter` 在 `wait_status=timeout` 时还返回 `nudge`
+（`idle` / `delivery` / `final` 三档文案）。总时长 ≤2700s 的短任务 final 与 delivery 同为
+300s，实际只经历 normal → final。不设 deadline 的项目行为完全不变。
+
+## 证据质量门（v1.1）
+
+`validate_delivery.py check/submit/verify` 现在要求每条 `acceptance[].evidence`：
+
+1. 非空、不是占位词（`TBD`/`pending`/`N/A`/`-`/`未验证`/`待定`…）；
+2. 不含模糊措辞（`should work`/`looks right`/`看起来`/`应该可以`…）；
+3. 带具体锚点：路径、`#L` 行锚、`::symbol`、`sha256`、`exit_code`、测试命令或带扩展名文件。
+
+否则返回 `EVIDENCE_INVALID`（退出 2）且**不写盘**。验证者 `--by` 必须是已注册 Agent；
+`tests[].result_path` 指向的文件必须存在。这条门禁来自 Agensh `board-service/verifier.py`
+（它只做文本检查、不执行命令），本 skill 同样只校验形态——真实可复现仍以产物 hash 与
+`tests[]` 的 `exit_code` 为准。
 
 ## 每个客户端用满子 Agent（扇出，核心能力）
 
 蜂群 = N 个客户端 × 每客户端 M 个 Agent，而不是 N 个 Agent。协调者入场后：
 
 ```bash
-# 1) 看容量和现有 Agent（默认每客户端 4 个，协调者算 1）
+# 1) 看容量和现有 Agent（默认每客户端 4 个，协调者算 1；stale 900s 不占槽位）
 python scripts/swarm.py agents --project <P> --json
 
 # 2) 看可领任务
@@ -61,8 +122,8 @@ python scripts/validate_task.py list --project <P> --ready-only --json
 #    worker: agent id A-<client>-<host>-wN，--role worker --parent-agent A-<client>-<host>
 #            独立批次用 --task T-00N 指派；动态任务市场用 pull 模式
 
-# 4) worker 自己的循环：enter --role worker --follow 60 --claim → start → 干活 → submit → 报告
-#    连续 3 轮没活退出；LEASE_LOST 立即停写；从不规划、不建任务、不验证自己
+# 4) worker 自己的循环：enter --role worker --follow 60 --claim → board.py snapshot
+#    → start → 干活 → renew → submit → 报告；连续 3 轮没活退出；LEASE_LOST 立即停写
 ```
 
 - 容量硬上限：`defaults.max_agents_per_client`（默认 4，协调者算 1）；超了会
@@ -96,21 +157,22 @@ python scripts/swarm.py duplicates --json
 `planning.owner=false`，只能 `--follow` 等任务出现。非持有者创建第一个任务会被拒绝
 （`PLANNING_LEASE_HELD`）。归档项目只读（`PROJECT_ARCHIVED`）。
 
+**交付被 `EVIDENCE_INVALID` 拒了怎么办？**
+
+把 `acceptance[].evidence` 改成能复核的锚点，例如 `artifacts/report.md#L10`、
+`tests/unit.out: 12 tests passed`、`sha256:0123…`、`python -m unittest … (exit 0)`；
+不要写「已通过/未验证/应该可以」。这是有意的硬门禁：验证者不替你跑命令，所以要给出可查位置。
+
 ## 验证本机可用
 
 ```bash
-python scripts/swarm.py doctor                     # 全绿
-python scripts/swarm.py verify-share --concurrency 4   # 本机目录自检
-python -m unittest discover -s tests -v            # 151 个契约测试（含 worker 容量/分配）
+python scripts/swarm.py doctor                       # 全绿
+python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
+python -m unittest discover -s tests -v              # 217 个契约测试（含 board/deadline/证据门/并发/原子写）
 ```
 
-本机上已经跑过一次真实的两客户端接力（项目留在默认 home）：
-
-```bash
-python scripts/swarm.py status --project P-goal-8fa085297947
-# 或直接看：C:\Users\<user>\.agent-swarm\projects\P-goal-8fa085297947\
-#   board/tasks/ delivery/ artifacts/ board/events/
-```
+测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
+截止期三档、短共享上下文（上限/替换/FAIL/游标/grep/unfold）、原子独占写、事件限速。
 
 体验完可清理（**会删除所有本机蜂群项目**）：
 
@@ -125,21 +187,23 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 - 入场幂等：`mkdir` 原子创建，后到者读取后 `joined`；不同时间入场也指向同一个项目。
 - 领任务：能力/优先级/负载评分 → 前 5 个候选 → 加权随机 + 抖动 → 原子认领
   （`O_EXCL` claim + CAS + fencing + 租约）；抢重复时只有一个成功，其余自动换下一个。
-- 完成只能由 `validate_delivery verify` 产生：验收条件、产物哈希、测试证据逐项核对。
+  同一 Agent 的并发容量检查与 `current_tasks` 追加在同一临界区内，双进程也不会超限。
+- 完成只能由 `validate_delivery verify` 产生：验收条件、产物哈希、测试证据、证据质量逐项核对。
 - 客户端退出后任务不被永久占用：租约过期，其他 Agent 报告 `takeover_ready`，检查交接记录后接管。
+- claim/agent/lease 文件原子发布（temp + fsync + hard link），崩溃不会留下半截 JSON。
 
 ## 目录
 
 | 组成 | 作用 |
 |---|---|
-| `SKILL.md` | 入口：`/agent-swarm` 响应流程、一键入场（含等活/随机领活）、九阶段路由、硬约束 |
-| `protocols/` | 可执行协议：目标分解、调研、任务市场、去重、实现、验收、恢复、信息素/探索、记忆、OV 本地记忆、（预留）跨机器 |
-| `scripts/` | 引擎：`enter --follow/--pick`、`verify-share`、任务校验、原子认领、事件、交付验收、评分、自检（纯标准库） |
-| `schemas/` | 10 份严格 JSON Schema（机器校验的唯一格式来源） |
+| `SKILL.md` | 入口：`/agent-swarm` 响应流程、一键入场、循环与 nudge、九阶段路由、硬约束、截止期、上下文纪律 |
+| `protocols/` | 可执行协议：目标分解、调研、任务市场、去重、实现、验收、恢复、信息素/探索、记忆、OV 本地记忆、**短共享上下文**、worker 扇出、（预留）跨机器 |
+| `scripts/` | 引擎：`enter --follow/--pick`、`board.py`（共享上下文）、`verify-share`、任务校验、原子认领、事件、交付验收（证据门）、评分、`swarm.py deadline`（纯标准库） |
+| `schemas/` | 11 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
-| `reference/` | CLI 全量参考、部署清单（本机/跨机器）、子 Agent 适配表 |
-| `tests/` | 134 个契约测试（同目标汇合、先后入场、等活、随机领活、并发认领、接管、验收、编码） |
-| `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、**扇出实录（1 协调者 + 3 worker）**、两 Agent 协作记录、事故复盘 |
+| `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告** |
+| `tests/` | 217 个契约测试（含双进程并发、证据门、三档截止期、board 全功能） |
+| `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装
 
@@ -170,6 +234,12 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 
 ## 设计来源
 
-实现 `agent-swarm-skill-design.md` 的协议：环境痕迹协作 + 能力驱动动态分工 + 竞争式任务认领 +
-有规则的共识裁决 + 数字信息素与持续反馈。把"靠模型自觉"的部分（入场汇合、原子认领、状态机、
-版本、验收、接管）改为脚本强制。
+协议主体来自 agent-swarm 设计：环境痕迹协作 + 能力驱动动态分工 + 竞争式任务认领 + 有规则的
+共识裁决 + 数字信息素与持续反馈。把「靠模型自觉」的部分（入场汇合、原子认领、状态机、版本、
+验收、接管）改为脚本强制。
+
+v1.1 参考 [microsoft/Agensh](https://github.com/microsoft/Agensh)（MIT）的以下机制并改造为纯文件实现：
+短共享上下文板（`board-service/shared_lessons.py`、`verifier.py`、`gquery.py`、`unfold.py`）、
+截止期三档提示（`prompts/idle*.txt`、`deadline_*.txt`、`pbench_run.sh`）、空闲 watchdog 语义、
+原子归档校验（`agent/archive.py`）。Agensh 的服务端载体（MySQL 事件队列、mini-router/ACP 注入、
+mid-turn 通知）**未采纳**，理由与替代方案见 [reference/optimization-report.md](reference/optimization-report.md)。

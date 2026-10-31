@@ -1,7 +1,8 @@
 # CLI Reference — agent-swarm
 
-所有命令从 skill 根目录执行：`python scripts/<script>.py ...`。字段与状态以
-`../schemas/` 和 `../_build/CONTRACT.md` 为准（若本文件与 schema 冲突，以 schema 为准并报修文档）。
+所有命令从 skill 根目录执行：`python scripts/<script>.py ...`。字段与状态的机器契约以
+`../schemas/` 为准（schema 是唯一权威；旧的 `_build/CONTRACT.md` 不随 skill 发布，不要引用）。
+若本文档与 schema 冲突，以 schema 为准并报修文档。
 
 ## 0. 通用约定
 
@@ -48,10 +49,10 @@ python scripts/init_swarm.py check --json
 
 | 子命令 | 关键参数 | 作用 |
 |---|---|---|
-| `enter` | `--goal-file`/`--goal-text`/`--goal-stdin`，`--agent` `--client` `--session`，`--capabilities`，`--max-concurrency`，`--role coordinator\|worker`，`--parent-agent A-...`，`--task T-###`，`--claim`，`--lease`，`--follow SECONDS`，`--poll-interval N`，`--pick score\|random\|explore`，`--top-k N`，`--jitter-ms N`，`--seed N`，`--wait-plan` | **一键入场（主入口）**：目标文本 → 确定性 `goal_key`/`project_id`，创建或加入同一项目、登记 Agent；`needs_plan`/`candidates`/`peers`/`board`/`client_capacity`；`--role worker` 登记子 Agent 且永不规划；`--task` 指定认领；`--follow` 等活；`--pick random` 加权随机领取 |
+| `enter` | `--goal-file`/`--goal-text`/`--goal-stdin`，`--agent` `--client` `--session`，`--capabilities`，`--max-concurrency`（省略时保留已有值），`--role coordinator\|worker`，`--parent-agent A-...`，`--task T-###`，`--claim`，`--lease`，`--follow SECONDS`，`--poll-interval N`，`--pick score\|random\|explore`，`--top-k N`，`--jitter-ms N`，`--seed N`，`--wait-plan` | **一键入场（主入口）**：目标文本 → 确定性 `goal_key`/`project_id`，创建或加入同一项目、登记 Agent；`needs_plan`/`candidates`/`peers`/`board`/`client_capacity`；v1.1 起返回 `deadline`（§6 三档）与 `wait_status=timeout` 时的 `nudge`；`--role worker` 登记子 Agent 且永不规划；`--task` 指定认领；`--follow` 等活；`--pick random` 加权随机领取 |
 | `search` | `--goal-text` 或 `--goal-file`，`--limit` | 高级：按目标匹配已有项目，返回候选+分数 |
 | `create` | `--name`，`--goal-file`/`--goal-statement`，`--slug`，`--deliverables`，`--acceptance`，`--force-new`，`--phase` | 高级：显式创建项目（并发同名/同目标 → `reused`） |
-| `update` | `--status` `--phase` `--plan-version` `--goal-file` `--expect-version` `--reason` | CAS 更新项目状态/阶段/计划版本/完整 goal 对象；发 `project.updated`（阶段变化另发 `project.phase_changed`，完成发 `project.completed`） |
+| `update` | `--status` `--phase` `--plan-version` `--goal-file` `--deadline ISO` `--expect-version` `--reason` | CAS 更新项目状态/阶段/计划版本/截止期/完整 goal 对象；发 `project.updated`（阶段变化另发 `project.phase_changed`，完成发 `project.completed`）；`--deadline` 非 UTC ISO8601 → `DEADLINE_INVALID`（退出 2） |
 | `join` | `--agent` `--client` `--capabilities` `--name` `--role` `--parent-agent` | 显式登记/更新参与者（含 worker 角色），发 `agent.joined` |
 | `link` | `--to P-yyy --relation related\|supersedes\|superseded_by --reason` | 关联项目提案，不合并 |
 | `show` | | PROJECT.json + 统计 |
@@ -92,7 +93,7 @@ python scripts/discover_project.py join --project P-swarm-3f9a2c \
 | 子命令 | 关键参数 | 作用 |
 |---|---|---|
 | `check` | `--file` | 校验草稿（schema+语义），不写盘 |
-| `create` | `--file`，`--dedup-mode strict\|warn\|off`，`--ready`，`--force` | 校验→去重→分配 `T-###`→写入→`task.created`（`--force` 只绕过预算门） |
+| `create` | `--file`，`--dedup-mode strict\|warn\|off`，`--ready`，`--force`，`--allow-delivery-task` | 校验→去重→分配 `T-###`→写入→`task.created`（`--force` 只绕过预算门；截止期 `delivery` 阶段默认拒绝新建任务，`--allow-delivery-task` 放行；`final`/`expired` 阶段直接 `BUDGET_EXHAUSTED`） |
 | `update` | `--task`，`--file` patch，`--expect-version` | CAS 更新可变字段并重新校验 |
 | `transition` | `--task`，`--to STATUS`，`--reason`，`--approve`，`--approved-by` | 合法手动状态转换 |
 | `list` | `--status` `--type` `--assignee` `--ready-only` | 任务摘要 |
@@ -139,7 +140,10 @@ python scripts/claim_task.py takeover --project P-swarm-3f9a2c --task T-003 \
 ```
 
 认领失败语义：`CLAIM_TAKEN`（有效租约）/ `LEASE_EXPIRED`（需 `--takeover`）/
-`VERSION_CONFLICT`（期间被改）/ `DEP_UNSATISFIED` / `DEP_FAILED` / `BUDGET_EXCEEDED`（并发上限）。
+`VERSION_CONFLICT`（期间被改）/ `DEP_UNSATISFIED` / `DEP_FAILED` / `BUDGET_EXCEEDED`（并发上限，
+或项目截止期已进入 `final`/`expired` 阶段——此时 `claim`/`start` 一律拒绝，`release` 仍可用）。
+同一 agent 的并发上限检查与 `current_tasks` 追加都在 project 锁内完成，两个进程同时 claim
+不会超过 `max_concurrency`。
 
 ## 5. `publish_event.py`
 
@@ -181,9 +185,13 @@ python scripts/validate_delivery.py verify --project P-swarm-3f9a2c --task T-003
 python scripts/validate_delivery.py verify --project P-swarm-3f9a2c --task T-004 --by A-dsh-host01 --dry-run --json
 ```
 
-验收通过条件：产物存在且 sha256/bytes 匹配；实现/测试/集成类任务有 `exit_code=0` 的测试；
-`acceptance[].criterion` 与任务验收条件集合完全一致且全部 `passed`；
-高风险任务禁止自我验证（除非显式 `--allow-self-verify`）。
+验收通过条件（六项，v1.1 起）：产物存在且 sha256/bytes 匹配；实现/测试/集成类任务有 `exit_code=0`
+的测试，且给出 `result_path` 时该文件必须存在；`acceptance[].criterion` 与任务验收条件集合完全一致
+且全部 `passed`；高风险任务禁止自我验证（除非显式 `--allow-self-verify`）；**证据质量门**——
+每条 `acceptance[].evidence` 非空、不是占位词（`TBD/pending/N/A/未验证/应该可以/…`）、不含模糊措辞、
+且带具体锚点（路径/`#L`/`::`/sha256/`exit_code`/测试命令/带扩展名文件），否则 `EVIDENCE_INVALID`
+（退出 2，`check`/`submit`/`verify` 都拒绝，且不写盘）；`--by` 必须是项目内已注册 Agent
+（`agents/<id>.json` 存在，否则 `AGENT_NOT_FOUND` 退出 4）。
 
 ## 7. `score_tasks.py`
 
@@ -215,7 +223,8 @@ python scripts/score_tasks.py pheromone add --project P-swarm-3f9a2c --kind succ
 | `verify-share` | `--concurrency N`：跨机器共享盘自检（跨进程验证 `mkdir`/`O_EXCL`/`os.replace`/追加/延迟），返回调参建议；失败退出 2 |
 | `doctor` | Python 版本、home、可写性、schema、模板、脚本导入自检（失败退出 2） |
 | `agents` | `--project P`：列 Agent（role/parent_agent/stale/current_tasks）与每客户端容量（capacity/active/slots_free），只读 |
-| `status` | 任务状态统计、过期租约、阻塞、活认领、最近事件 |
+| `status` | 任务状态统计、过期租约、阻塞、活认领、最近事件，以及 `deadline`（§6 三档） |
+| `deadline` | `--project P`（只读）或 `--set ISO8601-UTC` / `--clear`：读写 `PROJECT.json.policy.deadline_at`（CAS + `project.updated` 事件），返回 `deadline_state`。阈值：`final` 剩余 ≤300s、`delivery` 剩余 ≤2700s（长任务）；总时长 ≤2700s 的短任务 final/delivery 同为 300s，实际只有 normal→final |
 | `next` | 按 agent 选择最高分可认领任务（仅建议，不认领） |
 | `version` | skill 版本 |
 
@@ -224,10 +233,40 @@ python scripts/swarm.py doctor --json
 python scripts/swarm.py verify-share --home \\nas\swarm --concurrency 4 --json
 python scripts/swarm.py agents --project P-goal-d0142621bf1d --json
 python scripts/swarm.py status --project P-swarm-3f9a2c --json
+python scripts/swarm.py deadline --project P-swarm-3f9a2c --set 2026-11-01T08:00:00Z \
+  --agent A-dsh-host01 --json
 python scripts/swarm.py next --project P-swarm-3f9a2c --agent A-dsh-host01 --json
 ```
 
-## 9. 常见工作流
+## 9. `board.py`（短共享上下文，v1.1 新增）
+
+类型：`FACT` / `OBSERVED` / `FAIL` / `CLAIM` / `PATCH_SUMMARY`；content 上限 100 字符
+（`PATCH_SUMMARY` 300）；长内容走 `--detail-file`；`read/snapshot` 只重放最近 2000 条，
+`grep` 扫全历史。`note`/`ack`/`snapshot` 的 `--agent` 必须已注册（`AGENT_NOT_FOUND` 退出 4）。
+存储：`board/notes/N-###.json`（不可变）+ `board/notes/detail/` + `board/cursors/<agent>.json`。
+
+| 子命令 | 关键参数 | 作用 |
+|---|---|---|
+| `note` | `--type`，`--content`，`--delegation-id`，`--ttl`，`--detail-file`/`--detail-text` | 追加一条 gist；`PATCH_SUMMARY` 必须 `files= \| idea= \| evidence=` 且 evidence 非占位词（否则 `EVIDENCE_PLACEHOLDER`，不落盘）；超长截断并返回 `truncated/original_length` |
+| `read` | `--all` | 实时视图（去重+过期过滤+分组渲染）；`--all` 保留过期 CLAIM 与原始字段；**不推进游标** |
+| `snapshot` | `--peek` | 取未读并推进游标（`--peek` 只读）；推进到本轮扫描到的最大 raw note id；返回 `unread/cursor_before/cursor_after/rendered/board_degraded` |
+| `ack` | `--cursor N` | 单调推进游标（不倒退）；重复 ack 返回 `advanced=false` |
+| `grep` | `--words EXPR`，`--types LIST`，`--limit N`，`--since YYYY-MM-DD` | 布尔检索：`&` 优先于 `|`，括号分组，空格字面；词项 ≤50、limit ≤500（越界夹取并 `limit_clamped`）；返回 `total/returned/truncated` |
+| `unfold` | `--labels N-000123,...` | 展开 detail 全文；标签 >100 进 `dropped_over_cap`，缺失进 `unknown` |
+
+```bash
+python scripts/board.py note --project P --agent A-dsh-host01 --type FAIL \
+  --content "tests/test_x.py::test_retry fails on Windows: os.replace PermissionError" --json
+python scripts/board.py note --project P --agent A-dsh-host01 --type PATCH_SUMMARY \
+  --content "files=swarmlib.py | idea=retry replace | evidence=unittest 212 passed" \
+  --delegation-id T-004 --json
+python scripts/board.py snapshot --project P --agent A-dsh-host01 --json
+python scripts/board.py read --project P --all --json
+python scripts/board.py grep --project P --words "(timeout|lease)&fencing" --types FAIL|FACT --json
+python scripts/board.py unfold --project P --labels N-000123 --json
+```
+
+## 10. 常见工作流
 
 ```bash
 # 主流程：每个客户端拿到同一段 /agent-swarm 目标文本

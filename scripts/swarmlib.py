@@ -51,6 +51,21 @@ Time
     ``ts_epoch(ts) -> float``, ``day_of(ts) -> "YYYY-MM-DD"``,
     ``basic_ts(ts) -> "YYYYMMDDTHHMMSSZ"``.
 
+Deadline (A19: three-tier degradation, mapped from Agensh §9.4/§9.5/§9.6)
+    ``deadline_state(project, now=None) -> dict``
+        Pure read of ``PROJECT.json.policy.deadline_at``. Returns
+        ``{defined, phase(normal|delivery|final|expired), remaining_seconds,
+        total_seconds, notice, deadline_at}``; raises ``DEADLINE_INVALID``
+        (exit 2) when the stored value is not ``YYYY-MM-DDTHH:MM:SSZ``.
+    ``validate_deadline(value) -> value`` (``DEADLINE_INVALID`` exit 2),
+    ``deadline_nudge(project, now=None) -> {kind, text}`` (Chinese idle /
+    delivery / final nudge from Agensh prompts),
+    ``require_deadline_allows_claim(project, now=None)`` and
+    ``require_deadline_allows_create(project, allow_delivery=False, now=None)``
+    map the phase to ``BUDGET_EXHAUSTED`` / ``PHASE_RESTRICTED`` (exit 5).
+    Constants: ``DEADLINE_DELIVERY_SECONDS=2700``,
+    ``DEADLINE_FINAL_SECONDS=300`` (short budgets get a 300s delivery tier).
+
 JSON and atomic writes
     ``read_json(path) -> object`` (``NOT_FOUND`` exit 4 / ``SCHEMA_INVALID``)
     ``write_json(path, doc)`` (temp file + ``os.replace`` + fsync)
@@ -186,7 +201,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.0.0"
+SKILL_VERSION = "1.1.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -335,6 +350,63 @@ _PREFIX_KIND = {
     "handoff": ("H", 3),
 }
 
+# --------------------------------------------------------------------------- #
+# Deadline / three-tier degradation (A19)
+# --------------------------------------------------------------------------- #
+# Agensh ends a run in three steps (new work -> integration -> finalize):
+#
+#   phase     condition                                  behavior
+#   normal    remaining > delivery threshold             full command set
+#   delivery  remaining <= delivery threshold            no new feature tasks
+#   final     remaining <= finalize reserve (300s)       submit/verify/handoff/
+#                                                         release/seal only
+#   expired   remaining <= 0                             same as final, notice
+#
+# The deadline itself is stored in PROJECT.json.policy.deadline_at, not in
+# swarm.config.json: policy is a free-form map (schemas/project.schema.json has
+# "additionalProperties": true) so old projects stay valid, no schema migration
+# is needed, and the value travels with the project instead of with one machine.
+# All timestamps are UTC; nothing here performs I/O (deadline_state is pure).
+DEADLINE_POLICY_FIELD = "deadline_at"
+DEADLINE_DELIVERY_SECONDS = 2700        # long budget: last 45 min = delivery
+DEADLINE_FINAL_SECONDS = 300            # last 5 min = finalize only
+DEADLINE_SHORT_TOTAL_SECONDS = 2700     # total <= 45 min is a "short budget" ...
+DEADLINE_SHORT_DELIVERY_SECONDS = 300   # ... whose delivery tier is the last 5 min
+DEADLINE_ALLOWED_FINAL = ["submit", "verify", "handoff", "release", "seal"]
+
+DEADLINE_NOTICE_UNDEFINED = "未设置截止期：不限制新任务"
+DEADLINE_NOTICE_NORMAL = "正常阶段：剩余 {remaining} 秒，可继续发新任务"
+DEADLINE_NOTICE_DELIVERY_LONG = ("45 分钟档：停止派发新功能，只做集成/合并/验证")
+DEADLINE_NOTICE_DELIVERY_SHORT = ("5 分钟档：停止派发新功能，只做集成/合并/验证")
+DEADLINE_NOTICE_FINAL = (
+    "最后 {remaining} 秒：停止新工作，只做 submit/verify/handoff/release/seal")
+DEADLINE_NOTICE_EXPIRED = (
+    "预算已耗尽：拒绝新 claim/create，只做 submit/verify/handoff/release/seal")
+
+# Chinese nudge copy, adapted from Agensh prompts/idle.txt,
+# idle_delivery.txt, deadline_5m.txt (research notes §9.5).
+DEADLINE_NUDGE_IDLE = (
+    "现在没有可领任务（或都被认领/依赖未完成）。先不要退出蜂群：\n"
+    "1) publish_event.py inbox --limit 32 看有没有未处理的交付/接管/交接；\n"
+    "2) validate_task.py list --status review 看有没有可验收的交付；\n"
+    "3) 对你最近完成的产物做一次复验（重跑测试、核对 sha256、补 tests/ 证据）；\n"
+    "4) 若发现缺口，按去重规则建 1 个更小的任务（--dedup-mode strict）。\n"
+    "做完这些再 enter --follow --claim。不要空转、不要等人类。")
+DEADLINE_NUDGE_DELIVERY = (
+    "进入交付阶段。停止派发新功能。只做四件事：\n"
+    "1) 验证关键产物能端到端跑通（完整构建 + 冒烟测试，命令与输出写 tests/）；\n"
+    "2) 把已完成但未提交的交付全部 submit，未合并/未集成的工作先合并到主交付；\n"
+    "3) 修集成问题：依赖冲突、路径、契约不一致；\n"
+    "4) 把阻塞写进 publish_event.py emit --type task.blocked（谁需要什么）。\n"
+    "不新开 discovery/design 任务。未合并/未提交的工作不算完成。")
+DEADLINE_NUDGE_FINAL = (
+    "最后 {remaining_seconds} 秒。立即停止新工作。只允许："
+    "validate_delivery.py submit、validate_delivery.py verify、"
+    "publish_event.py handoff、claim_task.py release、swarm.py seal。"
+    "每个在跑的 worker 报告：手上任务 ID、产物路径、测试结果、未完成原因。"
+    "协调者执行 swarm.py seal 并把 PROJECT.json.status 置为 completed"
+    "（只有 seal 通过才允许）。")
+
 
 # --------------------------------------------------------------------------- #
 # Errors
@@ -415,6 +487,190 @@ def hours_since(ts, now=None):
 def age_days(ts, now=None):
     now = now or now_utc()
     return max(0.0, (now - parse_ts(ts)).total_seconds()) / 86400.0
+
+
+# --------------------------------------------------------------------------- #
+# Deadline / three-tier degradation (A19). Pure functions; no I/O.
+# --------------------------------------------------------------------------- #
+
+def _deadline_error(raw):
+    return SwarmError(
+        "DEADLINE_INVALID",
+        "PROJECT.json policy.%s must be an ISO-8601 UTC timestamp "
+        "YYYY-MM-DDTHH:MM:SSZ (got %r)" % (DEADLINE_POLICY_FIELD, raw),
+        EXIT_USAGE,
+        {"deadline_at": raw, "expected": "YYYY-MM-DDTHH:MM:SSZ",
+         "example": ts_str(now_utc() + datetime.timedelta(hours=6))})
+
+
+def validate_deadline(value):
+    """Validate a deadline string; return it unchanged or raise exit 2."""
+    if not isinstance(value, str) or not TS_RE.match(value):
+        raise _deadline_error(value)
+    try:
+        parse_ts(value)
+    except ValueError:
+        raise _deadline_error(value)
+    return value
+
+
+def _deadline_datetime(project):
+    """Return ``(raw, datetime|None)`` for the project deadline."""
+    policy = (project or {}).get("policy") or {}
+    raw = policy.get(DEADLINE_POLICY_FIELD)
+    if not raw:
+        return None, None
+    try:
+        return raw, parse_ts(raw)
+    except (TypeError, ValueError):
+        raise _deadline_error(raw)
+
+
+def deadline_total_seconds(project, deadline_dt=None):
+    """Total budget in seconds (``deadline_at - PROJECT.created_at``) or None.
+
+    ``total_seconds`` decides whether the run is a short budget: when it cannot
+    be derived (missing/invalid created_at) the long tier is used conservatively.
+    """
+    if deadline_dt is None:
+        _raw, deadline_dt = _deadline_datetime(project)
+    if deadline_dt is None:
+        return None
+    created = (project or {}).get("created_at")
+    if not created:
+        return None
+    try:
+        created_dt = parse_ts(created)
+    except (TypeError, ValueError):
+        return None
+    return int(round((deadline_dt - created_dt).total_seconds()))
+
+
+def _deadline_notice(phase, remaining, delivery_threshold):
+    if phase == "expired":
+        return DEADLINE_NOTICE_EXPIRED
+    if phase == "final":
+        return DEADLINE_NOTICE_FINAL.replace("{remaining}", str(remaining))
+    if phase == "delivery":
+        template = (DEADLINE_NOTICE_DELIVERY_SHORT
+                    if delivery_threshold <= DEADLINE_SHORT_DELIVERY_SECONDS
+                    else DEADLINE_NOTICE_DELIVERY_LONG)
+        return template
+    return DEADLINE_NOTICE_NORMAL.replace("{remaining}", str(remaining))
+
+
+def deadline_state(project, now=None):
+    """Pure three-tier deadline state for a PROJECT.json document.
+
+    ``remaining = deadline_at - now`` and the phase is chosen in this order:
+    expired (remaining <= 0), final (remaining <= 300s), delivery (remaining <=
+    delivery threshold), normal. The delivery threshold is 2700s for a long
+    budget and 300s when the total budget (deadline_at - created_at) is at most
+    2700s, mirroring Agensh's "long run 45min / short run 5min" split.
+    An absent deadline means ``defined=False`` and every command behaves
+    exactly as before this feature.
+    """
+    raw, deadline_dt = _deadline_datetime(project)
+    now_dt = now or now_utc()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
+    if raw is None:
+        return {
+            "defined": False,
+            "phase": "normal",
+            "remaining_seconds": 0,
+            "total_seconds": None,
+            "notice": DEADLINE_NOTICE_UNDEFINED,
+            "deadline_at": None,
+        }
+    remaining = int(round((deadline_dt - now_dt).total_seconds()))
+    total = deadline_total_seconds(project, deadline_dt)
+    delivery_threshold = DEADLINE_DELIVERY_SECONDS
+    if total is not None and total <= DEADLINE_SHORT_TOTAL_SECONDS:
+        delivery_threshold = DEADLINE_SHORT_DELIVERY_SECONDS
+    if remaining <= 0:
+        phase = "expired"
+    elif remaining <= DEADLINE_FINAL_SECONDS:
+        phase = "final"
+    elif remaining <= delivery_threshold:
+        phase = "delivery"
+    else:
+        phase = "normal"
+    return {
+        "defined": True,
+        "phase": phase,
+        "remaining_seconds": remaining,
+        "total_seconds": total,
+        "notice": _deadline_notice(phase, remaining, delivery_threshold),
+        "deadline_at": raw,
+    }
+
+
+def deadline_nudge(project, now=None):
+    """Chinese idle / delivery / final nudge for a timed-out ``enter``.
+
+    Returns ``{"kind": "idle"|"delivery"|"final", "text": ...}``; the caller
+    adds ``since_seconds`` (seconds since the last board event). ``expired``
+    uses the final text with ``remaining_seconds`` clamped to 0.
+    """
+    state = deadline_state(project, now)
+    if state["phase"] == "delivery":
+        kind, text = "delivery", DEADLINE_NUDGE_DELIVERY
+    elif state["phase"] in ("final", "expired"):
+        kind = "final"
+        text = DEADLINE_NUDGE_FINAL.replace(
+            "{remaining_seconds}", str(max(0, state["remaining_seconds"])))
+    else:
+        kind, text = "idle", DEADLINE_NUDGE_IDLE
+    return {"kind": kind, "text": text}
+
+
+def _deadline_exhausted(state):
+    return SwarmError(
+        "BUDGET_EXHAUSTED",
+        "deadline %s is in the %s phase (remaining %ss); new claims and new "
+        "tasks are refused - allowed: %s"
+        % (state["deadline_at"], state["phase"], state["remaining_seconds"],
+           ", ".join(DEADLINE_ALLOWED_FINAL)),
+        EXIT_POLICY,
+        {"phase": state["phase"],
+         "remaining_seconds": state["remaining_seconds"],
+         "deadline_at": state["deadline_at"],
+         "allowed": list(DEADLINE_ALLOWED_FINAL)})
+
+
+def require_deadline_allows_claim(project, now=None):
+    """Refuse a new claim/takeover in the final/expired tier (exit 5)."""
+    state = deadline_state(project, now)
+    if state["phase"] in ("final", "expired"):
+        raise _deadline_exhausted(state)
+    return state
+
+
+def require_deadline_allows_create(project, allow_delivery=False, now=None):
+    """Refuse a new task in final/expired (exit 5) or delivery (exit 5).
+
+    ``allow_delivery=True`` (``validate_task.py create --allow-delivery-task``)
+    permits task creation during the delivery tier; final/expired can never be
+    bypassed because that tier exists only to save state, not to start work.
+    """
+    state = deadline_state(project, now)
+    if state["phase"] in ("final", "expired"):
+        raise _deadline_exhausted(state)
+    if state["phase"] == "delivery" and not allow_delivery:
+        raise SwarmError(
+            "PHASE_RESTRICTED",
+            "deadline %s is in the delivery phase (remaining %ss): new tasks "
+            "are refused by default - pass --allow-delivery-task to create one "
+            "anyway, or only do integration/verification work"
+            % (state["deadline_at"], state["remaining_seconds"]),
+            EXIT_POLICY,
+            {"phase": "delivery",
+             "remaining_seconds": state["remaining_seconds"],
+             "deadline_at": state["deadline_at"],
+             "allow_delivery_task": False,
+             "hint": "re-run with --allow-delivery-task"})
+    return state
 
 
 # --------------------------------------------------------------------------- #
@@ -532,14 +788,24 @@ def write_json_versioned(path, doc, expected_version):
 
 
 def create_json_exclusive(path, doc):
-    """Create a JSON file with O_CREAT|O_EXCL; raises FileExistsError if taken."""
+    """Create a JSON file atomically; raises FileExistsError if the name is taken.
+
+    Crash consistency (audit P1-7): the payload is first written to a sibling
+    temp file with fsync, then published with ``os.link()`` — link fails with
+    FileExistsError when the destination exists, so exclusivity is preserved and
+    a crash can never leave a half-written claim/agent/lease file behind. On
+    filesystems without hard links (some FAT/SMB shares) the function falls back
+    to the previous O_CREAT|O_EXCL direct write.
+    """
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (json_text(doc)).encode("utf-8")
+    tmp = path.with_name("%s.%d.%s.tmp" % (path.name, os.getpid(),
+                                           os.urandom(4).hex()))
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
-    fd = os.open(str(path), flags, 0o644)
+    fd = os.open(str(tmp), flags, 0o644)
     try:
         view = memoryview(data)
         written = 0
@@ -552,12 +818,43 @@ def create_json_exclusive(path, doc):
         except OSError:
             pass
         try:
-            os.unlink(str(path))
+            os.unlink(str(tmp))
         except OSError:
             pass
         raise
     else:
         os.close(fd)
+    try:
+        try:
+            os.link(str(tmp), str(path))
+        except FileExistsError:
+            raise
+        except OSError:
+            # No hard-link support on this filesystem: exclusive direct write.
+            fd = os.open(str(path), flags, 0o644)
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+                os.fsync(fd)
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    os.unlink(str(path))
+                except OSError:
+                    pass
+                raise
+            else:
+                os.close(fd)
+    finally:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
     return doc
 
 
@@ -2248,11 +2545,19 @@ def last_event_for_agent(pdir, agent_id):
     return None
 
 
-def count_agent_events_since(pdir, agent_id, seconds=60):
+def count_agent_events_since(pdir, agent_id, seconds=60, exclude_exempt=False):
+    """Count events by *agent_id* in the last *seconds*.
+
+    ``exclude_exempt=True`` skips EVENT_RATE_EXEMPT types, so a burst of
+    exempt events (task.completed, delivery.verified, ...) does not consume the
+    rate budget that is meant to limit chatty progress/status events.
+    """
     now = now_utc()
     count = 0
     for event in reversed(list(iter_events(pdir))):
         if event.get("agent_id") != agent_id:
+            continue
+        if exclude_exempt and event.get("type") in EVENT_RATE_EXEMPT:
             continue
         try:
             if (now - parse_ts(event.get("ts"))).total_seconds() > seconds:
@@ -2289,7 +2594,8 @@ def append_event(pdir, event, config=None):
                 limit = int(config_get(config, "defaults.max_events_per_minute", 40))
             except (TypeError, ValueError):
                 limit = 40
-            if count_agent_events_since(pdir, event.get("agent_id"), 60) >= limit:
+            if count_agent_events_since(pdir, event.get("agent_id"), 60,
+                                        exclude_exempt=True) >= limit:
                 raise SwarmError(
                     "BUDGET_EXCEEDED",
                     "event rate limit hit for agent %s (%d events/minute)"

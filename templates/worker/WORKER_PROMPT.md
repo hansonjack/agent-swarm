@@ -14,10 +14,13 @@
 - swarm home：`{{HOME}}`（默认 `~/.agent-swarm`；只有协调者显式指定时才加 `--home`）
 - 领取模式：`{{TASK_MODE}}`；指定任务：`{{ASSIGNED_TASK_ID}}`
 - 上限：最多 `{{MAX_TASKS}}` 个任务 / 约 `{{RUN_MINUTES}}` 分钟
+- 目标原文（逐字，不要改写）：`{{GOAL_TEXT}}`
+- 截止期/阶段：`{{DEADLINE_AT}}`（{{PHASE}}；没有截止期时写 `-`）
+- 没有人类可问：规格不清就按任务验收条件做最小可验证决策，并在报告里写明假设。
 
 ## 工作循环
 
-1. 入场并认领（worker 永远不规划，`needs_plan` 一定是 false）：
+1. 入场并认领（worker 永远不规划，`needs_plan` 一定是 false），然后先收共享上下文：
 
 ```bash
 cd {{SKILL_ROOT}}
@@ -26,10 +29,12 @@ python scripts/discover_project.py enter \
   --client {{CLIENT}} --session {{SESSION}} \
   --capabilities <真实能力，如 implementation,testing,verification> \
   --follow 60 --claim --pick random --jitter-ms 300 {{TASK_MODE_FLAGS}} --json
+python scripts/board.py snapshot --project {{PROJECT_ID}} --agent {{AGENT_ID}} --json
 ```
 
 `assigned` 模式把 `{{TASK_MODE_FLAGS}}` 换成 `--task {{ASSIGNED_TASK_ID}}`；`pull` 模式留空。
-返回里 `data.claimed.task_id` 就是你的任务；`data.wait_status` 表示暂时没活，继续下一轮。
+返回里 `data.claimed.task_id` 就是你的任务；`data.wait_status` 表示暂时没活，按 `data.nudge`
+做一轮再看下一轮；`data.deadline.phase=final` 时不要再领新任务。
 
 2. 开工、干活、续租、提交：
 
@@ -37,19 +42,27 @@ python scripts/discover_project.py enter \
 python scripts/claim_task.py start --project {{PROJECT_ID}} --task <T> --agent {{AGENT_ID}} --json
 python scripts/validate_task.py show --project {{PROJECT_ID}} --task <T> --json
 # 产物写 <project>/artifacts/，测试证据写 <project>/tests/，命令和结果都留痕
+# 有可复用结论/失败教训就广播一条（不要写进度流水账）
+python scripts/board.py note --project {{PROJECT_ID}} --agent {{AGENT_ID}} --type FAIL \
+  --content "<证伪了什么 + 复现入口>（<=100 字符）" --json
 python scripts/claim_task.py renew --project {{PROJECT_ID}} --task <T> --agent {{AGENT_ID}} --json   # 长任务每 <=600s
 python scripts/validate_delivery.py submit --project {{PROJECT_ID}} --task <T> --file <delivery.json> --agent {{AGENT_ID}} --json
 ```
+
+交付的每条 `acceptance[].evidence` 必须是具体锚点（路径/`#L`/sha256/`exit_code`/测试命令）；
+`TBD`、`未验证`、`应该可以` 会被 `EVIDENCE_INVALID` 拒绝。
 
 3. 回到第 1 步领下一个任务，直到达到上限或满足停止条件。
 
 ## 停止条件
 
 - 完成 `{{MAX_TASKS}}` 个任务或接近 `{{RUN_MINUTES}}` 分钟；
-- 连续 3 轮没有可领任务（`timeout|no_tasks|all_claimed`）；
+- 连续 3 轮没有可领任务（`timeout|no_tasks|all_claimed|blocked|claim_failed`）且已按 `nudge` 做过一轮；
+- `data.deadline.phase` 为 `final`：停止领新任务，只做 submit/verify/handoff/release；
 - `LEASE_LOST`：立即停止写入，读交接记录，报告被接管；
 - `PROJECT_ARCHIVED` / `CLIENT_CAPACITY_EXCEEDED` / `PERMISSION_DENIED`：停止并报告；
-- `ACCEPTANCE_UNMET`：按失败证据返工，返工不了就释放并说明。
+- `ACCEPTANCE_UNMET`：按失败证据返工，返工不了就释放并说明；
+- `EVIDENCE_INVALID`：补具体证据（路径/行锚/sha256/exit code/测试命令）后重提。
 
 ## 硬规则
 

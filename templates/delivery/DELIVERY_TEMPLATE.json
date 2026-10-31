@@ -23,7 +23,7 @@
     {
       "criterion": "Exact copy of one task acceptance_criteria entry",
       "passed": true,
-      "evidence": "artifacts/example.md#L10 or tests/unit.out"
+      "evidence": "artifacts/example.md#L10 (or tests/unit.out: 12 tests passed). Must be concrete: path / #L anchor / sha256 / exit_code / test command; placeholders such as TBD, 未验证, should work fail with EVIDENCE_INVALID."
     }
   ],
   "known_limits": [

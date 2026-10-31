@@ -283,6 +283,10 @@
           },
           "uniqueItems": true,
           "description": "Empty array = all clients allowed (CONTRACT §4.2)."
+        },
+        "deadline_at": {
+          "$ref": "#/definitions/timestamp",
+          "description": "Optional (v1.1): project deadline in UTC. swarmlib.deadline_state() derives the normal/delivery/final/expired phase from it; claim/create are refused in final/expired and new feature tasks are refused in delivery unless --allow-delivery-task."
         }
       }
     },

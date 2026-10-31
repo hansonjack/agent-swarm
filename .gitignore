@@ -8,3 +8,6 @@ Thumbs.db
 # local swarm runtime state (never commit)
 .agent-swarm/
 *.log
+
+# local research notes (analysis of external repositories, not part of the skill)
+.research/

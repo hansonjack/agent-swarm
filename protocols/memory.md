@@ -17,7 +17,7 @@
 
 | 层 | 内容 | 写入方式 | 权威性 |
 |---|---|---|---|
-| **共享工作目录**（网络盘上的 `projects/<project_id>/`） | 目标与计划（`PROJECT.json`、`GOAL.md`、`PLAN.md`）、任务状态（`board/tasks/`）、认领（`board/claims/`）、事件（`board/events/`）、研究（`research/`）、决策（`decisions/`）、交接（`handoffs/`）、交付（`delivery/`）、产物（`artifacts/`）、测试证据（`tests/`） | 只通过 `scripts/*.py` 与真实文件写入；事件 append-only | **跨机唯一事实来源** |
+| **共享工作目录**（网络盘上的 `projects/<project_id>/`） | 目标与计划（`PROJECT.json`、`GOAL.md`、`PLAN.md`）、任务状态（`board/tasks/`）、认领（`board/claims/`）、事件（`board/events/`）、短共享上下文（`board/notes/`，`board.py`）、研究（`research/`）、决策（`decisions/`）、交接（`handoffs/`）、交付（`delivery/`）、产物（`artifacts/`）、测试证据（`tests/`） | 只通过 `scripts/*.py` 与真实文件写入；事件 append-only，notes 不可变 | **跨机唯一事实来源** |
 | **本机 OpenViking**（client-local memory/index） | 本机经验（`experience/`）、本机研究索引（`research-index.md`）、客户端特定教训、可选决策摘要；**看不到其他机器** | 本机 OV 工具（`search`/`find`/`read`/`write`/`remember`，名称随客户端；不属于 `scripts/` 契约，脚本无网络调用） | 本机参考，**不是**项目状态、租约或任务板 |
 | **客户端本地会话** | 当前会话推理、临时草稿、客户端专属配置 | 客户端自身 | 仅对当前会话有效，其他客户端/机器不可见 |
 
@@ -34,7 +34,8 @@
 1. **共享工作目录**（跨机事实）：
    - `PROJECT.json`、`GOAL.md`、`PLAN.md`；
    - `board/tasks/*.json`、`board/claims/`、`board/events/`（最近事件）、`agents/`；
-   - `research/`、`decisions/`、`handoffs/`、`delivery/`、`artifacts/` 清单。
+   - `board/notes/`（v1.1 短共享上下文：`board.py snapshot` 取未读，`board.py grep --types FAIL`
+     找已证伪路径）；`research/`、`decisions/`、`handoffs/`、`delivery/`、`artifacts/` 清单。
 2. **本机 OpenViking**（local-only，可选）：按 `enter` 返回的 `goal_key` 检索本机 `experience/`、
    `research-index.md`；命中后必须回到第 1 层确认是否仍适用于本项目版本。工具不可用则静默跳过
    （见 [openviking-swarm.md](openviking-swarm.md) 第 7 节）。
@@ -44,6 +45,8 @@
 
 ```bash
 python scripts/validate_task.py list --json            # 当前项目任务全景
+python scripts/board.py snapshot --agent <A> --json    # 未读短发现/失败教训/在做什么
+python scripts/board.py grep --words "<表达式>" --types FAIL --json  # 全历史布尔检索
 python scripts/publish_event.py tail --limit 20 --json # 最近事实
 python scripts/score_tasks.py pheromone list --json    # 项目内复用/失败信号
 ```

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import pathlib
+import re
 import sys
 
 import swarmlib as lib
@@ -22,6 +23,110 @@ import swarmlib as lib
 TEST_REQUIRED_TYPES = ("implementation", "testing", "integration")
 CHECK_KEYS = ("artifacts_exist", "hashes_match", "tests_passed",
               "acceptance_complete")
+
+# --------------------------------------------------------------------------- #
+# Evidence quality gate (adapted from Agensh board-service/verifier.py)
+#
+# Verification is only as good as the evidence attached to it: an acceptance
+# entry marked passed=True with "should work" or "TBD" is a claim, not a proof.
+# Two checks apply to every acceptance entry:
+#   1. no placeholder / weak wording ("tbd", "pending", "looks right",
+#      "未验证", "应该可以", ...), and
+#   2. a concrete anchor: a path, a #L line anchor, a symbol (::), a sha256, an
+#      exit code, a file extension, or an explicit test/command reference.
+# Failures are a usage error (exit 2) with code EVIDENCE_INVALID; nothing is
+# written, so the submitter can fix the wording and retry.
+# --------------------------------------------------------------------------- #
+
+EXIT_USAGE_CODE = "EVIDENCE_INVALID"
+
+# Exact placeholders (compared lowercased, after stripping surrounding space).
+_EVIDENCE_EXACT_PLACEHOLDERS = (
+    "tbd", "tba", "todo", "pending", "n/a", "na", "none", "null", "nil",
+    "-", "--", "---", "…", "...", "?", "无", "暂无", "待补", "待定",
+)
+
+# Weak prefixes: rejected when the match ends on a non-alphabetic boundary, so
+# "pendingness" is not treated as the placeholder "pending" (Agensh
+# verifier.py:30-44 behaviour).
+_EVIDENCE_WEAK_PREFIXES = (
+    "to be verified", "will verify", "not verified", "unverified",
+    "should work", "should pass", "should be", "looks right", "looks correct",
+    "looks good", "looks fine", "seems to work", "seems fine", "seems correct",
+    "seems right", "obviously", "presumably",
+)
+
+# Weak phrases that fail anywhere in the string (they hedge the evidence).
+_EVIDENCE_WEAK_FRAGMENTS = (
+    "should work", "should pass", "should be fine", "looks right",
+    "looks correct", "looks good", "looks fine", "seems to work", "seems fine",
+    "not verified", "unverified", "to be verified", "will verify",
+    "未验证", "待验证", "应该可以", "应该没问题", "看起来", "似乎", "理论上",
+    "大概", "估且",
+)
+
+# At least one concrete anchor must be present. Keep this permissive enough for
+# Chinese prose that cites a real artifact ("artifacts/验收.md 复核通过").
+_EVIDENCE_ANCHOR_RE = re.compile(
+    r"[\\/]"                                   # path separator
+    r"|#L?\d+"                                 # line anchor
+    r"|::"                                     # symbol anchor
+    r"|\bsha(?:256)?\s*[:=]\s*[0-9a-fA-F]{8,}"  # hash
+    r"|\bexit(?:_code)?\s*[=:]?\s*\d+"          # exit code
+    r"|\b\d+\s*(?:pass(?:ed)?|tests?|通过)\b"   # "12 passed" / "3 tests"
+    r"|\b[\w.\-/]+\.(?:md|txt|json|jsonl|py|js|ts|html|csv|log|out|png|jpg|"
+    r"pdf|yml|yaml|toml|sh|ps1|sql)\b"          # file name with extension
+    r"|\b(?:python|pytest|npm|pnpm|node|go|cargo|make|unittest)\b",  # command
+    re.IGNORECASE,
+)
+
+
+def _is_placeholder_evidence(text):
+    """True when *text* is only a placeholder (Agensh verifier.py:30-44)."""
+    norm = " ".join(str(text or "").strip().lower().split())
+    if not norm:
+        return True
+    if norm in _EVIDENCE_EXACT_PLACEHOLDERS:
+        return True
+    for prefix in _EVIDENCE_WEAK_PREFIXES:
+        if norm == prefix:
+            return True
+        if norm.startswith(prefix):
+            tail = norm[len(prefix):]
+            if not tail or not tail[0].isalpha():
+                return True
+    return False
+
+
+def _evidence_problem(entry):
+    """Return a human-readable problem string for one acceptance entry."""
+    criterion = entry.get("criterion")
+    text = " ".join(str(entry.get("evidence") or "").strip().split())
+    label = "acceptance criterion %r" % (criterion,)
+    if not text:
+        return "%s has no evidence (cite a path, test output or hash)" % label
+    lowered = text.lower()
+    for fragment in _EVIDENCE_WEAK_FRAGMENTS:
+        if fragment in lowered:
+            return ("%s evidence is hedged (%r): state what was actually "
+                    "verified" % (label, fragment))
+    if _is_placeholder_evidence(text):
+        return ("%s evidence is a placeholder (%r): cite a concrete artifact, "
+                "line anchor or test result" % (label, text[:60]))
+    if not _EVIDENCE_ANCHOR_RE.search(text):
+        return ("%s evidence has no concrete anchor (%r): add a path, #L line, "
+                "::symbol, sha256, exit code or test command"
+                % (label, text[:60]))
+    return None
+
+
+def _evidence_problems(delivery):
+    problems = []
+    for entry in delivery.get("acceptance") or []:
+        problem = _evidence_problem(entry)
+        if problem:
+            problems.append(problem)
+    return problems
 
 
 # --------------------------------------------------------------------------- #
@@ -122,6 +227,21 @@ def _compute_checks(pdir, delivery, task):
             checks["tests_passed"] = False
             problems.append("task type %r requires at least one test with "
                             "exit_code 0" % task_type)
+    # A recorded test output is evidence only if it exists inside the project;
+    # a dangling result_path means the run was never captured.
+    for entry in tests:
+        rel = entry.get("result_path")
+        if not rel:
+            continue
+        try:
+            resolved = lib.resolve_artifact_path(pdir, rel)
+        except lib.SwarmError as exc:
+            checks["tests_passed"] = False
+            problems.append("test result_path %r: %s" % (rel, exc.message))
+            continue
+        if not resolved.is_file():
+            checks["tests_passed"] = False
+            problems.append("test result_path %r does not exist" % (rel,))
     criteria = set((task or {}).get("acceptance_criteria") or [])
     delivered = [entry.get("criterion") for entry in
                  (delivery.get("acceptance") or [])]
@@ -193,10 +313,16 @@ def cmd_check(args, ctx):
                                    agent, "submitted")
     checks, problems = _compute_checks(pdir, delivery, task)
     delivery["checks"] = checks
+    evidence = _evidence_problems(delivery)
     errors = list(lib.validate_doc("delivery", delivery))
     errors.extend(problems)
-    data = {"checks": checks, "errors": errors, "valid": not errors,
-            "delivery": delivery}
+    data = {"checks": checks, "errors": errors, "evidence_errors": evidence,
+            "valid": not errors and not evidence, "delivery": delivery}
+    if evidence:
+        raise lib.SwarmError(
+            EXIT_USAGE_CODE,
+            "delivery check failed on evidence: %s" % "; ".join(evidence[:5]),
+            lib.EXIT_USAGE, data)
     if errors or not _all_checks_pass(checks):
         raise lib.SwarmError(
             "ACCEPTANCE_UNMET",
@@ -255,11 +381,18 @@ def cmd_submit(args, ctx):
                                    agent, "submitted")
     checks, problems = _compute_checks(pdir, delivery, task)
     delivery["checks"] = checks
+    evidence = _evidence_problems(delivery)
     errors = lib.validate_doc("delivery", delivery)
     if errors:
         raise lib.SwarmError("SCHEMA_INVALID",
                              "delivery is invalid: %s" % "; ".join(errors[:5]),
                              lib.EXIT_USAGE, {"errors": errors})
+    if evidence:
+        raise lib.SwarmError(
+            EXIT_USAGE_CODE,
+            "delivery needs concrete evidence: %s" % "; ".join(evidence[:5]),
+            lib.EXIT_USAGE,
+            {"task_id": task_id, "evidence_errors": evidence})
 
     def build(delivery_id):
         generated = copy.deepcopy(delivery)
@@ -322,6 +455,14 @@ def _verify_context(args, ctx):
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
     lib.ensure_project_active(project, pdir)
+    # Accountability: the verifier must be a registered swarm participant. A
+    # fabricated --by would otherwise make "verified_by" meaningless.
+    if lib.read_agent(pdir, verifier) is None:
+        raise lib.SwarmError(
+            "AGENT_NOT_FOUND",
+            "%r is not a registered agent in this project; run "
+            "discover_project.py enter/join first" % verifier,
+            lib.EXIT_NOT_FOUND, {"verifier": verifier})
     if getattr(args, "delivery", None):
         delivery = _find_delivery(pdir, args.delivery)
     elif getattr(args, "task", None):
@@ -353,6 +494,10 @@ def _verification_errors(pdir, project, delivery, task, verifier,
                       % delivery.get("status"))
     checks, problems = _compute_checks(pdir, delivery, task)
     errors.extend(problems)
+    # Evidence gate: verify must not accept hedged or anchorless evidence, even
+    # when it was written straight into the delivery file.
+    errors.extend("evidence: %s" % item
+                  for item in _evidence_problems(delivery))
     policy = project.get("policy") or {}
     if (task.get("risk_level") == "high"
             and policy.get("require_independent_verification_for_high_risk",

@@ -182,6 +182,36 @@ def _concurrency_check(pdir, agent_id, task_id):
              "current_tasks": doc.get("current_tasks")})
 
 
+def _reserve_agent_capacity(pdir, agent_id, task_id):
+    """P0-2 (audit): check + record the concurrency slot inside the lock.
+
+    Must be called while holding the project lock (the serialization point for
+    claim bookkeeping), otherwise two concurrent claims by the same agent can
+    both pass ``_concurrency_check`` and exceed ``max_concurrency``.
+
+    Returns True when ``task_id`` was appended to ``current_tasks`` (the caller
+    must roll it back if a later step fails), False when the slot was already
+    recorded or the agent document does not exist.
+    """
+    doc = lib.read_agent(pdir, agent_id)
+    if doc is None:
+        return False
+    current = list(doc.get("current_tasks") or [])
+    if task_id in current:
+        return False
+    max_concurrency = max(int(doc.get("max_concurrency") or 1), 1)
+    if len(current) >= max_concurrency:
+        raise lib.SwarmError(
+            "BUDGET_EXCEEDED",
+            "agent %s already holds %d task(s) (max_concurrency %d)"
+            % (agent_id, len(current), max_concurrency),
+            lib.EXIT_POLICY,
+            {"agent_id": agent_id, "max_concurrency": max_concurrency,
+             "current_tasks": current})
+    lib.update_agent_tasks(pdir, agent_id, add=task_id)
+    return True
+
+
 def _claim_task(pdir, project, task_id, agent, client, session_id, config,
                 lease_seconds, takeover=False):
     """Core atomic claim/takeover. Returns ``(claim, task)``."""
@@ -216,6 +246,7 @@ def _claim_task(pdir, project, task_id, agent, client, session_id, config,
     _concurrency_check(pdir, agent, task_id)
 
     created_claim = False
+    reserved = False
     claim = None
     try:
         claim_seq = None
@@ -267,6 +298,10 @@ def _claim_task(pdir, project, task_id, agent, client, session_id, config,
                         lib.EXIT_CONFLICT,
                         {"task_id": task_id,
                          "lease_until": (live or {}).get("lease_until")})
+            # P0-2 (audit): the authoritative capacity check + current_tasks
+            # append happen inside the project lock, so same-agent concurrent
+            # claims are serialized and cannot exceed max_concurrency.
+            reserved = _reserve_agent_capacity(pdir, agent, task_id)
 
         with lib.lock(pdir, "task-{}".format(task_id),
                       timeout=lib.lock_timeout_of(config),
@@ -311,6 +346,11 @@ def _claim_task(pdir, project, task_id, agent, client, session_id, config,
                 lib.task_path(pdir, task_id), merged, current.get("version"))
         return claim, written
     except Exception:
+        if reserved:
+            try:
+                lib.update_agent_tasks(pdir, agent, remove=task_id)
+            except Exception:
+                pass
         if created_claim and claim is not None:
             path = lib.claim_path(pdir, task_id)
             if path.is_file():
@@ -333,6 +373,9 @@ def cmd_claim(args, ctx):
     pdir = ctx.pdir()
     config = ctx.config
     lib.ensure_project_active(project, pdir)
+    # A19: final/expired deadline tiers refuse new claims (takeover included,
+    # because cmd_takeover funnels through here). No deadline -> no change.
+    lib.require_deadline_allows_claim(project)
     task_id = args.task
     lib.ensure_agent(pdir, project["project_id"], agent, ctx.client,
                      session_id=ctx.session_id, config=config)
@@ -345,7 +388,9 @@ def cmd_claim(args, ctx):
     takeover = bool(getattr(args, "takeover", False))
     claim, task = _claim_task(pdir, project, task_id, agent, ctx.client,
                               ctx.session_id, config, lease, takeover=takeover)
-    lib.update_agent_tasks(pdir, agent, add=task_id)
+    # P0-2 (audit): _claim_task already recorded current_tasks inside the
+    # project lock; do not update the agent doc again outside the critical
+    # section (that was the racy path).
     event_type = "task.taken_over" if takeover else "task.claimed"
     details = {"fencing_token": claim["fencing_token"],
                "lease_until": claim["lease_until"],
@@ -488,6 +533,8 @@ def cmd_start(args, ctx):
     pdir = ctx.pdir()
     config = ctx.config
     lib.ensure_project_active(project, pdir)
+    # A19: no new work starts in the final/expired tier; release still works.
+    lib.require_deadline_allows_claim(project)
     task_id = args.task
     token = _fencing_token(args)
     reason = getattr(args, "reason", None) or ""

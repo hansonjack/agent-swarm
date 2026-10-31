@@ -46,6 +46,29 @@ DEFAULT_RETRY = {"count": 0, "max": 3}
 TERMINAL = lib.TERMINAL_TASK_STATUSES
 CLAIM_NULL = lib.CLAIM_NULL_STATUSES
 
+# Acceptance criteria must describe an outcome, not a promise. These are the
+# placeholder forms that used to slip through and make "completed" forgeable
+# (audit P0-1); the list mirrors validate_delivery.py's evidence gate.
+_CRITERIA_PLACEHOLDERS = (
+    "tbd", "tba", "todo", "pending", "n/a", "na", "none", "null", "nil",
+    "-", "--", "…", "...", "?", "done", "ok", "good", "fine", "works",
+    "无", "暂无", "待补", "待定", "未验证", "待验证", "应该可以",
+)
+
+
+def _is_placeholder_criterion(text):
+    norm = " ".join(str(text or "").strip().lower().split())
+    return norm in _CRITERIA_PLACEHOLDERS
+
+
+def _semantic_error_code(errors):
+    """Map the first cycle/dependency problem to its stable error code."""
+    joined = "\n".join(errors)
+    for code in ("DEP_CYCLE", "DEP_UNSATISFIED"):
+        if "(%s)" % code in joined:
+            return code
+    return "SEMANTIC_INVALID"
+
 
 # --------------------------------------------------------------------------- #
 # Draft normalization and semantic validation
@@ -134,6 +157,13 @@ def _dependency_graph(tasks_by_id, candidate=None):
 def _semantic_errors(task, tasks_by_id, project, self_id=None):
     errors = []
     task_id = self_id or task.get("task_id")
+    # acceptance criteria must be concrete: "TBD" cannot be delivered or
+    # verified, so it must not be allowed to define done (audit P0-1).
+    for criterion in task.get("acceptance_criteria") or []:
+        if _is_placeholder_criterion(criterion):
+            errors.append(
+                "acceptance_criteria: placeholder %r cannot define done; "
+                "state a verifiable outcome" % (criterion,))
     # capabilities
     for capability in task.get("required_capabilities") or []:
         if capability not in lib.CAPABILITIES:
@@ -319,9 +349,9 @@ def cmd_check(args, ctx):
         "normalized": task,
     }
     if errors:
-        raise lib.SwarmError("SCHEMA_INVALID" if any(
+        raise lib.SwarmError(_semantic_error_code(errors) if not any(
             "missing required" in item or "expected" in item for item in errors)
-            else "SEMANTIC_INVALID",
+            else "SCHEMA_INVALID",
             "task draft is invalid: %s" % "; ".join(errors[:5]),
             lib.EXIT_USAGE, {"errors": errors, "normalized": task})
     lines = ["task draft is valid (%d acceptance criteria)"
@@ -334,6 +364,12 @@ def cmd_create(args, ctx):
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
     lib.ensure_project_active(project, pdir)
+    # A19: final/expired refuse new tasks (exit 5 BUDGET_EXHAUSTED); the
+    # delivery tier refuses by default (exit 5 PHASE_RESTRICTED) and can be
+    # bypassed explicitly with --allow-delivery-task. No deadline -> no change.
+    lib.require_deadline_allows_create(
+        project,
+        allow_delivery=bool(getattr(args, "allow_delivery_task", False)))
     config = ctx.config
     draft = _load_object(args.file, "task draft")
     task = _normalize_task_draft(draft, project["project_id"], agent)
@@ -349,7 +385,9 @@ def cmd_create(args, ctx):
     errors.extend(_semantic_errors(task, tasks_by_id, project))
     if errors:
         raise lib.SwarmError(
-            "SCHEMA_INVALID",
+            _semantic_error_code(errors) if not any(
+                "missing required" in item or "expected" in item for item in errors)
+            else "SCHEMA_INVALID",
             "task is invalid: %s" % "; ".join(errors[:5]),
             lib.EXIT_USAGE, {"errors": errors})
 
@@ -506,8 +544,9 @@ def cmd_update(args, ctx):
                                        self_id=args.task))
         if errors:
             raise lib.SwarmError(
-                "SCHEMA_INVALID" if any("expected" in item or "missing re" in item
-                                        for item in errors) else "SEMANTIC_INVALID",
+                _semantic_error_code(errors) if not any(
+                    "expected" in item or "missing re" in item for item in errors)
+                else "SCHEMA_INVALID",
                 "patched task is invalid: %s" % "; ".join(errors[:5]),
                 lib.EXIT_USAGE, {"errors": errors})
         written = lib.write_json_versioned(lib.task_path(pdir, args.task),
@@ -1085,6 +1124,10 @@ def add_subcommands(subparsers, top):
                         choices=["strict", "warn", "off"])
     create.add_argument("--ready", action="store_true")
     create.add_argument("--force", action="store_true")
+    create.add_argument("--allow-delivery-task", dest="allow_delivery_task",
+                        action="store_true",
+                        help="A19: allow creating a task in the delivery "
+                             "deadline tier (final/expired still refuse)")
     create.set_defaults(handler=cmd_create)
 
     update = lib.add_subcommand(subparsers, "update", "CAS patch a task")

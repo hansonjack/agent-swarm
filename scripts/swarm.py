@@ -53,7 +53,7 @@ sys.exit(9)
 
 SCHEMA_NAMES = [
     "project", "task", "event", "claim", "delivery",
-    "agent", "handoff", "decision", "pheromone", "config",
+    "agent", "handoff", "decision", "pheromone", "config", "note",
 ]
 TEMPLATE_FILES = [
     "project/GOAL.md", "project/PLAN.md", "project/README.md",
@@ -65,6 +65,7 @@ TEMPLATE_FILES = [
 SCRIPT_MODULES = [
     "swarmlib", "init_swarm", "discover_project", "validate_task",
     "claim_task", "publish_event", "validate_delivery", "score_tasks",
+    "board",
 ]
 
 
@@ -103,11 +104,14 @@ def cmd_init(args, ctx):
 
 
 def _probe_writable(path):
+    """Probe the directory itself (P2-3 audit: do not silently probe ancestors).
+
+    A missing home is reported as not writable: doctor must not claim a
+    non-existent home is ready; ``init_swarm.py init`` creates it first.
+    """
     target = pathlib.Path(path)
-    while not target.exists() and target != target.parent:
-        target = target.parent
     if not target.is_dir():
-        return False, "no existing ancestor directory"
+        return False, "%s does not exist (run init_swarm.py init first)" % target
     probe = target / (".swarm-write-probe.%d.tmp" % __import__("os").getpid())
     try:
         probe.write_text("probe", encoding="utf-8")
@@ -135,8 +139,8 @@ def cmd_doctor(args, ctx):
         home, source, hint = ctx.home, ctx.home_source, ctx.home_hint
         add("home_resolution", False, exc.message)
     home_exists = pathlib.Path(home).is_dir()
-    add("home_exists", True,
-        str(home) + ("" if home_exists else " (absent; init will create it)"))
+    add("home_exists", home_exists,
+        str(home) + ("" if home_exists else " (absent; run init_swarm.py init)"))
     # A14: warn (never fail) when the home lives inside the skill directory.
     add("home_inside_skill_root", True,
         ("WARNING: " + hint) if hint else "home is outside the skill directory")
@@ -410,6 +414,70 @@ def _scan_projects(home):
                     continue
 
 
+def cmd_deadline(args, ctx):
+    """A19: read, set or clear PROJECT.json policy.deadline_at.
+
+    ``--set ISO`` / ``--clear`` are CAS writes under the ``project`` lock and
+    emit one ``project.updated`` event (no new event type). Without either flag
+    the command is read-only and only prints ``swarmlib.deadline_state``.
+    """
+    lib.require_home(ctx.home)
+    project = ctx.load_project_doc(validate=True)
+    pdir = ctx.pdir()
+    config = ctx.config
+    new_deadline = getattr(args, "deadline_at", None)
+    clear = bool(getattr(args, "clear", False))
+    if new_deadline is not None and clear:
+        raise lib.SwarmError("USAGE", "--set and --clear are mutually exclusive",
+                             lib.EXIT_USAGE)
+    if new_deadline is not None:
+        lib.validate_deadline(new_deadline)
+    changed = False
+    previous = None
+    current = project
+    if new_deadline is not None or clear:
+        agent = ctx.require_agent()
+        with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
+                      stale_seconds=lib.stale_lock_of(config)):
+            current = lib.read_json(lib.project_json_path(pdir))
+            expected = getattr(args, "expect_version", None)
+            if expected is None:
+                expected = current.get("version")
+            updated = dict(current)
+            policy = dict(updated.get("policy") or {})
+            previous = policy.get(lib.DEADLINE_POLICY_FIELD)
+            if clear:
+                if lib.DEADLINE_POLICY_FIELD in policy:
+                    policy.pop(lib.DEADLINE_POLICY_FIELD)
+                    changed = True
+            elif previous != new_deadline:
+                policy[lib.DEADLINE_POLICY_FIELD] = new_deadline
+                changed = True
+            if changed:
+                updated["policy"] = policy
+                current = lib.write_json_versioned(
+                    lib.project_json_path(pdir), updated, expected)
+        if changed:
+            lib.emit_event(
+                pdir, current["project_id"], agent, ctx.client,
+                ctx.session_id, "project.updated",
+                "deadline %s" % ("cleared" if clear
+                                 else "set to %s" % new_deadline),
+                details={"deadline_at": {
+                    "from": previous,
+                    "to": None if clear else new_deadline}},
+                config=config)
+    state = lib.deadline_state(current)
+    data = {"project_id": current.get("project_id"), "deadline": state,
+            "changed": changed, "previous_deadline_at": previous}
+    label = ("not set" if not state["defined"]
+             else "%s (phase=%s, remaining=%ss)"
+             % (state["deadline_at"], state["phase"],
+                state["remaining_seconds"]))
+    lines = ["deadline: %s%s" % (label, " [changed]" if changed else "")]
+    return lib.Result("swarm.deadline", current.get("project_id"), data, lines)
+
+
 def cmd_status(args, ctx):
     lib.require_home(ctx.home)
     projects = []
@@ -435,6 +503,7 @@ def cmd_status(args, ctx):
             "agents": summary["agents"],
             "deliveries": summary["deliveries"],
             "last_event_at": summary["last_event_at"],
+            "deadline": lib.deadline_state(project),
         })
     data = {"projects": rows, "count": len(rows)}
     lines = []
@@ -446,6 +515,13 @@ def cmd_status(args, ctx):
                      % (row["tasks"], row["open_tasks"], row["blocked"],
                         row["open_claims"], row["agents"],
                         ",".join(row["stale_leases"]) or "none"))
+        deadline = row["deadline"]
+        if deadline["defined"]:
+            lines.append("  deadline=%s phase=%s remaining=%ss"
+                         % (deadline["deadline_at"], deadline["phase"],
+                            deadline["remaining_seconds"]))
+        else:
+            lines.append("  deadline=not set")
     if not lines:
         lines = ["no projects under %s" % ctx.home]
     return lib.Result("swarm.status", ctx.project_id, data, lines)
@@ -711,6 +787,16 @@ def add_subcommands(subparsers, top):
     agents.set_defaults(handler=cmd_agents)
     status = lib.add_subcommand(subparsers, "status", "board summary")
     status.set_defaults(handler=cmd_status)
+    deadline = lib.add_subcommand(
+        subparsers, "deadline",
+        "show or set PROJECT.json policy.deadline_at (A19)")
+    mode = deadline.add_mutually_exclusive_group()
+    mode.add_argument("--set", dest="deadline_at", metavar="ISO",
+                      help="set the deadline (YYYY-MM-DDTHH:MM:SSZ, UTC)")
+    mode.add_argument("--clear", action="store_true",
+                      help="remove the deadline (restores the no-deadline path)")
+    deadline.add_argument("--expect-version", dest="expect_version", type=int)
+    deadline.set_defaults(handler=cmd_deadline)
     next_cmd = lib.add_subcommand(subparsers, "next",
                                   "highest-scored claimable task (advisory)")
     next_cmd.set_defaults(handler=cmd_next)
@@ -724,7 +810,7 @@ def _handler(args, ctx):
         raise lib.SwarmError(
             "USAGE",
             "a subcommand is required: home|init|doctor|enter|verify-share|"
-            "duplicates|agents|status|next|version",
+            "duplicates|agents|status|deadline|next|version",
             lib.EXIT_USAGE)
     return handler(args, ctx)
 

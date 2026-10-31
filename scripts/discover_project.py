@@ -880,7 +880,7 @@ def _enter_try_claim(pdir, project, agent, ctx, config, lease, strategy,
                             "PERMISSION_DENIED", "TASK_NOT_FOUND"):
                 break
             continue
-        lib.update_agent_tasks(pdir, agent, add=target)
+        # P0-2 (audit): _claim_task records current_tasks inside the claim lock.
         lib.emit_event(
             pdir, project["project_id"], agent, ctx.client, ctx.session_id,
             "task.claimed",
@@ -909,7 +909,7 @@ def _enter_claim_requested(pdir, project, agent, ctx, config, lease,
     except lib.SwarmError as exc:
         return None, {"task_id": requested_task, "code": exc.code,
                       "message": exc.message}
-    lib.update_agent_tasks(pdir, agent, add=requested_task)
+    # P0-2 (audit): _claim_task records current_tasks inside the claim lock.
     lib.emit_event(
         pdir, project["project_id"], agent, ctx.client, ctx.session_id,
         "task.claimed",
@@ -974,6 +974,11 @@ def _enter_wait_status(pdir, board, candidates, claimed, claim_errors=None,
 
 
 def _enter_follow_heartbeat(pdir, project_id, agent, ctx, config):
+    # P1-5 (audit): the event alone does not refresh agents/<id>.json:last_seen,
+    # so an agent following the board for >agent_stale_seconds looked stale and
+    # lost its client slot. update_agent_tasks bumps last_seen via update_agent;
+    # the event below keeps its 60s heartbeat dedupe.
+    lib.update_agent_tasks(pdir, agent)
     try:
         lib.emit_event(
             pdir, project_id, agent, ctx.client, ctx.session_id,
@@ -1017,6 +1022,18 @@ def _enter_recent_events(pdir, limit=10):
     } for event in events[-limit:]]
     rows.reverse()
     return rows
+
+
+def _enter_idle_seconds(pdir):
+    """A19: seconds since the last board event (idle silence, never negative)."""
+    last = lib.last_event_at(pdir)
+    if not last:
+        return 0
+    try:
+        delta = (lib.now_utc() - lib.parse_ts(last)).total_seconds()
+    except ValueError:
+        return 0
+    return max(0, int(round(delta)))
 
 
 def _project_metrics(home, project):
@@ -1103,14 +1120,22 @@ def cmd_enter(args, ctx):
             "--claim requires a non-empty --capabilities list "
             "(capability matching would be meaningless)",
             lib.EXIT_USAGE)
-    try:
-        max_concurrency = int(getattr(args, "max_concurrency", None) or 1)
-    except (TypeError, ValueError):
-        raise lib.SwarmError("USAGE", "--max-concurrency must be an integer >= 1",
-                             lib.EXIT_USAGE)
-    if max_concurrency < 1:
-        raise lib.SwarmError("USAGE", "--max-concurrency must be >= 1",
-                             lib.EXIT_USAGE)
+    # P1-4 (audit): distinguish "flag not provided" from "--max-concurrency 1".
+    # Defaulting to 1 here used to silently downgrade a re-entering agent's
+    # capacity. None means "keep the existing value / use ensure_agent defaults".
+    raw_max_concurrency = getattr(args, "max_concurrency", None)
+    if raw_max_concurrency is None:
+        max_concurrency = None
+    else:
+        try:
+            max_concurrency = int(raw_max_concurrency)
+        except (TypeError, ValueError):
+            raise lib.SwarmError(
+                "USAGE", "--max-concurrency must be an integer >= 1",
+                lib.EXIT_USAGE)
+        if max_concurrency < 1:
+            raise lib.SwarmError("USAGE", "--max-concurrency must be >= 1",
+                                 lib.EXIT_USAGE)
     try:
         wait_plan = float(getattr(args, "wait_plan", 0) or 0)
     except (TypeError, ValueError):
@@ -1264,7 +1289,8 @@ def cmd_enter(args, ctx):
                        "agent.joined",
                        "joined as %s (%s)" % (agent, ctx.client),
                        details={"capabilities": agent_doc.get("capabilities") or [],
-                                "max_concurrency": max_concurrency},
+                                "max_concurrency":
+                                    agent_doc.get("max_concurrency")},
                        config=config)
     else:
         lib.emit_event(pdir, project_id, agent, ctx.client, ctx.session_id,
@@ -1430,6 +1456,13 @@ def cmd_enter(args, ctx):
 
     project = lib.load_project(home, project_id)
     response_goal_key = project.get("goal_key") or goal_key
+    deadline = lib.deadline_state(project)
+    nudge = None
+    if wait_status == "timeout":
+        # A19: no claimable work and the board is quiet -> nudge the worker with
+        # the copy for the current deadline tier (idle / delivery / final).
+        nudge = lib.deadline_nudge(project)
+        nudge["since_seconds"] = _enter_idle_seconds(pdir)
     data = {
         "action": action,
         "home": str(home),
@@ -1457,7 +1490,10 @@ def cmd_enter(args, ctx):
         "client_capacity": client_capacity,
         "requested_task_id": requested_task,
         "task_assignment": task_assignment,
+        "deadline": deadline,
     }
+    if nudge is not None:
+        data["nudge"] = nudge
     lines = [
         "%s project %s (%s)" % (action, project_id, name),
         "agent=%s client=%s role=%s needs_plan=%s tasks=%d claims=%d "
@@ -1486,6 +1522,15 @@ def cmd_enter(args, ctx):
         lines.append("claim error %s: %s" % (error["code"], error["task_id"]))
     if needs_plan:
         lines.append("board is empty: decompose the goal, then re-run enter")
+    if deadline["defined"]:
+        lines.append("deadline: phase=%s remaining=%ss total=%s"
+                     % (deadline["phase"], deadline["remaining_seconds"],
+                        deadline["total_seconds"]
+                        if deadline["total_seconds"] is not None else "?"))
+    if nudge is not None:
+        lines.append("nudge (%s, %ss idle): %s"
+                     % (nudge["kind"], nudge["since_seconds"],
+                        nudge["text"].splitlines()[0]))
     return lib.Result("discover_project.enter", project_id, data, lines)
 
 
@@ -1570,7 +1615,11 @@ def cmd_link(args, ctx):
 
 
 def cmd_update(args, ctx):
-    """CAS update of project status/phase/plan_version (A4) and goal (A15.3)."""
+    """CAS update of project status/phase/plan_version (A4) and goal (A15.3).
+
+    A19: ``--deadline ISO`` writes ``policy.deadline_at`` (optional; the three
+    deadline tiers are computed from it by ``swarmlib.deadline_state``).
+    """
     agent = ctx.require_agent()
     project = ctx.load_project_doc(validate=True)
     pdir = ctx.pdir()
@@ -1580,6 +1629,9 @@ def cmd_update(args, ctx):
     phase = getattr(args, "phase", None)
     plan_version = getattr(args, "plan_version", None)
     goal_file = getattr(args, "goal_file", None)
+    deadline = getattr(args, "deadline", None)
+    if deadline is not None:
+        lib.validate_deadline(deadline)
     new_goal = None
     if goal_file:
         new_goal = _read_goal_file(goal_file)
@@ -1599,11 +1651,11 @@ def cmd_update(args, ctx):
                 "--plan-version (A4); it is optional for --goal-file (A15.3)",
                 lib.EXIT_USAGE)
     if (status is None and phase is None and plan_version is None
-            and new_goal is None):
+            and new_goal is None and deadline is None):
         raise lib.SwarmError(
             "USAGE",
-            "at least one of --status, --phase, --plan-version, --goal-file "
-            "is required",
+            "at least one of --status, --phase, --plan-version, --goal-file, "
+            "--deadline is required",
             lib.EXIT_USAGE)
     if status is not None and status not in lib.PROJECT_STATUSES:
         raise lib.SwarmError("SEMANTIC_INVALID",
@@ -1650,6 +1702,13 @@ def cmd_update(args, ctx):
                 updated["goal"] = new_goal
                 changes["goal"] = {"from": old_goal.get("statement"),
                                    "to": new_goal.get("statement")}
+        if deadline is not None:
+            policy = dict(current.get("policy") or {})
+            old_deadline = policy.get(lib.DEADLINE_POLICY_FIELD)
+            if old_deadline != deadline:
+                policy[lib.DEADLINE_POLICY_FIELD] = deadline
+                updated["policy"] = policy
+                changes["deadline_at"] = {"from": old_deadline, "to": deadline}
         written = lib.write_json_versioned(lib.project_json_path(pdir), updated,
                                            current.get("version"))
 
@@ -1806,6 +1865,9 @@ def add_subcommands(subparsers, top):
     update.add_argument("--phase")
     update.add_argument("--plan-version", dest="plan_version", type=int)
     update.add_argument("--goal-file", dest="goal_file")
+    update.add_argument("--deadline", metavar="ISO", default=None,
+                        help="A19: set PROJECT.json policy.deadline_at "
+                             "(YYYY-MM-DDTHH:MM:SSZ, UTC)")
     update.add_argument("--expect-version", dest="expect_version", type=int)
     update.add_argument("--reason")
     update.set_defaults(handler=cmd_update)

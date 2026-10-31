@@ -1,0 +1,123 @@
+# v1.1 优化报告：参考 microsoft/Agensh 的蜂群机制改造
+
+> 目标：以 [microsoft/Agensh](https://github.com/microsoft/Agensh)（*A Decentralized, Scalable
+> Multiagent Harness*，MIT）为参照，优化 agent-swarm skill。
+> 方法：先把 Agensh 全部 107 个文本文件下载到 `D:\Agensh` 精读（3 份带 `file:line` 证据的研究
+> 笔记：`.research/notes/agensh-board.md`、`agensh-agent.md`、`current-audit.md`），再对现有 skill
+> 做只读审计，最后按「可移植性」逐条决定采纳/改造/拒绝并落地 + 测试。
+
+## 0. 结论速览
+
+| 类别 | 数量 | 说明 |
+|---|---|---|
+| 采纳/改造落地 | 10 项 | 短共享上下文、证据质量门、截止期三档、空闲 nudge、原子独占写、事件限速豁免、稳定 `DEP_CYCLE`、验收条件占位词拒绝、verify 身份注册、doctor 真实校验 |
+| 明确拒绝 | 6 项 | MySQL 事件队列/dispatcher、ACP mid-turn 注入、成员表/operator、secret-service、语义去重、notes 写限流（理由见 §3） |
+| 测试 | 217 个（`Ran 217 tests / OK`） | 基线 151，新增 66：board 30 + deadline 21 + evidence 10 + hardening 5 |
+| 代码量 | tracked +1135/−336 行；新增 7 文件 / 3,756 行 | `scripts/board.py` 1,527 行；其余为协议、schema、测试、文档 |
+
+## 1. Agensh 机制 → skill 落点
+
+| # | Agensh 机制（证据） | 判定 | 落点 | 验证 |
+|---|---|---|---|---|
+| 1 | 共享上下文板：5 类型 gist、100/300 字符上限、claim TTL、patch 替换、FAIL 失效、detail/unfold、2000 窗口、布尔 grep、未读游标（`board-service/shared_lessons.py:14-17,76-79,109-144,147-154,403-434`；`gquery.py:36-117`；`main.py:497-509,652-684`；`unfold.py:20-42`） | **采纳/改造** | `scripts/board.py`（note/read/snapshot/ack/grep/unfold）+ `schemas/note.schema.json` + `protocols/shared-context.md`；用「每 agent 游标文件 + 锁」替代 `/pending` 租约与 `shown` 账本，游标推进到扫描到的最大 raw id（修掉 Agensh 过期 CLAIM 不推进的副作用） | `tests/test_board.py` 30 项（上限 99/100/101、299/300/301；patch 替换；FAIL 失效；TTL；2001 文件窗口；并发 snapshot；坏文件降级；grep 优先级/词项上限） |
+| 2 | 证据门禁：verifier 拒绝占位证据、截断后再校验（`board-service/verifier.py:15-56`）与 weak/solid 标记（`shared_lessons.py:26-33,157-166`） | **采纳并统一** | `scripts/validate_delivery.py` 的 `EVIDENCE_INVALID`：acceptance evidence 非空、非占位、非模糊、带具体锚点；`board.py` 的 `PATCH_SUMMARY` 用同一套占位词表（`EVIDENCE_PLACEHOLDER`） | `tests/test_evidence_gate.py` 10 项（占位/模糊/无锚点/篡改后 verify/result_path/未注册 verifier）；`test_board.py` 中 patch 证据矩阵 |
+| 3 | 截止期三档提示：45m/5m 广播、idle/idle_delivery 文案（`prompts/deadline_45m.txt`、`deadline_5m.txt`、`idle*.txt`；`pbench_run.sh:61-69`） | **采纳/改造** | `PROJECT.json.policy.deadline_at` + `swarmlib.deadline_state`（normal/delivery/final/expired）+ `swarm.py deadline --set/--clear`；final 阶段 claim/create 硬拒绝（`BUDGET_EXHAUSTED`），delivery 阶段新建新功能任务默认拒绝（`PHASE_RESTRICTED`，`--allow-delivery-task` 放行） | `tests/test_deadline.py` 21 项（三档边界、短预算、final/delivery 硬规则、非法 deadline、无 deadline 零回归） |
+| 4 | 空闲 nudge + 交付阶段 idle 文案（`prompts/idle.txt:1`、`idle_delivery.txt:1-4`） | **采纳/改造** | `enter --follow` 超时返回 `nudge {kind,text}`；SKILL §0.3 规定三档动作 | `test_deadline.py` 中 nudge kinds；SKILL 文案 |
+| 5 | 原子归档/配置快照纪律（`agent/archive.py:58-109`、`harness_config.py:138-140,276-287`） | **部分采纳** | 采纳「独占创建必须原子」：`swarmlib.create_json_exclusive` 改为 temp+fsync+`os.link`（崩溃不会留半截 claim/agent/lease 文件）；拒绝「profile 快照锁」（无服务端、收益低于复杂度） | `tests/test_hardening.py::test_exclusive_create_is_atomic_and_leaves_no_temp_files` |
+| 6 | 事件批处理/完成后再 ack（`dispatcher.ts:47-74,125-203`） | **不采纳（载体）**，采纳其限流语义 | 现有 events 已是 append-only + 限速；修正限速计数不把豁免事件计入配额 | `test_hardening.py::test_exempt_events_do_not_consume_rate_budget` |
+| 7 | mid-turn 注入（DM/board 追加进 MCP 结果，`mcp_notice_shim.cjs:1-5,202-214`；`agents.txt:58-60`） | **拒绝** | 跨客户端没有统一 tool-result 包装层；伪造「turn 中投递」只会引入常驻进程。替代：每轮 `board.py snapshot` 在 turn 起点收未读；DSH 等有消息能力的客户端可自行用 send_message，但不写进协议 | `protocols/shared-context.md` 明确边界 |
+| 8 | MySQL 事件队列 / dispatcher / UEM / ACP（`mini-router/src/*`） | **拒绝** | 无服务端、无外部事件源；现有 `publish_event.py` 已满足追加+限速+枚举；引入会重复事件层并带来 Node 依赖 | — |
+| 9 | 成员表 / operator / 自报身份 = 认证（`board-service/main.py:28-36,156-169`） | **拒绝（伪安全）** | 文件系统权限是唯一边界；改为「`--agent` 自报 + 注册存在性校验」并明确非认证 | `board.py` `AGENT_NOT_FOUND`；`test_board.py` 未注册 agent 用例 |
+| 10 | FORCED-WRITE nudge：本轮没发 gist 就二次提示（`dispatcher.ts:151-159`） | **弱化采纳** | 无 ACP 二次 prompt；`snapshot` 返回 `board_hint`（最近无 note 时提示发布），只提示不代写 | `test_board.py` board_hint 用例 |
+
+## 2. 审计驱动、Agensh 之外的修复
+
+对现有 skill 的只读审计（干净 HEAD `f3753e7` 复跑）发现的问题，与 Agensh 无关但同属「把靠自觉的
+环节变成脚本强制」，本轮一并修掉：
+
+| 编号 | 问题 | 修复 |
+|---|---|---|
+| P0-1 | 验收证据可伪造：evidence 可为空/`TBD`、`--by` 可为未注册 agent、`result_path` 不存在也能过 | evidence gate + verifier 注册 + result_path 存在性；任务 `acceptance_criteria` 占位词在 create/update 拒绝 |
+| P0-2 | 并发 claim 绕过 `max_concurrency`（双进程实测都成功） | 容量检查与 `current_tasks` 追加移入 project 锁内，失败回滚 claim/任务/占位 |
+| P1-4 | `enter` 重入把 `max_concurrency` 静默降为 1 | `--max-concurrency` 默认 None，未显式提供不覆盖 |
+| P1-5 | `--follow` 心跳不刷新 `last_seen`，活跃等待者被判 stale | 心跳刷新 `last_seen`（保留 60s 事件去重） |
+| P1-7 | `create_json_exclusive` 原地写，崩溃留半截 JSON 锁死项目 | temp + fsync + hard link 原子发布（无硬链接文件系统回退） |
+| P2-1 | 事件限流把豁免事件计入配额 | 计数排除 `EVENT_RATE_EXEMPT` |
+| P2-2 | 文档承诺的 `DEP_CYCLE` 实际是 `SEMANTIC_INVALID` 里的字符串 | 环检测返回稳定 `DEP_CYCLE` 错误码 |
+| P2-3 | `doctor` 两个恒真检查，home 缺失仍「全绿」 | home 缺失/不可写 → `ok=false` 退出 2；schema 清单补 `note`、模块清单补 `board` |
+| P1-2/P1-3 | `_build/CONTRACT.md` 不存在仍被当权威；README 测试数 151/134 漂移 | cli-reference 改「schema 是唯一权威」；README 数字与示例重写；事故复盘更新 |
+| P2-4 | SKILL.md ~7,050 tokens 可下沉 | 重写为更紧凑的路由文档：新增三块机制仍与旧版字符数持平（13,512 → ~14,000 chars），细节全部下沉到 protocols |
+
+## 3. 明确未采纳 / 推迟
+
+| 项 | 原因 | 若要做的最小前提 |
+|---|---|---|
+| mid-turn 通知注入 | 无统一 tool-result 钩子；跨客户端不可靠 | 客户端提供 pre-tool hook 或消息 API |
+| 事件队列 + ack 游标（Agensh 收件箱） | 现有 `publish_event.py tail` + follow 已够；重复机制 | 真实出现「事件被漏读」事故后再加 `inbox --cursor` |
+| 归档 seal / manifest（`archive.py`） | 完成判定已由 lint + delivery verify 覆盖；seal 属于额外完整性层 | 跨机信任域需要更强封存时再加 `swarm.py seal` |
+| notes 写限流（40/min） | 与批量测试/回放冲突；上限 + 窗口已控制成本 | 观测到刷屏后再复用事件限流配置 |
+| 语义去重（强代码锚点） | 中文散文上误合并风险 > 收益 | 先积累 note 数据再校准 |
+| 成员表/operator/secret-service | 文件模型无 ACL，服务端机制无法成立 | 需要隔离时用 OS 账户/共享盘 ACL |
+| 在 verify 时真实执行 `tests[].command` | 验证者不应变成构建执行器（Agensh 也只做文本检查）；已有 result_path 存在性 + 证据门 | 需要时加 `verify --execute-tests`（显式 opt-in） |
+
+## 4. 验证证据（可复现）
+
+```text
+$ python scripts/swarm.py doctor --json
+{"ok": true, "command": "swarm.doctor", ..., "data": {"ok": true, "checks": [
+  {"name": "schemas", "ok": true, "detail": "11 schemas loaded"},
+  {"name": "templates", "ok": true}, {"name": "scripts_import", "ok": true}]}}
+EXITCODE=0
+
+$ python scripts/swarm.py verify-share --home <temp> --concurrency 4 --json
+{"ok": true, ..., "checks": [mkdir_race winners=1, o_excl_race winners=1 content_match=True,
+ replace_atomic, append_visible, latency median=2.81ms p95=4.47ms, mtime sub-second],
+ "recommendations": {"stale_lock_seconds_min": 120, "lease_seconds_min": 300, "poll_interval_seconds": 5}}
+EXITCODE=0
+
+$ python -m unittest discover -s tests
+Ran 217 tests in 268s
+OK
+EXITCODE=0
+```
+
+端到端 smoke（临时 home，`board.py` + `swarm.py deadline`）：
+
+```text
+board.note FACT        -> N-000001 admitted
+board.note PATCH_SUMMARY files=…|idea=…|evidence=python -m unittest, 30 passed
+                       -> N-000002 verified_checkpoint=true, detail sha256=fdc60347…
+board.snapshot         -> unread 2, cursor 0 -> 2, board_degraded=false
+board.grep "(stdlib|index)&board" -> total=2 returned=2 truncated=false
+board.note evidence=pending -> exit 2 EVIDENCE_PLACEHOLDER（未落盘）
+swarm.deadline --set +90min  -> phase=normal remaining=5400
+swarm.deadline --set +2min   -> phase=final remaining=120
+swarm.status                 -> deadline.phase=final
+```
+
+## 5. 兼容性
+
+- 没有 deadline / 没有 board notes 的旧项目：行为与 v1.0 完全一致（新增 21 个 deadline 测试中
+  专门有「无 deadline 零回归」用例；board 是独立目录，不参与任务/认领）。
+- 旧交付若 evidence 是「无锚点散文」会被新的 `EVIDENCE_INVALID` 拒绝——这是有意的破坏性修正，
+  迁移方法见 README「交付被 EVIDENCE_INVALID 拒了怎么办」。
+- `create_json_exclusive` 的 hard-link 路径在 NTFS/ext4 正常；FAT/SMB 无硬链接时回退到
+  `O_CREAT|O_EXCL` 直接写（独占仍成立，崩溃原子性降级）。
+- `schema` 唯一权威：旧的 `_build/CONTRACT.md` 引用已从 cli-reference 移除；schema 描述中的
+  `CONTRACT §x` 仅作历史来源注释。
+
+## 6. 复现与再研究
+
+```bash
+# 研究材料（本地，不随 skill 发布）
+.research/notes/agensh-board.md     # 共享上下文板 + 事件路由精读（1118 行，file:line 证据）
+.research/notes/agensh-agent.md     # agent 循环/预算/截止期精读（922 行）
+.research/notes/current-audit.md    # 现有 skill 审计（572 行，P0/P1/P2 + 复现命令）
+# Agensh 源码副本
+D:\Agensh                            # 107 个文本文件（demo/ 与 PDF 未下载）
+
+# 回归
+python -m unittest discover -s tests -v
+python scripts/swarm.py doctor --json
+python scripts/swarm.py verify-share --home <temp> --concurrency 4 --json
+```

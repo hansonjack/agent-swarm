@@ -18,6 +18,8 @@
 | 领取模式 | `{{TASK_MODE}}`（`assigned` 指定任务 / `pull` 自由领取） |
 | 指定任务 | `{{ASSIGNED_TASK_ID}}`（pull 模式写 `-`） |
 | 本次上限 | 最多 `{{MAX_TASKS}}` 个任务 / 约 `{{RUN_MINUTES}}` 分钟 |
+| 目标原文（逐字） | `{{GOAL_TEXT}}` |
+| 截止期 / 阶段 | `{{DEADLINE_AT}}` / `{{PHASE}}`（没有截止期写 `-`） |
 
 ## 你的唯一职责
 
@@ -38,8 +40,17 @@ python scripts/discover_project.py enter \
 
 - `assigned` 模式：`{{TASK_MODE_FLAGS}}` = `--task {{ASSIGNED_TASK_ID}}`
 - `pull` 模式：`{{TASK_MODE_FLAGS}}` 为空
-- 返回 `claimed.task_id` 即抢到任务；返回 `wait_status`（`timeout|no_tasks|all_claimed|planning|claim_failed`）
-  表示暂时没活，继续下一轮，不要自己去建任务。
+- 返回 `claimed.task_id` 即抢到任务；返回 `wait_status`（`timeout|no_tasks|all_claimed|planning|blocked|claim_failed`）
+  表示暂时没活，按返回的 `data.nudge` 做一轮再继续，不要自己去建任务。
+- 返回 `data.deadline.phase=final`：停止领新任务，只做 submit/verify/handoff/release。
+
+## 第二步：收共享上下文（每轮开工前）
+
+```bash
+python scripts/board.py snapshot --project {{PROJECT_ID}} --agent {{AGENT_ID}} --json
+```
+
+先看同伴的 `FAIL`（别重跑已证伪的路径）和 `PATCH_SUMMARY`（别重复实现）。
 
 ## 循环（直到上限或停止条件）
 
@@ -51,13 +62,16 @@ python scripts/claim_task.py start --project {{PROJECT_ID}} --task <T> --agent {
 python scripts/validate_task.py show --project {{PROJECT_ID}} --task <T> --json
 # 4) 长任务每 <=600s 续租
 python scripts/claim_task.py renew --project {{PROJECT_ID}} --task <T> --agent {{AGENT_ID}} --json
-# 5) 进度/阻塞（可选，别刷屏）
+# 5) 一条可复用结论就广播（不是进度流水账；上限 100 字符，PATCH_SUMMARY 300）
+python scripts/board.py note --project {{PROJECT_ID}} --agent {{AGENT_ID}} \
+  --type FAIL --content "<证伪了什么 + 复现入口>" --json
+# 6) 进度/阻塞（可选，别刷屏）
 python scripts/publish_event.py emit --project {{PROJECT_ID}} --type task.progress --task <T> \
   --summary "<可验证的进展>" --agent {{AGENT_ID}} --json
-# 6) 提交交付
+# 7) 提交交付（evidence 必须是路径/#L/sha256/exit_code/测试命令，占位词会 EVIDENCE_INVALID）
 python scripts/validate_delivery.py submit --project {{PROJECT_ID}} --task <T> \
   --file <delivery.json> --agent {{AGENT_ID}} --json
-# 7) 把任务 id、产物路径+sha256、测试命令/结果、验收证据写进最终报告；然后回到 1)
+# 8) 把任务 id、产物路径+sha256、测试命令/结果、验收证据写进最终报告；然后回到 1)
 ```
 
 ## 停止条件（任一满足就停下并报告）

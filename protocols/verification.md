@@ -28,9 +28,10 @@
 6. `research/` 与 `decisions/`：交付声称的依据是否已发布、是否与决策一致。
 7. `agents/<agent_id>.json`：验证者身份与能力。
 
-## 3. 五个必过检查（全部通过才算验证成功）
+## 3. 六个必过检查（全部通过才算验证成功）
 
-CONTRACT §7.7 定义，逐项对应：
+CONTRACT §7.7 定义前五项，第六项来自 Agensh `board-service/verifier.py` 的证据质量门
+（v1.1 起由 `validate_delivery.py check/submit/verify` 强制执行）：
 
 | # | 检查 | 失败含义 |
 |---|---|---|
@@ -39,12 +40,23 @@ CONTRACT §7.7 定义，逐项对应：
 | 3 | 任务 `type` ∈ `implementation|testing|integration` 时，`tests[]` 至少一条 `exit_code == 0` | 没有可复现的测试证据 |
 | 4 | `acceptance[].criterion` 集合等于任务 `acceptance_criteria` 集合，且每条 `passed == true` | 验收覆盖不全或自我判定通过 |
 | 5 | 高风险自验证门：`risk_level == "high"` 且 `verified_by == delivery.agent_id` 且 policy 要求独立验证 → 拒绝，除非 `--allow-self-verify` | 自己验自己 |
+| 6 | **证据质量门**：每条 `acceptance[].evidence` 非空、不是占位词、不含模糊措辞，且带具体锚点（路径 / `#L` 行锚 / `::` 符号 / `sha256` / `exit_code` / 测试命令 / 带扩展名文件） | 证据是"TBD/未验证/应该可以"，无法复核 |
+
+证据质量门的判定（`EVIDENCE_INVALID`，退出 2，**不写盘**）：
+
+- 空证据，或精确占位词：`tbd/tba/todo/pending/n/a/na/none/null/nil/-/…/?/无/暂无/待补/待定`；
+- 弱前缀（按词边界，`pendingness` 不算 `pending`）：`to be verified / will verify / not verified /
+  unverified / should work / should pass / looks right / looks correct / seems to work` 等；
+- 任意位置出现的模糊措辞：`应该可以 / 看起来 / 似乎 / 理论上 / 未验证 / 待验证`；
+- 没有具体锚点（例如只写"我已经跑过测试，全部通过"）。
 
 补充口径：
 - `checks` 是**诊断字段**，false 永远不是通过；不得手工把 `checks` 改 true。
 - `acceptance[].criterion` 必须与任务验收条件**逐字相同**，不是同义改写。
-- `evidence` 指向真实可查位置（`artifacts/xxx.md#L10`、`tests/xxx.out`）。
+- `evidence` 指向真实可查位置（`artifacts/xxx.md#L10`、`tests/xxx.out`、
+  `sha256:…`、`python -m unittest … (exit 0)`）。
 - `known_limits`、`follow_ups` 为空也要显式写数组，不能省略。
+- 证据门只校验**文本形态**，不替你跑命令；真实可复现仍以 `tests[]` 的 `exit_code` 与产物 hash 为准。
 
 ## 4. 步骤
 
