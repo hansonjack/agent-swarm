@@ -26,7 +26,12 @@ license: Apache-2.0
 先定位 skill 根目录（本 SKILL.md 所在目录；无注入时 Windows 默认
 `C:\Users\<user>\.agents\skills\agent-swarm\`）。前提：本机装了本 skill（Python 3.9+，仅标准库）；
 共享环境默认 `~/.agent-swarm`（零配置、同机自动共享）；跨机器为可选能力（§12）；OpenViking 可选。
-先跑一次 `python scripts/swarm.py doctor --json`。
+先自检（一次即可；`init` 幂等，首次运行会创建 home）：
+
+```bash
+python scripts/swarm.py init --json
+python scripts/swarm.py doctor --json      # 必须 ok=true；home 缺失会 DOCTOR_FAILED 并提示先 init
+```
 
 第一件事：**逐字**把 `/agent-swarm` 之后的原文写成 goal 文件（不改写、不加说明），然后一条命令入场：
 

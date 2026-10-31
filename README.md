@@ -26,8 +26,9 @@ v1.1 参考 Microsoft **Agensh**（*A Decentralized, Scalable Multiagent Harness
 
 ```bash
 cd C:\Users\<user>\.agents\skills\agent-swarm
-python scripts/swarm.py doctor          # 环境自检（home/schema/模板/可写性）
-python scripts/swarm.py home            # 默认共享目录：C:\Users\<user>\.agent-swarm
+python scripts/swarm.py init             # 幂等；首次运行创建 ~/.agent-swarm
+python scripts/swarm.py doctor           # 环境自检（home/schema/模板/可写性），必须 ok=true
+python scripts/swarm.py home             # 默认共享目录：C:\Users\<user>\.agent-swarm
 ```
 
 然后在**每个客户端**（可先后，不必同时）输入同一条消息：
@@ -166,7 +167,8 @@ python scripts/swarm.py duplicates --json
 ## 验证本机可用
 
 ```bash
-python scripts/swarm.py doctor                       # 全绿
+python scripts/swarm.py init                         # 幂等；首次运行创建 home
+python scripts/swarm.py doctor                       # 全绿（11 schemas / 9 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
 python -m unittest discover -s tests -v              # 217 个契约测试（含 board/deadline/证据门/并发/原子写）
 ```
