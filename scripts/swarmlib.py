@@ -154,6 +154,8 @@ Agents and project helpers
     ``all_deliveries``, ``all_agents``, ``all_decisions``, ``all_handoffs``,
     ``all_pheromone_signals``, ``live_claims``, ``project_summary(pdir)``,
     ``read_agent(pdir, agent_id) -> dict|None``,
+    ``first_entrant(project) -> str|None``, ``is_first_entrant(project, agent_id)``,
+    ``active_peers(pdir, agent_id, config, now=None) -> list`` (v1.3 先入后出),
     ``ensure_agent(pdir, project_id, agent_id, client, capabilities=None,
     name=None, session_id="", max_concurrency=None) -> (dict, bool)``,
     ``update_agent(pdir, agent_id, patch_fn) -> dict``,
@@ -201,7 +203,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.1.0"
+SKILL_VERSION = "1.3.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -2082,6 +2084,57 @@ def agent_is_stale(agent_doc, config, now=None):
     return age > agent_stale_seconds(config)
 
 
+# --------------------------------------------------------------------------- #
+# v1.3 first-in-last-out (先入后出)
+# --------------------------------------------------------------------------- #
+# A real run failed because the project's first entrant (PROJECT.json
+# ``created_by``, which is immutable) ended its session while other clients were
+# still working. ``owner`` is NOT used for this: it can be reassigned, while the
+# first entrant is a historical fact. ``session-guard`` uses these helpers to
+# keep the first entrant alive until every other active agent has left.
+
+def first_entrant(project):
+    """v1.3: the project's first entrant (immutable ``created_by``) or None."""
+    if not isinstance(project, dict):
+        return None
+    return project.get("created_by") or None
+
+
+def is_first_entrant(project, agent_id):
+    """v1.3: True when ``agent_id`` is the project's first entrant."""
+    owner = first_entrant(project)
+    return bool(owner and agent_id and owner == agent_id)
+
+
+def active_peers(pdir, agent_id, config, now=None):
+    """v1.3: other agents that are ``active`` and not stale.
+
+    Returns ``[{agent_id, client, role, last_seen}]`` sorted by agent_id; the
+    calling agent is always excluded. "Active" means registry ``status ==
+    ``active`` and ``last_seen`` within ``defaults.agent_stale_seconds`` (the
+    same rule as :func:`agent_is_stale`), so a client that stopped heartbeating
+    stops blocking the first entrant.
+    """
+    now = now or now_utc()
+    peers = []
+    for doc in all_agents(pdir):
+        peer_id = doc.get("agent_id")
+        if not peer_id or peer_id == agent_id:
+            continue
+        if doc.get("status") != "active":
+            continue
+        if agent_is_stale(doc, config, now):
+            continue
+        peers.append({
+            "agent_id": peer_id,
+            "client": doc.get("client"),
+            "role": agent_role(doc),
+            "last_seen": doc.get("last_seen"),
+        })
+    peers.sort(key=lambda item: item["agent_id"] or "")
+    return peers
+
+
 def client_agent_stats(pdir, client, config):
     """A18.2: per-client capacity accounting (stale agents free a slot)."""
     client = normalize_client(client)
@@ -2377,6 +2430,147 @@ def ensure_project_active(project, pdir=None):
     raise SwarmError("PROJECT_ARCHIVED", message, EXIT_NOT_FOUND,
                      {"project_id": project.get("project_id"),
                       "status": "archived", "reason": reason})
+
+
+# --------------------------------------------------------------------------- #
+# Project completion gate and liveness (v1.2)
+#
+# Real runs exposed agents ending a session while work was still open, and
+# projects staying "completed" while new tasks were created afterwards. The
+# completion gate below is the single source of truth for "is this project
+# actually finished?"; ``ensure_project_writable`` is the read/write boundary.
+# --------------------------------------------------------------------------- #
+
+COMPLETION_ALLOWED_ACTIONS = [
+    "release",
+    "handoff",
+    "status",
+    "update --status active（重开）",
+]
+
+
+def open_tasks(pdir):
+    """Tasks whose status is not terminal (completed/cancelled/superseded)."""
+    return [task for task in all_tasks(pdir)
+            if task.get("status") not in TERMINAL_TASK_STATUSES]
+
+
+def completion_blockers(project, pdir):
+    """v1.2: structured reasons ``project --status completed`` must be refused.
+
+    Returns ``{"ready", "blockers", "categories", "counts"}`` where ``blockers``
+    is a flat list (each entry carries ``kind``) and ``categories`` groups the
+    same rows under ``open_tasks`` / ``live_claims`` / ``pending_deliveries``.
+    """
+    del project  # kept for symmetry with ensure_project_writable / future policy
+    pdir = pathlib.Path(pdir)
+    now = now_utc()
+    tasks = all_tasks(pdir)
+    tasks_by_id = {task.get("task_id"): task for task in tasks}
+    open_rows = []
+    for task in tasks:
+        status = task.get("status")
+        if status in TERMINAL_TASK_STATUSES:
+            continue
+        open_rows.append({"task_id": task.get("task_id"), "status": status,
+                          "title": task.get("title")})
+    open_rows.sort(key=lambda item: item.get("task_id") or "")
+    claim_rows = []
+    orphaned = []
+    for claim in live_claims(pdir):
+        task = tasks_by_id.get(claim.get("task_id"))
+        if task is None or task.get("status") in TERMINAL_TASK_STATUSES:
+            continue
+        if not claim_is_expired(claim, now):
+            claim_rows.append({"task_id": claim.get("task_id"),
+                               "agent_id": claim.get("agent_id"),
+                               "lease_until": claim.get("lease_until")})
+        else:
+            orphaned.append({"task_id": claim.get("task_id"),
+                             "agent_id": claim.get("agent_id"),
+                             "lease_until": claim.get("lease_until")})
+    claim_rows.sort(key=lambda item: item.get("task_id") or "")
+    orphaned.sort(key=lambda item: item.get("task_id") or "")
+    delivery_rows = []
+    for delivery in all_deliveries(pdir):
+        if delivery.get("status") != "submitted":
+            continue
+        delivery_rows.append({"delivery_id": delivery.get("delivery_id"),
+                              "task_id": delivery.get("task_id")})
+    delivery_rows.sort(key=lambda item: item.get("delivery_id") or "")
+    blockers = ([dict(row, kind="open_task") for row in open_rows]
+                + [dict(row, kind="live_claim") for row in claim_rows]
+                + [dict(row, kind="pending_delivery")
+                   for row in delivery_rows])
+    categories = {
+        "open_tasks": open_rows,
+        "live_claims": claim_rows,
+        "pending_deliveries": delivery_rows,
+        "orphaned_claims": orphaned,
+    }
+    counts = {
+        "open_tasks": len(open_rows),
+        "live_claims": len(claim_rows),
+        "pending_deliveries": len(delivery_rows),
+        "orphaned_claims": len(orphaned),
+    }
+    return {"ready": not blockers, "blockers": blockers,
+            "categories": categories, "counts": counts}
+
+
+def ensure_project_writable(project, pdir, action):
+    """v1.2: refuse mutating work on a completed project (exit 4).
+
+    ``release`` / ``handoff`` / read-only commands keep working; a completed
+    project must be reopened explicitly with ``update --status active``.
+    Archived projects keep their existing PROJECT_ARCHIVED behaviour.
+    """
+    ensure_project_active(project, pdir)
+    if (project or {}).get("status") != "completed":
+        return project
+    raise SwarmError(
+        "PROJECT_COMPLETED",
+        "project %s is completed; %s is not allowed (allowed: %s; reopen with "
+        "discover_project.py update --status active --reason ...)"
+        % (project.get("project_id"), action,
+           ", ".join(COMPLETION_ALLOWED_ACTIONS)),
+        EXIT_NOT_FOUND,
+        {"project_id": project.get("project_id"), "status": "completed",
+         "action": action, "allowed": list(COMPLETION_ALLOWED_ACTIONS)})
+
+
+def orphaned_claims(pdir):
+    """Expired claims whose task is still open (a client stopped mid-task)."""
+    now = now_utc()
+    tasks_by_id = {task.get("task_id"): task for task in all_tasks(pdir)}
+    rows = []
+    for claim in live_claims(pdir):
+        task = tasks_by_id.get(claim.get("task_id"))
+        if task is None or task.get("status") in TERMINAL_TASK_STATUSES:
+            continue
+        if not claim_is_expired(claim, now):
+            continue
+        rows.append({"task_id": claim.get("task_id"),
+                     "agent_id": claim.get("agent_id"),
+                     "lease_until": claim.get("lease_until")})
+    rows.sort(key=lambda item: item.get("task_id") or "")
+    return rows
+
+
+def project_is_stalled(project, pdir, config, now=None, open_task_count=None):
+    """v1.2: active project with open work and no fresh agent (none counts)."""
+    if (project or {}).get("status") != "active":
+        return False
+    count = open_task_count
+    if count is None:
+        count = len(open_tasks(pdir))
+    if count <= 0:
+        return False
+    now = now or now_utc()
+    for doc in all_agents(pdir):
+        if not agent_is_stale(doc, config, now):
+            return False
+    return True
 
 
 def read_plan_lease(pdir):

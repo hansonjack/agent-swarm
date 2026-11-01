@@ -59,10 +59,16 @@ python scripts/validate_delivery.py submit --project {{PROJECT_ID}} --task <T> -
 - 完成 `{{MAX_TASKS}}` 个任务或接近 `{{RUN_MINUTES}}` 分钟；
 - 连续 3 轮没有可领任务（`timeout|no_tasks|all_claimed|blocked|claim_failed`）且已按 `nudge` 做过一轮；
 - `data.deadline.phase` 为 `final`：停止领新任务，只做 submit/verify/handoff/release；
+- 项目完成：`enter` 返回 `action=completed` / `wait_status=project_completed` → 立即结束并报告；
 - `LEASE_LOST`：立即停止写入，读交接记录，报告被接管；
 - `PROJECT_ARCHIVED` / `CLIENT_CAPACITY_EXCEEDED` / `PERMISSION_DENIED`：停止并报告；
 - `ACCEPTANCE_UNMET`：按失败证据返工，返工不了就释放并说明；
 - `EVIDENCE_INVALID`：补具体证据（路径/行锚/sha256/exit code/测试命令）后重提。
+
+**结束前必须过硬门**：`python scripts/swarm.py session-guard --project {{PROJECT_ID}} --agent
+{{AGENT_ID}} --assert --json`。只有项目 completed/archived（exit 0）才能结束；exit 5
+`SESSION_NOT_SAFE` 时按 `next_actions` 继续——有活认领先 `submit` 或 `handoff`+`release`，
+项目未完成就继续 follow/认领，**不许因为自己任务做完就默默结束**。
 
 ## 硬规则
 

@@ -1036,6 +1036,75 @@ def _enter_idle_seconds(pdir):
     return max(0, int(round(delta)))
 
 
+def _enter_completed(home, pdir, project_id, agent, ctx, goal_key,
+                     matched_by, matched_project_id, goal_similarity,
+                     client_capacity, requested_task, strategy, seed, top_k,
+                     name):
+    """v1.2: a completed project short-circuits entry (no claim/plan/create).
+
+    The agent registry heartbeat above is kept (so ``swarm.py agents`` still
+    sees who showed up), but the response tells the client to end its session.
+    """
+    _, board = _board_snapshot(pdir)
+    project = lib.load_project(home, project_id)
+    completion = lib.completion_blockers(project, pdir)
+    deadline = lib.deadline_state(project)
+    nudge = {
+        "kind": "completed",
+        "text": "项目已完成：不要创建/认领任务，结束并报告；需继续请用户显式 "
+                "update --status active",
+        "since_seconds": _enter_idle_seconds(pdir),
+    }
+    data = {
+        "action": "completed",
+        "home": str(home),
+        "project_id": project_id,
+        "goal_key": project.get("goal_key") or goal_key,
+        "agent_id": agent,
+        "client": ctx.client,
+        # v1.3 先入后出: keep telling the client where it stands even when the
+        # project is already completed (this branch short-circuits entry).
+        "first_entrant": lib.first_entrant(project),
+        "is_first_entrant": lib.is_first_entrant(project, agent),
+        "needs_plan": False,
+        "goal": _goal_payload(project),
+        "peers": _enter_peers(pdir, agent),
+        "board": board,
+        "candidates": [],
+        "claimed": None,
+        "claim_errors": [],
+        "recent_events": _enter_recent_events(pdir),
+        "wait_status": "project_completed",
+        "waited_seconds": 0.0,
+        "poll_cycles": 0,
+        "takeover_ready": [],
+        "pick": _pick_payload(strategy, seed, top_k, None, []),
+        "planning": lib.planning_payload(None, agent),
+        "matched_by": matched_by,
+        "matched_project_id": matched_project_id,
+        "goal_similarity": round(float(goal_similarity), 6),
+        "client_capacity": client_capacity,
+        "requested_task_id": requested_task,
+        "task_assignment": None,
+        "deadline": deadline,
+        "project_status": project.get("status"),
+        "completion": completion,
+        "stalled": False,
+        "orphaned_claims": lib.orphaned_claims(pdir),
+        "nudge": nudge,
+    }
+    lines = [
+        "completed project %s (%s)" % (project_id, name),
+        "agent=%s client=%s needs_plan=False tasks=%d claims=%d "
+        "wait_status=project_completed"
+        % (agent, ctx.client, board["tasks"], board["live_claims"]),
+        "project is completed: end the session and report; reopening requires "
+        "update --status active",
+        "nudge (completed): %s" % nudge["text"],
+    ]
+    return lib.Result("discover_project.enter", project_id, data, lines)
+
+
 def _project_metrics(home, project):
     pdir = lib.project_dir(home, project["project_id"])
     tasks = lib.all_tasks(pdir)
@@ -1298,6 +1367,15 @@ def cmd_enter(args, ctx):
                        "re-entered as %s (%s)" % (agent, ctx.client),
                        details={"goal_key": goal_key}, config=config)
 
+    # v1.2: a completed project is terminal for clients: keep the heartbeat
+    # above, but never plan, claim or create work; tell the client to end.
+    fresh_project = lib.load_project(home, project_id)
+    if fresh_project.get("status") == "completed":
+        return _enter_completed(
+            home, pdir, project_id, agent, ctx, goal_key, matched_by,
+            matched_project_id, goal_similarity, client_capacity,
+            requested_task, strategy, seed, top_k, name)
+
     tasks, board = _board_snapshot(pdir)
     # A17.3: one planner per empty project. A18.1: workers never plan.
     if board["tasks"] == 0 and effective_role != "worker":
@@ -1457,6 +1535,13 @@ def cmd_enter(args, ctx):
     project = lib.load_project(home, project_id)
     response_goal_key = project.get("goal_key") or goal_key
     deadline = lib.deadline_state(project)
+    # v1.2: liveness + completion visibility for every enter response.
+    completion = lib.completion_blockers(project, pdir)
+    stalled = lib.project_is_stalled(
+        project, pdir, config,
+        open_task_count=sum(1 for task in tasks
+                            if task.get("status") not in lib.TERMINAL_TASK_STATUSES))
+    orphaned = lib.orphaned_claims(pdir)
     nudge = None
     if wait_status == "timeout":
         # A19: no claimable work and the board is quiet -> nudge the worker with
@@ -1491,6 +1576,13 @@ def cmd_enter(args, ctx):
         "requested_task_id": requested_task,
         "task_assignment": task_assignment,
         "deadline": deadline,
+        "project_status": project.get("status"),
+        # v1.3 先入后出: the first entrant (immutable created_by) leaves last.
+        "first_entrant": lib.first_entrant(project),
+        "is_first_entrant": lib.is_first_entrant(project, agent),
+        "completion": completion,
+        "stalled": stalled,
+        "orphaned_claims": orphaned,
     }
     if nudge is not None:
         data["nudge"] = nudge
@@ -1630,6 +1722,7 @@ def cmd_update(args, ctx):
     plan_version = getattr(args, "plan_version", None)
     goal_file = getattr(args, "goal_file", None)
     deadline = getattr(args, "deadline", None)
+    force = bool(getattr(args, "force", False))
     if deadline is not None:
         lib.validate_deadline(deadline)
     new_goal = None
@@ -1684,6 +1777,27 @@ def cmd_update(args, ctx):
                 % (expected, current.get("version")),
                 lib.EXIT_CONFLICT,
                 {"expected": int(expected), "actual": current.get("version")})
+        # v1.2: completing a project requires an empty board. ``--force``
+        # bypasses the gate but the bypass is recorded in project.completed.
+        completion_snapshot = None
+        if status == "completed" and current.get("status") != "completed":
+            completion_snapshot = lib.completion_blockers(current, pdir)
+            if not completion_snapshot["ready"] and not force:
+                counts = completion_snapshot["counts"]
+                raise lib.SwarmError(
+                    "PROJECT_NOT_COMPLETE",
+                    "project %s cannot be marked completed: %d open task(s), "
+                    "%d live claim(s), %d pending delivery(ies); finish or "
+                    "cancel them first (or pass --force --reason to override)"
+                    % (current.get("project_id"), counts["open_tasks"],
+                       counts["live_claims"], counts["pending_deliveries"]),
+                    lib.EXIT_USAGE,
+                    {"project_id": current.get("project_id"),
+                     "status": current.get("status"),
+                     "blockers": completion_snapshot["blockers"],
+                     "categories": completion_snapshot["categories"],
+                     "counts": completion_snapshot["counts"],
+                     "forced": False})
         updated = dict(current)
         changes = {}
         if status is not None and status != current.get("status"):
@@ -1729,12 +1843,22 @@ def cmd_update(args, ctx):
                                 "to": changes["phase"]["to"], "reason": reason},
                        config=config)
     if changes.get("status", {}).get("to") == "completed":
+        completed_details = {"reason": reason}
+        if completion_snapshot is not None:
+            completed_details["blockers"] = completion_snapshot["blockers"]
+            completed_details["blocker_counts"] = completion_snapshot["counts"]
+        if completion_snapshot is not None and force:
+            completed_details["forced"] = True
         lib.emit_event(pdir, project["project_id"], agent, ctx.client,
                        ctx.session_id, "project.completed",
-                       "project %s completed" % project["project_id"],
-                       details={"reason": reason}, config=config)
+                       "project %s completed%s"
+                       % (project["project_id"],
+                          " (forced)" if completed_details.get("forced") else ""),
+                       details=completed_details, config=config)
     data = {"project": written, "changes": changes, "reason": reason,
-            "changed": sorted(changes)}
+            "changed": sorted(changes),
+            "completion": completion_snapshot,
+            "forced": bool(completion_snapshot is not None and force)}
     lines = ["updated %s: %s" % (project["project_id"],
                                  ", ".join(sorted(changes)) or "no-op")]
     return lib.Result("discover_project.update", project["project_id"], data, lines)
@@ -1870,6 +1994,9 @@ def add_subcommands(subparsers, top):
                              "(YYYY-MM-DDTHH:MM:SSZ, UTC)")
     update.add_argument("--expect-version", dest="expect_version", type=int)
     update.add_argument("--reason")
+    update.add_argument("--force", action="store_true",
+                        help="v1.2: bypass the completion gate when "
+                             "--status completed (recorded as forced)")
     update.set_defaults(handler=cmd_update)
 
     show = lib.add_subcommand(subparsers, "show", "show a project and its counts")

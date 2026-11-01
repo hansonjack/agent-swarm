@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import json
 import sys
-import time
 import unittest
 from pathlib import Path
 
@@ -531,11 +530,17 @@ class ClaimTtlTests(BoardCLITestCase):
         self.assertEqual(all_data["expired_filtered"], 0,
                          msg="read --all must not filter expired claims")
 
-        self.note("CLAIM", "T-102 live claim", ttl=1)
+        live = self.note("CLAIM", "T-102 live claim", ttl=10)
         read_live, _ = self.read()
         self.assertIn("T-102 live claim", read_live["rendered"])
         self.assertIn("left", read_live["rendered"])
-        time.sleep(2.1)
+        # Force expiry deterministically instead of sleeping: a short --ttl plus
+        # an immediate read is flaky under load because the CLI subprocess
+        # itself can take more than a second to start.
+        doc_path = self.notes_dir() / (live["note_id"] + ".json")
+        doc = helpers.read_json_file(doc_path)
+        doc["expires_at"] = "2000-01-01T00:00:00Z"
+        helpers.write_json_file(doc_path, doc)
         read_after, _ = self.read()
         self.assertNotIn("T-102 live claim", read_after["rendered"])
         all_after, _ = self.read(all_view=True)

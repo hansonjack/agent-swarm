@@ -1,4 +1,4 @@
-# agent-swarm
+﻿# agent-swarm
 
 本机开箱即用的自主 Agent 蜂群 skill。让本机上多个客户端（DSH、Claude Code、Codex、Zcode、Qwen、
 WorkBuddy、豆包等）各自的 Agent，在**同一条 `/agent-swarm <目标>`** 输入下自动汇合为一个蜂群：
@@ -17,6 +17,21 @@ v1.1 参考 Microsoft **Agensh**（*A Decentralized, Scalable Multiagent Harness
   只做集成与收尾；`enter` 返回 `deadline` 与 `nudge`，`claim/create` 在 final 阶段硬拒绝。
 - **交付证据质量门** `validate_delivery.py`：占位/模糊证据（`TBD`、`未验证`、`should work`）与
   无锚点证据一律 `EVIDENCE_INVALID`；`--by` 必须是已注册 Agent；`result_path` 必须真实存在。
+
+v1.2 修复真实运行暴露的「一个客户端提前结束/宣告完成后，其他客户端还在不断做」问题；v1.3 加入
+「先入后出」规则：
+
+- **项目完成门**：`update --status completed` 先检查未完成任务/活认领/待验交付，有阻塞 →
+  `PROJECT_NOT_COMPLETE`，只有 `--force --reason` 才能显式提前收尾。
+- **完成后只读**：`completed` 项目上 claim/create/update/submit/verify 一律 `PROJECT_COMPLETED`；
+  `release`/`handoff`/只读命令仍可用；重开需 `update --status active`。
+- **会话结束硬门**：`swarm.py session-guard --assert`，只要项目未完成或有活认领就返回
+  `SESSION_NOT_SAFE`（退出 5），列出下一步动作——不允许「自己任务做完就默默结束」。
+- **先入后出（v1.3）**：项目 `created_by`（第一个入群者）默认是协调者/收尾者；即使项目已完成，
+  只要还有其他活跃 Agent，它的 `session-guard` 仍是 `may_end=false`，必须等 peers 退出或静默；
+  紧急收口用 `session-guard --force` 并在报告里说明。
+- **停滞可见**：`status`/`enter` 返回 `completion`、`stalled`、`orphaned_claims`，后来者能发现
+  「项目没人推进」并接管，而不是永远 heartbeat 空转。
 
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
@@ -94,6 +109,33 @@ python scripts/swarm.py deadline --project <P> --json                           
 （`idle` / `delivery` / `final` 三档文案）。总时长 ≤2700s 的短任务 final 与 delivery 同为
 300s，实际只经历 normal → final。不设 deadline 的项目行为完全不变。
 
+## 项目完成与会话结束（v1.2）
+
+```bash
+# 结束前必须过硬门（未完成项目会 exit 5 SESSION_NOT_SAFE）
+python scripts/swarm.py session-guard --project <P> --agent <A> --assert --json
+
+# 完成项目（有未完成任务/活认领/待验交付会 exit 2 PROJECT_NOT_COMPLETE）
+python scripts/discover_project.py update --project <P> --status completed \
+  --agent <A> --reason "验收条件全部满足" --json
+
+# 用户明确要求提前收尾（记录 forced 事件）：
+python scripts/discover_project.py update --project <P> --status completed \
+  --agent <A> --reason "用户要求收尾" --force --json
+```
+
+- **完成是共享判定**：任何客户端都不能因为「自己领的任务做完了」就置 completed 或结束会话；
+  完成门会检查未完成任务、活认领、`submitted` 待验交付。
+- **完成后只读**：其他客户端即使还没看到，也不可能再建任务/认领/提交（`PROJECT_COMPLETED`），
+  所以「一边宣告完成、一边继续做」不会再发生。需要继续时由用户确认后 `update --status active`。
+- **会话结束守卫**：`may_end=true` 只在项目 completed/archived 时出现；否则返回 `next_actions`
+  （有活认领先 submit 或 handoff+release；有可领任务就继续 follow；项目停滞就接管/上报）。
+- **先入后出**：`enter` 返回 `first_entrant`/`is_first_entrant`；第一个入群者（`created_by`）
+  即使项目完成也要等 `active_peers` 退出/静默，`session-guard --assert` 才会放行；其他 Agent
+  完成收尾后先退出，owner 最后收口并汇总报告。
+- **停滞可见**：`swarm.py status` 的 `stalled_projects`、`orphaned_claims`；`enter` 的 `stalled`
+  让后来者知道项目没人推进。
+
 ## 证据质量门（v1.1）
 
 `validate_delivery.py check/submit/verify` 现在要求每条 `acceptance[].evidence`：
@@ -170,11 +212,12 @@ python scripts/swarm.py duplicates --json
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
 python scripts/swarm.py doctor                       # 全绿（11 schemas / 9 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 217 个契约测试（含 board/deadline/证据门/并发/原子写）
+python -m unittest discover -s tests -v              # 244 个契约测试（含完成门/会话守卫/board/deadline/证据门/并发/原子写）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
-截止期三档、短共享上下文（上限/替换/FAIL/游标/grep/unfold）、原子独占写、事件限速。
+截止期三档、短共享上下文（上限/替换/FAIL/游标/grep/unfold）、原子独占写、事件限速、
+项目完成门/完成后只读/会话结束守卫/stalled 检测。
 
 体验完可清理（**会删除所有本机蜂群项目**）：
 
@@ -204,7 +247,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 11 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告** |
-| `tests/` | 217 个契约测试（含双进程并发、证据门、三档截止期、board 全功能） |
+| `tests/` | 244 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装

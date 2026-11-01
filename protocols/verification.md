@@ -58,6 +58,25 @@ CONTRACT §7.7 定义前五项，第六项来自 Agensh `board-service/verifier.
 - `known_limits`、`follow_ups` 为空也要显式写数组，不能省略。
 - 证据门只校验**文本形态**，不替你跑命令；真实可复现仍以 `tests[]` 的 `exit_code` 与产物 hash 为准。
 
+## 3.5 项目完成门（v1.2）
+
+任务全部完成 ≠ 项目完成。置 `PROJECT.json.status=completed` 必须过脚本门（`discover_project.py
+update --status completed`）：
+
+1. **无未完成任务**：`proposed/ready/claimed/in_progress/review/blocked/failed/needs_approval`
+   都算 open；要么完成，要么显式 `cancelled`/`superseded`。
+2. **无活认领**：任何未过期且任务未终态的 claim 都会阻塞（先 `submit` 或 `release`）。
+3. **无待验交付**：`status=submitted` 的交付必须先被 `verify` 或 `reject`。
+4. 任一不满足 → `PROJECT_NOT_COMPLETE`（退出 2），`details.blockers/categories/counts` 列出所有阻塞；
+   只有**用户明确要求提前收尾**时才允许 `--force --reason`（`project.completed` 事件记录 forced 与
+   被跳过的 blockers）。
+5. 通过后项目**只读**：任何客户端的 `claim/start/renew/takeover`、`task create/update/transition`、
+   `delivery submit/verify/reject` 都返回 `PROJECT_COMPLETED`（退出 4）；`release/handoff/只读`仍可用。
+6. 需要继续时由用户确认后 `update --status active --reason "..."` 重开（事件留痕）。
+
+结束会话前先跑 `swarm.py session-guard --assert`：只有项目 completed/archived 才 `may_end=true`；
+否则按 `next_actions` 继续（有活认领先收尾、有可领任务继续 follow、项目停滞则接管/上报）。
+
 ## 4. 步骤
 
 ### 步骤 1 — 提交者自检（提交前）

@@ -344,7 +344,8 @@ def cmd_submit(args, ctx):
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
     config = ctx.config
-    lib.ensure_project_active(project, pdir)
+    # v1.2: completed projects are read-only for delivery mutations.
+    lib.ensure_project_writable(project, pdir, "delivery submit")
     task_id = args.task
     task = lib.read_task(pdir, task_id)
     claim_file = lib.claim_path(pdir, task_id)
@@ -454,7 +455,8 @@ def _verify_context(args, ctx):
                              lib.EXIT_USAGE, {"by": verifier})
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
-    lib.ensure_project_active(project, pdir)
+    # v1.2: completed projects are read-only for delivery mutations.
+    lib.ensure_project_writable(project, pdir, "delivery verify")
     # Accountability: the verifier must be a registered swarm participant. A
     # fabricated --by would otherwise make "verified_by" meaningless.
     if lib.read_agent(pdir, verifier) is None:
@@ -688,7 +690,8 @@ def cmd_reject(args, ctx):
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
     config = ctx.config
-    lib.ensure_project_active(project, pdir)
+    # v1.2: completed projects are read-only for delivery mutations.
+    lib.ensure_project_writable(project, pdir, "delivery reject")
     task_id = args.task
     reason = (args.reason or "").strip()
     if not reason:

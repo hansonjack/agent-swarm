@@ -1,19 +1,20 @@
-# v1.1 优化报告：参考 microsoft/Agensh 的蜂群机制改造
+# v1.1–v1.2 优化报告：参考 microsoft/Agensh 的蜂群机制改造 + 真实运行缺陷修复
 
 > 目标：以 [microsoft/Agensh](https://github.com/microsoft/Agensh)（*A Decentralized, Scalable
 > Multiagent Harness*，MIT）为参照，优化 agent-swarm skill。
 > 方法：先把 Agensh 全部 107 个文本文件下载到 `D:\Agensh` 精读（3 份带 `file:line` 证据的研究
 > 笔记：`.research/notes/agensh-board.md`、`agensh-agent.md`、`current-audit.md`），再对现有 skill
 > 做只读审计，最后按「可移植性」逐条决定采纳/改造/拒绝并落地 + 测试。
+> v1.2 追加：真实运行事故（DSH 提前结束、其他客户端继续）复盘与修复，见 §7。
 
 ## 0. 结论速览
 
 | 类别 | 数量 | 说明 |
 |---|---|---|
-| 采纳/改造落地 | 10 项 | 短共享上下文、证据质量门、截止期三档、空闲 nudge、原子独占写、事件限速豁免、稳定 `DEP_CYCLE`、验收条件占位词拒绝、verify 身份注册、doctor 真实校验 |
+| 采纳/改造落地 | 12 项 | 短共享上下文、证据质量门、截止期三档、空闲 nudge、原子独占写、事件限速豁免、稳定 `DEP_CYCLE`、验收条件占位词拒绝、verify 身份注册、doctor 真实校验、v1.2 完成门/结束守卫、v1.3 先入后出 |
 | 明确拒绝 | 6 项 | MySQL 事件队列/dispatcher、ACP mid-turn 注入、成员表/operator、secret-service、语义去重、notes 写限流（理由见 §3） |
-| 测试 | 217 个（`Ran 217 tests / OK`） | 基线 151，新增 66：board 30 + deadline 21 + evidence 10 + hardening 5 |
-| 代码量 | tracked +1135/−336 行；新增 7 文件 / 3,756 行 | `scripts/board.py` 1,527 行；其余为协议、schema、测试、文档 |
+| 测试 | **244 个（`Ran 244 tests / OK`）** | 基线 151；v1.1 +66（board 30 + deadline 21 + evidence 10 + hardening 5）；v1.2 +17（completion）；v1.3 +10（first-entrant） |
+| 代码量 | tracked +1135/−336（v1.1）+ v1.2 增量 | 新增 `scripts/board.py` 1,527 行；v1.2 集中在 swarmlib/discover/claim/validate/swarm + `tests/test_completion.py` |
 
 ## 1. Agensh 机制 → skill 落点
 
@@ -121,3 +122,75 @@ python -m unittest discover -s tests -v
 python scripts/swarm.py doctor --json
 python scripts/swarm.py verify-share --home <temp> --concurrency 4 --json
 ```
+
+## 7. v1.2：真实运行事故驱动的修复（2026-11-01）
+
+### 7.1 现象
+
+本机真实蜂群运行中，DSH 客户端先「结束」了它的任务/会话，其他客户端（claude/workbuddy/zcode）
+仍在继续执行；另一项目里 DSH 领了 `T-005` 后直接停止，claim 未 release，项目卡死；所有客户端
+最终失联后，项目仍 `active` 且无人提示「停滞」。
+
+### 7.2 证据（真实 home 只读复制后实跑，未改动用户数据）
+
+- `P-goal-3b8f680ba663`：仍有 `T-005 in_progress`（活认领）+ `T-006 proposed` + `T-007
+  needs_approval` 时，`update --status completed` **exit 0**（无任何前置校验）。
+- 完成后再 `validate_task.py create` **exit 0**，新建出 `T-009`。
+- `enter` 一个 `completed` 项目返回 `action=joined, wait_status=blocked`，不会让客户端退出。
+- `P-goal-dcf33a62559b`：DSH 最后事件是 `03:54:45Z claim T-005 -> in_progress`，之后无
+  submit/handoff/release；`claim_status` 显示 `live=true, expired=true`，任务永远 `in_progress`。
+- 两个项目所有 agent 都已 stale，但 `swarm.py status` 没有任何 stalled/orphaned 提示。
+
+### 7.3 根因与修复
+
+| 根因 | 修复 | 验证 |
+|---|---|---|
+| R1 完成无前置校验，任一客户端可单方面置 completed | `update --status completed` 先跑 `completion_blockers`（open task / live claim / pending delivery），有阻塞 → `PROJECT_NOT_COMPLETE` exit 2，列出 blockers；`--force --reason` 才能显式覆盖并记 forced 事件 | `tests/test_completion.py` 完成门 3 类阻塞 + force |
+| R2 completed 项目仍可写，其他客户端「继续做」 | `ensure_project_writable`：completed 上 claim/start/renew/takeover、task create/update/transition、delivery submit/verify/reject → `PROJECT_COMPLETED` exit 4；release/handoff/读取放行 | 完成后写操作全拒、release/status 放行 |
+| R3 客户端可带着活认领直接结束 | 新增 `swarm.py session-guard --assert`：只有项目 completed/archived 才 `may_end=true`；否则 exit 5 `SESSION_NOT_SAFE` + `next_actions`（收尾活认领/继续 follow/接管停滞/上报用户） | session-guard 三种断言；SKILL §0.4 + worker 模板停止条件 |
+| R4 停滞不可见 | `status` 增加 `completion{ready,blockers}`、`stalled`、`orphaned_claims`、`stalled_projects`；`enter` 增加 `project_status`/`completion`/`stalled`/`orphaned_claims`，completed 项目短路返回 `action=completed`/`wait_status=project_completed` + nudge | `test_completion.py` stalled/orphaned 字段、enter 短路 |
+| R5 完成是「本地自认」而非共享判定 | SKILL §0.2/§0.4/§9：自己任务做完 ≠ 项目完成；完成必须过门，其他客户端看到 completed 才退出；重开需用户确认 `update --status active` | 文档 + enter/守卫联动 |
+
+### 7.4 事故后如何恢复历史停滞项目
+
+1. 重新在任一客户端 `enter`：响应里 `stalled=true`、`orphaned_claims` 会列出过期认领；
+2. 协调者按 `recovery.md` §10.1 对每个孤儿认领 `claim --takeover`（有进展证据）或 `release`（回 ready）；
+3. 继续推进剩余任务；确认目标满足后先补齐已验证交付，再过完成门 `update --status completed`；
+   若用户确认不再继续，用 `--force --reason` 收尾（会记录 forced 与被跳过的 blockers）；
+4. 不要用 `rm` 或手改 JSON 清理——所有状态变化走脚本，保留审计。
+
+v1.2 回归：`Ran 244 tests / OK`（exit 0）；`session-guard`/完成门/完成后只读的端到端 smoke 见
+`.research/notes/incident-2026-11-01-early-exit.md` 与本报告 §7.3。
+
+## 8. v1.3：先入后出（首个入群者最后退出）
+
+### 8.1 用户要求
+
+「谁最先入蜂群，就谁最后退出」：首个入群者（`PROJECT.created_by`，不可变）默认是协调者/收尾者，
+即使项目已完成，也必须等其他活跃 Agent 退出/静默后才能结束会话；其他 Agent 正常完成交接后先退出。
+
+### 8.2 实现
+
+| 项 | 落点 |
+|---|---|
+| 首个入群者判定 | `swarmlib.first_entrant(project)` / `is_first_entrant(project, agent)`（用 `created_by`，不用可变的 `owner`；历史项目缺字段时规则自动不生效） |
+| 活跃 peer | `swarmlib.active_peers(pdir, agent, config)`：排除自己、`status=active`、非 stale（复用 `agent_is_stale`，默认 900s） |
+| 会话守卫 | `swarm.py session-guard` 新增 `first_entrant`/`is_first_entrant`/`active_peers`；`may_end = base(completed/archived) and not (is_first_entrant and active_peers and not --force)`；owner 被挡时 `next_actions` 列出待退出的 peer；`--force` 只解除等待（纯内存、不写盘），`notice` 强制留痕 |
+| 入场可见 | `enter` 返回 `first_entrant`/`is_first_entrant`（含 completed 短路分支） |
+| 状态可见 | `swarm.py status` 每项目输出 `first_entrant` |
+| 文档 | SKILL §0.4、`protocols/recovery.md` §10.1、`protocols/worker-fanout.md`、worker 模板 |
+
+### 8.3 验证
+
+- `tests/test_first_entrant.py` 10 项：owner 有活跃 peer 时 exit 5；peer 正常退出 exit 0；peer 静默
+  1h 后 owner exit 0；peer `status=left` 后 exit 0；owner `--force` exit 0 且 notice 记录强制；
+  非 completed 项目 owner（含 --force）仍 exit 5；`status.first_entrant`；改写 `owner` 不影响
+  `first_entrant`；`enter` 两分支字段；版本 1.3.0。
+- 全量：`Ran 244 tests / OK`（exit 0，约 6 分钟）。
+
+### 8.4 权衡
+
+- owner 可能要等 peer 静默最多 `agent_stale_seconds`（默认 900s）才能退出——这是刻意的「值班」语义，
+  急用时 `--force` 并写进报告。
+- 不追求物理阻止客户端结束（那由客户端决定）；目标是把「提前退出」变成**可检测、被拒绝、需留痕**的操作，
+  并用「完成后只读 + 完成门」保证其他客户端不会在 owner 收口后继续干活。

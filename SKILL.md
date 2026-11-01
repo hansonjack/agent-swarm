@@ -10,6 +10,9 @@ description: >
   跨机器为可选/预留能力（共享网络盘 + verify-share）。
   也用于多 Agent 并行 / 任务板 / 去重 / 独立验证 / 长任务接力等场景。
   v1.1 内置：短共享上下文（board.py：发现/失败教训/在做什么）、截止期三档降级、交付证据质量门。
+  v1.2 内置：项目完成门（PROJECT_NOT_COMPLETE）、完成后只读（PROJECT_COMPLETED）、
+  会话结束硬门（swarm.py session-guard）、stalled/orphaned 检测。
+  v1.3 内置「先入后出」：项目 created_by（首个入群者）必须最后退出，其他 Agent 退出后才允许收口。
   OpenViking 作为每台机器本地的经验记忆（可选）。
   不要用普通待办清单式项目管理替代它——那不会让多个 Agent 形成可验证的蜂群。
 license: Apache-2.0
@@ -69,6 +72,8 @@ python scripts/discover_project.py enter \
 | `wait_status: timeout` | 当前没有可领任务 | 执行返回的 `nudge`（§0.3），再 `enter --follow --claim` |
 | `PROJECT_ARCHIVED`（退出 5） | 项目已归档（重复/已合并） | 不要新建项目；读归档原因，向用户报告规范项目 |
 | `takeover_ready` 非空 | 有租约过期的任务 | 读交接记录后按 `recovery.md` 决定是否 `claim --takeover`（不要自动抢） |
+| `stalled: true` / `orphaned_claims` 非空 | 项目有未完成工作但没有活跃 Agent | 你是协调者时**必须恢复**：接管过期认领或 `release`，不要空转等待 |
+| `action: completed` / `wait_status: project_completed` | 项目已完成（或已归档） | **不要建任务/认领/提交**；结束会话并报告（重开需用户显式 `update --status active`） |
 | 有可领任务 + 支持子 Agent | 该扇出了 | 按 §3 派生 worker，不要自己一个人串行做 |
 
 规划者入场后还要：建任务（`validate_task.py create --dedup-mode strict --ready`；依赖未完成的
@@ -108,6 +113,9 @@ nudge 再 follow；验收尽量由**另一个 Agent** 做（唯一在线且非�
 `--by` 必须是已注册 Agent）；租约内必须 `renew`；结束前 handoff+release；经验写本机 OpenViking；
 进入 `delivery`/`final` 阶段按 §6 降级。
 
+**结束会话前必须过 §0.4 的硬门。** 只把自己领的任务做完 ≠ 项目完成：项目完成是共享判定，
+由协调者/owner 过 §9 的完成门后才能置 `completed`；其他客户端看到完成状态才退出。
+
 ### 0.3 idle nudge：等不到活时做什么
 
 `enter` 在 `wait_status=timeout` 时返回 `nudge: {kind, text}`，按 kind 执行，不要直接退出：
@@ -117,8 +125,35 @@ nudge 再 follow；验收尽量由**另一个 Agent** 做（唯一在线且非�
 | `idle` | normal 阶段没活 | ① `board.py snapshot` 看未读发现；② `validate_task.py list --status review` 找可验收交付；③ 复验自己最近的产物（重跑测试、核对 sha256、补 `tests/` 证据）；④ 有缺口就按去重建 1 个更小的任务 |
 | `delivery` | 剩余 ≤ delivery 阈值 | 停发新功能：端到端冒烟、submit/合并已完成工作、修集成问题、写阻塞 |
 | `final` | 剩余 ≤ final 阈值 | 停新工作：只 submit/verify/handoff/release，报告未完成项 |
+| `completed` | 项目已完成/归档 | 结束并报告；`update --status active` 只在用户明确要求时执行 |
 
-连续 3 轮 timeout 且 nudge 已执行过，才允许按停止条件退出（worker 见 §3）。
+连续 3 轮 timeout 且 nudge 已执行过，且 `session-guard` 通过，才允许结束会话；否则继续 follow。
+项目有 `stalled: true` 或 `orphaned_claims` 时，协调者必须恢复而不是等（见 `recovery.md`）。
+
+### 0.4 会话结束硬门（v1.2 → v1.3 先入后出）
+
+**不许「自己任务做完了」就默默结束。** 每轮循环末尾 / 会话结束前必须跑：
+
+```bash
+python scripts/swarm.py session-guard --project <P> --agent <A> --assert --json
+```
+
+- 退出 0（`may_end: true`）只发生在项目 `completed`/`archived`：可以结束并报告。
+- **先入后出（v1.3）**：项目 `created_by`（首个入群者 / owner）必须最后退出。即使项目已完成，
+  只要还有 `active_peers`（其他非 stale Agent）在跑，owner 的 `session-guard` 仍是 `may_end=false`
+  → 继续值班/收尾，直到 peer 退出或静默；确认它们不会再回来时，才用
+  `session-guard --force` 提前收口并在报告里写明原因。其他 Agent 正常按 `may_end` 退出。
+- 退出 5 `SESSION_NOT_SAFE`（`may_end: false`）时**禁止结束**，按返回的 `next_actions` 做：
+  ① 有活认领 → 完成并 `submit`，或 `handoff` + `release` 后交接；
+  ② 有可领任务 / 未完成任务 / 未验交付 → 继续 `enter --follow --claim` 或做验证；
+  ③ 项目仍未完成但你没活 → 写 `handoff`、`release`，向用户报告「蜂群仍在进行，需要保持客户端在线」，
+  **不要声称完成、不要置 `completed`**；
+  ④ 项目已 stalled（无人推进）→ 协调者接管过期认领，或补齐交付后过 §9 完成门；
+  ⑤ 你是 owner 但还有 `active_peers` → 继续值班（收尾/验证/汇总），等它们退出。
+- 结束前把 `session-guard` 的输出（`may_end`、`active_peers`、`next_actions`）写进最终报告，
+  作为「为什么可以结束」的证据。
+- 入群顺序即退出顺序：`enter` 会返回 `first_entrant` / `is_first_entrant`；你是第一个入群者时，
+  默认承担协调者/收尾者职责（§3 的 1 协调者 + M worker 也以你为中心）。
 
 ## 1. 为什么"同样的输入"能自动汇合
 
@@ -254,6 +289,10 @@ discovery 70% / design 50% / implementation 25% / integration 15%。细节以协
 | 认领必须原子 | 自己写 claim 文件 | `claim_task.py claim` |
 | 状态只能合法转换 | 手改 JSON | 脚本 / `transition` |
 | 完成必须有已验证交付 | 直接改 completed | `validate_delivery.py verify` |
+| 项目完成必须过完成门 | 有未完成任务/活认领/待验交付时置 completed | `PROJECT_NOT_COMPLETE`：先收尾或 `--force --reason` 显式覆盖 |
+| 完成后项目只读 | 继续在 completed 项目里建任务/认领/提交 | `PROJECT_COMPLETED`：先 `update --status active` 显式重开（用户确认） |
+| 不许带着活认领结束会话 | 任务卡在 in_progress、其他客户端永远等 | 结束前 `swarm.py session-guard --assert` 通过；否则 submit 或 handoff+release |
+| 先入后出 | 首个入群者先退出、留下还在跑的 peer | owner 必须等 `active_peers` 退出/静默后再收口；紧急才 `session-guard --force` 并报告 |
 | 交付证据必须具体可查 | `TBD`/`未验证`/`应该可以` 糊过去 | `EVIDENCE_INVALID`：改路径/行锚/sha256/exit code/测试命令 |
 | 产物真实可校验 | 只写总结 | `artifacts/` + sha256 + 测试输出 |
 | 事件只追加 | 编辑 events/*.jsonl | `publish_event.py emit` |
@@ -276,6 +315,9 @@ discovery 70% / design 50% / implementation 25% / integration 15%。细节以协
 | `ACCEPTANCE_UNMET` | 按失败证据返工，不要绕过 |
 | `PERMISSION_DENIED` / `AGENT_NOT_FOUND` | 换 Agent 验证/请求授权；先 enter/join 注册 |
 | `PROJECT_ARCHIVED` / `PLANNING_LEASE_HELD` | 按归档原因回规范项目并报告；别人规划时只 follow |
+| `PROJECT_NOT_COMPLETE` | 项目还有未完成工作：按 `blockers` 收尾；只有用户明确要求才 `--force` |
+| `PROJECT_COMPLETED` | 项目已完成只读：结束并报告；重开需用户确认后 `update --status active` |
+| `SESSION_NOT_SAFE` | `may_end=false`：按 `next_actions` 继续，不要结束会话 |
 | `LOCK_TIMEOUT` | 退避重试一次；持续失败报告阻塞 |
 
 ## 9. 安全、预算与完成判定
@@ -288,11 +330,19 @@ discovery 70% / design 50% / implementation 25% / integration 15%。细节以协
 风险/限制/未完成项已披露 + 交付索引与运行说明已生成（不是"所有任务都标完成"）：
 
 ```bash
-python scripts/validate_task.py lint --project <P> --json     # 必须无 errors
-python scripts/swarm.py status --project <P> --json
+python scripts/validate_task.py lint --project <P> --json          # 必须无 errors
+python scripts/swarm.py status --project <P> --json                # completion.ready 必须 true
 python scripts/discover_project.py update --project <P> --status completed \
   --reason "验收条件全部满足" --agent <A> --json
 ```
+
+**完成门（v1.2，脚本强制）**：`update --status completed` 会检查
+`completion_blockers`——有未完成任务（proposed/ready/claimed/in_progress/review/blocked/failed/
+needs_approval）、活认领、`submitted` 待验交付时返回 `PROJECT_NOT_COMPLETE`（退出 2），
+列出每个 blocker；只有用户明确要求「就这样收尾」时才允许 `--force --reason "..."`（事件记录 forced）。
+置 completed 后项目**只读**：任何客户端再 claim/create/submit 都得 `PROJECT_COMPLETED`；
+已过期/孤立的旧认领用 `release` 收尾。需要继续时由用户确认后
+`update --status active --reason "重开原因"`。
 
 `validate_delivery.py` 六项检查（见 `protocols/verification.md`）必须全过；第六项证据质量门拒绝
 `TBD`/`未验证`/`应该可以`/无锚点证据（`EVIDENCE_INVALID`），且 `--by` 必须是已注册 Agent、
@@ -312,7 +362,8 @@ python scripts/discover_project.py update --project <P> --status completed \
 - **每轮结束**：写产物与证据 → 更新任务/交付/交接 → emit 必要事件 → 有结论就 `board.py note`
   → 去重后登记新任务 → `renew` 或 `release` → 再 `enter --follow` 找下一项（等不到先按 §0.3
   nudge 做一轮，不要空转/退出）→ 经验写本机 OV → 协调者停止自己派出的 worker 并确认没有遗留
-  活认领（`swarm.py agents` + `status`）。
+  活认领（`swarm.py agents` + `status`）→ 若要结束会话，必须 `swarm.py session-guard --assert`
+  通过（§0.4），否则继续循环或 handoff 后明确报告「蜂群仍在进行」。
 
 ## 11. 上下文纪律（渐进披露）
 

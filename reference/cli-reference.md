@@ -29,7 +29,17 @@
 ```
 
 退出码：`0` 成功 · `2` 用法/校验/验收失败 · `3` 冲突 · `4` 未找到/环境不可用 ·
-`5` 权限/预算/审批 · `6` 内部错误。
+`5` 权限/预算/审批 · `6` 内部错误。`--json` 是稳定接口。
+
+v1.2 项目级错误（任何写命令都可能返回）：
+
+| 错误码 | 退出码 | 含义 / 动作 |
+|---|---|---|
+| `PROJECT_NOT_COMPLETE` | 2 | 置 completed 时有未完成任务/活认领/待验交付：按 `details.blockers` 收尾；仅用户明确要求时 `--force` |
+| `PROJECT_COMPLETED` | 4 | 项目已完成只读：claim/start/renew/takeover、task create/update/transition、delivery submit/verify/reject 被拒；结束并报告，重开需 `update --status active` |
+| `SESSION_NOT_SAFE` | 5 | `session-guard --assert` 判定不能结束会话：按 `next_actions` 继续 |
+
+`release`、`handoff`、只读命令（`status`/`show`/`list`/`board read` 等）不受 completed 限制。
 
 ---
 
@@ -49,10 +59,10 @@ python scripts/init_swarm.py check --json
 
 | 子命令 | 关键参数 | 作用 |
 |---|---|---|
-| `enter` | `--goal-file`/`--goal-text`/`--goal-stdin`，`--agent` `--client` `--session`，`--capabilities`，`--max-concurrency`（省略时保留已有值），`--role coordinator\|worker`，`--parent-agent A-...`，`--task T-###`，`--claim`，`--lease`，`--follow SECONDS`，`--poll-interval N`，`--pick score\|random\|explore`，`--top-k N`，`--jitter-ms N`，`--seed N`，`--wait-plan` | **一键入场（主入口）**：目标文本 → 确定性 `goal_key`/`project_id`，创建或加入同一项目、登记 Agent；`needs_plan`/`candidates`/`peers`/`board`/`client_capacity`；v1.1 起返回 `deadline`（§6 三档）与 `wait_status=timeout` 时的 `nudge`；`--role worker` 登记子 Agent 且永不规划；`--task` 指定认领；`--follow` 等活；`--pick random` 加权随机领取 |
+| `enter` | `--goal-file`/`--goal-text`/`--goal-stdin`，`--agent` `--client` `--session`，`--capabilities`，`--max-concurrency`（省略时保留已有值），`--role coordinator\|worker`，`--parent-agent A-...`，`--task T-###`，`--claim`，`--lease`，`--follow SECONDS`，`--poll-interval N`，`--pick score\|random\|explore`，`--top-k N`，`--jitter-ms N`，`--seed N`，`--wait-plan` | **一键入场（主入口）**：目标文本 → 确定性 `goal_key`/`project_id`，创建或加入同一项目、登记 Agent；`needs_plan`/`candidates`/`peers`/`board`/`client_capacity`；v1.1 起返回 `deadline`（§6 三档）与 `wait_status=timeout` 时的 `nudge`；v1.2 起返回 `project_status`、`completion{ready,blockers}`、`stalled`、`orphaned_claims`；v1.3 起返回 `first_entrant`、`is_first_entrant`（先入后出）；项目 `completed` 时短路返回 `action=completed`、`wait_status=project_completed`、`nudge.kind=completed`（不 claim/不规划）；`--role worker` 登记子 Agent 且永不规划；`--task` 指定认领；`--follow` 等活；`--pick random` 加权随机领取 |
 | `search` | `--goal-text` 或 `--goal-file`，`--limit` | 高级：按目标匹配已有项目，返回候选+分数 |
 | `create` | `--name`，`--goal-file`/`--goal-statement`，`--slug`，`--deliverables`，`--acceptance`，`--force-new`，`--phase` | 高级：显式创建项目（并发同名/同目标 → `reused`） |
-| `update` | `--status` `--phase` `--plan-version` `--goal-file` `--deadline ISO` `--expect-version` `--reason` | CAS 更新项目状态/阶段/计划版本/截止期/完整 goal 对象；发 `project.updated`（阶段变化另发 `project.phase_changed`，完成发 `project.completed`）；`--deadline` 非 UTC ISO8601 → `DEADLINE_INVALID`（退出 2） |
+| `update` | `--status` `--phase` `--plan-version` `--goal-file` `--deadline ISO` `--expect-version` `--reason` `--force` | CAS 更新项目状态/阶段/计划版本/截止期/完整 goal 对象；发 `project.updated`（阶段变化另发 `project.phase_changed`，完成发 `project.completed`）；`--deadline` 非 UTC ISO8601 → `DEADLINE_INVALID`（退出 2）；**`--status completed` 先过完成门**（未完成任务/活认领/待验交付 → `PROJECT_NOT_COMPLETE` 退出 2），`--force --reason` 显式覆盖（事件记 forced）；`--status active` 可重开已完成的只读项目 |
 | `join` | `--agent` `--client` `--capabilities` `--name` `--role` `--parent-agent` | 显式登记/更新参与者（含 worker 角色），发 `agent.joined` |
 | `link` | `--to P-yyy --relation related\|supersedes\|superseded_by --reason` | 关联项目提案，不合并 |
 | `show` | | PROJECT.json + 统计 |
@@ -79,6 +89,13 @@ python scripts/discover_project.py enter --goal-file goal.txt \
 python scripts/discover_project.py update --project P-goal-0123456789ab \
   --goal-file goal-detailed.json --expect-version 1 --agent A-dsh-host01 \
   --reason "首版分解与验收标准" --json
+
+# 项目完成（v1.2 完成门；有未完成任务/活认领/待验交付会失败，列出 blockers）
+python scripts/discover_project.py update --project P-goal-0123456789ab \
+  --status completed --agent A-dsh-host01 --reason "验收条件全部满足" --json
+# 用户明确要求提前收尾时才允许：
+python scripts/discover_project.py update --project P-goal-0123456789ab \
+  --status completed --agent A-dsh-host01 --reason "用户要求收尾" --force --json
 
 # 高级：显式项目操作
 python scripts/discover_project.py search --goal-text "统一多客户端任务认领" --json
@@ -115,6 +132,9 @@ python scripts/validate_task.py lint --project P-swarm-3f9a2c --json
 预算：`max_open_tasks` / `max_total_tasks` / `max_task_depth` 超限 → `BUDGET_EXCEEDED`（退出 5，
 `--force` 可覆盖）；`max_tasks_per_agent_session` 只警告。
 
+v1.2：项目 `completed` 后 `create/update/transition` 返回 `PROJECT_COMPLETED`（退出 4）；
+`list/show` 仍可读。
+
 ## 4. `claim_task.py`
 
 | 子命令 | 关键参数 | 作用 |
@@ -144,6 +164,9 @@ python scripts/claim_task.py takeover --project P-swarm-3f9a2c --task T-003 \
 或项目截止期已进入 `final`/`expired` 阶段——此时 `claim`/`start` 一律拒绝，`release` 仍可用）。
 同一 agent 的并发上限检查与 `current_tasks` 追加都在 project 锁内完成，两个进程同时 claim
 不会超过 `max_concurrency`。
+
+v1.2：项目 `completed` 后 `claim/renew/start/takeover` 返回 `PROJECT_COMPLETED`（退出 4）；
+`release/status/available` 仍可用（用于收尾清理）。
 
 ## 5. `publish_event.py`
 
@@ -193,6 +216,9 @@ python scripts/validate_delivery.py verify --project P-swarm-3f9a2c --task T-004
 （退出 2，`check`/`submit`/`verify` 都拒绝，且不写盘）；`--by` 必须是项目内已注册 Agent
 （`agents/<id>.json` 存在，否则 `AGENT_NOT_FOUND` 退出 4）。
 
+v1.2：项目 `completed` 后 `submit/verify/reject` 返回 `PROJECT_COMPLETED`（退出 4）；
+`check/show` 仍可只读执行。
+
 ## 7. `score_tasks.py`
 
 | 子命令 | 关键参数 | 作用 |
@@ -223,8 +249,9 @@ python scripts/score_tasks.py pheromone add --project P-swarm-3f9a2c --kind succ
 | `verify-share` | `--concurrency N`：跨机器共享盘自检（跨进程验证 `mkdir`/`O_EXCL`/`os.replace`/追加/延迟），返回调参建议；失败退出 2 |
 | `doctor` | Python 版本、home、可写性、schema、模板、脚本导入自检（失败退出 2） |
 | `agents` | `--project P`：列 Agent（role/parent_agent/stale/current_tasks）与每客户端容量（capacity/active/slots_free），只读 |
-| `status` | 任务状态统计、过期租约、阻塞、活认领、最近事件，以及 `deadline`（§6 三档） |
+| `status` | 任务状态统计、过期租约、阻塞、活认领、最近事件，以及 `deadline`（§6 三档）；v1.2 起每项目增加 `completion{ready,blockers,categories,counts}`、`stalled`、`orphaned_claims`，顶层增加 `stalled_projects`、`completion_ready_projects`；v1.3 起每项目增加 `first_entrant`（首个入群者 `created_by`） |
 | `deadline` | `--project P`（只读）或 `--set ISO8601-UTC` / `--clear`：读写 `PROJECT.json.policy.deadline_at`（CAS + `project.updated` 事件），返回 `deadline_state`。阈值：`final` 剩余 ≤300s、`delivery` 剩余 ≤2700s（长任务）；总时长 ≤2700s 的短任务 final/delivery 同为 300s，实际只有 normal→final |
+| `session-guard` | `--project P --agent A [--assert] [--force]`：会话结束硬门。返回 `may_end`（仅项目 completed/archived 为 true）、`first_entrant`、`is_first_entrant`、`active_peers`、`my_live_claims`、`open_tasks`、`ready_tasks`、`pending_verification`、`takeover_ready`、`orphaned_claims`、`completion`、`next_actions`、`notice`；v1.3 先入后出：owner 在还有 `active_peers` 时 `may_end` 为 false，`--force` 仅解除该等待（不写盘，notice 记录强制）；`--assert` 且 may_end=false → 退出 5 `SESSION_NOT_SAFE` |
 | `next` | 按 agent 选择最高分可认领任务（仅建议，不认领） |
 | `version` | skill 版本 |
 
@@ -233,6 +260,7 @@ python scripts/swarm.py doctor --json
 python scripts/swarm.py verify-share --home \\nas\swarm --concurrency 4 --json
 python scripts/swarm.py agents --project P-goal-d0142621bf1d --json
 python scripts/swarm.py status --project P-swarm-3f9a2c --json
+python scripts/swarm.py session-guard --project P-swarm-3f9a2c --agent A-dsh-host01 --assert --json
 python scripts/swarm.py deadline --project P-swarm-3f9a2c --set 2026-11-01T08:00:00Z \
   --agent A-dsh-host01 --json
 python scripts/swarm.py next --project P-swarm-3f9a2c --agent A-dsh-host01 --json

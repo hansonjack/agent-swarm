@@ -49,6 +49,12 @@ spawn_count     > 0
 | `max_concurrency` | 客户端配置 | 默认 `1` |
 | 规划权 | 空项目可竞争 plan lease | **永不规划**（`needs_plan=false`、`planning.owner=false`） |
 | 任务/交付 | 自己 claim + 自己交付 + 协调 | 自己 claim + 自己交付 + 向 coordinator 报告 |
+| 退出顺序（v1.3） | **首个入群者（`PROJECT.created_by`）必须最后退出**：`session-guard` 在有 `active_peers` 时保持 `may_end=false` | 完成/交接后按 `session-guard` 正常退出 |
+
+先入后出（v1.3）：项目 `created_by` 是首个入群者，默认承担 coordinator/收尾者职责。项目完成
+（`completed`）后，其他 Agent 的 `session-guard --assert` 放行先退出；首个入群者必须等到
+`active_peers` 为空（都退出或 stale）才允许结束，紧急情况才用 `session-guard --force` 并报告。
+`enter` 返回的 `first_entrant` / `is_first_entrant` 用于识别这个角色。
 
 容量规则（A18.2）：
 

@@ -215,7 +215,9 @@ def _reserve_agent_capacity(pdir, agent_id, task_id):
 def _claim_task(pdir, project, task_id, agent, client, session_id, config,
                 lease_seconds, takeover=False):
     """Core atomic claim/takeover. Returns ``(claim, task)``."""
-    lib.ensure_project_active(project, pdir)
+    # v1.2: also guards the internal callers (discover_project enter / retries).
+    lib.ensure_project_writable(project, pdir,
+                                "takeover" if takeover else "claim")
     tasks_by_id = lib.read_profile_tasks(lib.all_tasks(pdir))
     task = tasks_by_id.get(task_id)
     if task is None:
@@ -372,7 +374,10 @@ def cmd_claim(args, ctx):
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
     config = ctx.config
-    lib.ensure_project_active(project, pdir)
+    takeover = bool(getattr(args, "takeover", False))
+    # v1.2: completed projects are read-only; release/handoff stay allowed.
+    lib.ensure_project_writable(project, pdir,
+                                "takeover" if takeover else "claim")
     # A19: final/expired deadline tiers refuse new claims (takeover included,
     # because cmd_takeover funnels through here). No deadline -> no change.
     lib.require_deadline_allows_claim(project)
@@ -385,7 +390,6 @@ def cmd_claim(args, ctx):
     if lease <= 0:
         raise lib.SwarmError("USAGE", "--lease must be a positive integer",
                              lib.EXIT_USAGE)
-    takeover = bool(getattr(args, "takeover", False))
     claim, task = _claim_task(pdir, project, task_id, agent, ctx.client,
                               ctx.session_id, config, lease, takeover=takeover)
     # P0-2 (audit): _claim_task already recorded current_tasks inside the
@@ -426,7 +430,8 @@ def cmd_renew(args, ctx):
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
     config = ctx.config
-    lib.ensure_project_active(project, pdir)
+    # v1.2: renewing work on a completed project would keep it alive forever.
+    lib.ensure_project_writable(project, pdir, "renew")
     task_id = args.task
     token = _fencing_token(args)
     default_lease = int((project.get("policy") or {}).get(
@@ -532,7 +537,8 @@ def cmd_start(args, ctx):
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
     config = ctx.config
-    lib.ensure_project_active(project, pdir)
+    # v1.2: completed projects are read-only (release/handoff still allowed).
+    lib.ensure_project_writable(project, pdir, "start")
     # A19: no new work starts in the final/expired tier; release still works.
     lib.require_deadline_allows_claim(project)
     task_id = args.task

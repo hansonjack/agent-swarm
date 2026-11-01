@@ -77,10 +77,15 @@ python scripts/validate_delivery.py submit --project {{PROJECT_ID}} --task <T> \
 ## 停止条件（任一满足就停下并报告）
 
 - 已完成 `{{MAX_TASKS}}` 个任务，或运行接近 `{{RUN_MINUTES}}` 分钟。
-- 连续 3 轮 `wait_status=timeout|no_tasks|all_claimed`。
+- 连续 3 轮 `wait_status=timeout|no_tasks|all_claimed`，且已按 `nudge` 做了一轮。
+- 项目完成：`enter` 返回 `action=completed` / `wait_status=project_completed`。
 - 收到 `LEASE_LOST`：立即**停止写入**，读取交接记录，报告任务已被接管。
 - 收到 `PROJECT_ARCHIVED` / `CLIENT_CAPACITY_EXCEEDED` / `PERMISSION_DENIED`：停止并报告。
 - 任务验收失败（`ACCEPTANCE_UNMET`）：按失败证据返工；返工不了就 `release --reason` 并在报告里写清。
+
+**结束会话前必须跑** `python scripts/swarm.py session-guard --project {{PROJECT_ID}} --agent
+{{AGENT_ID}} --assert --json`：只有项目 completed/archived（exit 0）才允许结束；exit 5
+`SESSION_NOT_SAFE` 时按 `next_actions` 继续（有活认领先 submit 或 handoff+release；项目未完成继续 follow）。
 
 ## 硬规则
 

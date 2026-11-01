@@ -480,6 +480,7 @@ def cmd_deadline(args, ctx):
 
 def cmd_status(args, ctx):
     lib.require_home(ctx.home)
+    config = ctx.config
     projects = []
     if ctx.project_id:
         projects = [ctx.load_project_doc()]
@@ -489,11 +490,17 @@ def cmd_status(args, ctx):
     for project in projects:
         pdir = lib.project_dir(ctx.home, project["project_id"])
         summary = lib.project_summary(pdir)
+        completion = lib.completion_blockers(project, pdir)
+        stalled = lib.project_is_stalled(
+            project, pdir, config, open_task_count=summary["open_tasks"])
+        orphaned = lib.orphaned_claims(pdir)
         rows.append({
             "project_id": project.get("project_id"),
             "name": project.get("name"),
             "status": project.get("status"),
             "phase": project.get("phase"),
+            # v1.3 先入后出: immutable first entrant (PROJECT.json.created_by).
+            "first_entrant": lib.first_entrant(project),
             "tasks": summary["tasks"],
             "tasks_by_status": summary["tasks_by_status"],
             "open_tasks": summary["open_tasks"],
@@ -504,17 +511,39 @@ def cmd_status(args, ctx):
             "deliveries": summary["deliveries"],
             "last_event_at": summary["last_event_at"],
             "deadline": lib.deadline_state(project),
+            # v1.2: completion gate + liveness signals.
+            "completion": completion,
+            "stalled": stalled,
+            "orphaned_claims": orphaned,
         })
-    data = {"projects": rows, "count": len(rows)}
+    data = {
+        "projects": rows,
+        "count": len(rows),
+        "stalled_projects": [row["project_id"] for row in rows
+                             if row["stalled"]],
+        "completion_ready_projects": [row["project_id"] for row in rows
+                                      if row["completion"]["ready"]],
+    }
     lines = []
     for row in rows:
         lines.append("%s  %s [%s/%s]"
                      % (row["project_id"], row["name"], row["status"],
                         row["phase"]))
-        lines.append("  tasks=%d open=%d blocked=%d claims=%d agents=%d stale=%s"
+        lines.append("  tasks=%d open=%d blocked=%d claims=%d agents=%d "
+                     "first_entrant=%s stale=%s"
                      % (row["tasks"], row["open_tasks"], row["blocked"],
                         row["open_claims"], row["agents"],
+                        row["first_entrant"] or "none",
                         ",".join(row["stale_leases"]) or "none"))
+        if row["stalled"]:
+            lines.append("  STALLED: open work but no live agent "
+                         "(all agents stale or none registered)")
+        if row["orphaned_claims"]:
+            lines.append("  orphaned claims: %s"
+                         % ", ".join(item["task_id"]
+                                     for item in row["orphaned_claims"]))
+        if row["status"] == "active" and row["completion"]["ready"]:
+            lines.append("  completion ready: close with update --status completed")
         deadline = row["deadline"]
         if deadline["defined"]:
             lines.append("  deadline=%s phase=%s remaining=%ss"
@@ -640,6 +669,188 @@ def cmd_duplicates(args, ctx):
     if not lines:
         lines = ["no duplicate projects at threshold %.2f" % threshold]
     return lib.Result("swarm.duplicates", None, data, lines)
+
+
+def _session_guard_ready_tasks(pdir):
+    """Tasks that are ready, unclaimed and dependency-satisfied (ids only)."""
+    tasks = lib.all_tasks(pdir)
+    tasks_by_id = lib.read_profile_tasks(tasks)
+    ready = []
+    for task in tasks:
+        task_id = task.get("task_id")
+        if task.get("status") != "ready" or task.get("claim") is not None:
+            continue
+        if lib.claim_path(pdir, task_id).is_file():
+            continue
+        ok, _problems = lib.task_deps_satisfied(pdir, task, tasks_by_id)
+        if not ok:
+            continue
+        ready.append(task_id)
+    return sorted(item for item in ready if item)
+
+
+def cmd_session_guard(args, ctx):
+    """v1.2/v1.3: may this client end its session without stranding the swarm?
+
+    ``may_end`` is true only for completed/archived projects. Every other state
+    keeps the client alive: finishing early is what left real projects stuck
+    with live claims and open tasks.
+
+    v1.3 first-in-last-out: the project's first entrant (immutable
+    ``PROJECT.json.created_by``) must be the LAST client to leave. Even on a
+    completed project ``may_end`` stays false while the first entrant still has
+    other active (non-stale) peers; ``--force`` allows the first entrant to end
+    early anyway (it only relaxes this wait - no project state is written).
+    ``--assert`` turns any ``may_end=false`` into exit 5 SESSION_NOT_SAFE.
+    """
+    lib.require_home(ctx.home)
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    agent = ctx.agent_id
+    project_id = project["project_id"]
+    status = project.get("status")
+    completion = lib.completion_blockers(project, pdir)
+    orphaned = lib.orphaned_claims(pdir)
+    tasks = lib.all_tasks(pdir)
+    counts = lib.count_tasks_by_status(tasks)
+    open_ids = sorted(task.get("task_id") for task in tasks
+                      if task.get("status") not in lib.TERMINAL_TASK_STATUSES)
+    now = lib.now_utc()
+    my_live_claims = []
+    if agent:
+        for claim in lib.live_claims(pdir):
+            if claim.get("agent_id") != agent:
+                continue
+            my_live_claims.append({
+                "task_id": claim.get("task_id"),
+                "lease_until": claim.get("lease_until"),
+                "expired": lib.claim_is_expired(claim, now),
+            })
+        my_live_claims.sort(key=lambda item: item.get("task_id") or "")
+    ready_tasks = _session_guard_ready_tasks(pdir)
+    pending_verification = [
+        {"delivery_id": doc.get("delivery_id"), "task_id": doc.get("task_id")}
+        for doc in lib.all_deliveries(pdir)
+        if doc.get("status") == "submitted"]
+    pending_verification.sort(key=lambda item: item.get("delivery_id") or "")
+    takeover_ready = [row["task_id"] for row in orphaned if row.get("task_id")]
+    # v1.3 先入后出: the first entrant (immutable created_by) leaves last.
+    first_entrant = lib.first_entrant(project)
+    is_first = lib.is_first_entrant(project, agent)
+    peers = lib.active_peers(pdir, agent, ctx.config, now) if agent else []
+    force = bool(getattr(args, "force", False))
+    base_may_end = status in ("completed", "archived")
+    owner_blocked = bool(base_may_end and is_first and peers and not force)
+    forced_owner_exit = bool(base_may_end and is_first and peers and force)
+    may_end = bool(base_may_end and not owner_blocked)
+
+    next_actions = []
+    if status == "completed":
+        next_actions.append("项目已完成：结束并报告")
+    elif status == "archived":
+        next_actions.append("项目已归档：结束并报告")
+    elif status == "paused":
+        next_actions.append("项目已暂停：不要结束会话，等用户 update --status active")
+    else:
+        live_mine = [item["task_id"] for item in my_live_claims
+                     if not item["expired"]]
+        if len(live_mine) == 1:
+            next_actions.append("你有活认领 %s：先 submit 或 handoff+release"
+                                % live_mine[0])
+        elif len(live_mine) > 1:
+            next_actions.append("你有 %d 个活认领 %s：先 submit 或 handoff+release"
+                                % (len(live_mine), "、".join(live_mine)))
+        expired_mine = [item["task_id"] for item in my_live_claims
+                        if item["expired"]]
+        if expired_mine:
+            next_actions.append("你有过期认领 %s：按 recovery 接管或释放"
+                                % "、".join(expired_mine))
+        if pending_verification:
+            next_actions.append("有 %d 个待验收交付：verify 或 reject 后再结束"
+                                % len(pending_verification))
+        if orphaned:
+            next_actions.append("有 %d 个过期认领：按 recovery 接管或释放"
+                                % len(orphaned))
+        if ready_tasks:
+            next_actions.append("有可做任务 %s：enter --claim 认领"
+                                % "、".join(ready_tasks[:5]))
+        if open_ids:
+            next_actions.append("项目未完成：继续 enter --follow/认领可做任务，"
+                                "不要结束会话")
+        else:
+            next_actions.append("项目无开放任务：完成门已就绪，执行 "
+                                "update --status completed 收尾")
+    if owner_blocked:
+        next_actions.append(
+            "你是首个入群者（owner），必须最后退出：等以下客户端退出/静默后再结束："
+            "%s（active_peers）；确认它们不会回来时可加 --force 提前收口并报告"
+            % "、".join(peer["agent_id"] for peer in peers))
+    elif forced_owner_exit:
+        next_actions.append(
+            "你以 --force 提前结束 owner 的等待：仍有活跃客户端 %s（active_peers），"
+            "请在报告中说明你未等它们退出" % "、".join(
+                peer["agent_id"] for peer in peers))
+    if may_end:
+        notice = ("项目已完成：可以结束会话并报告。" if status == "completed"
+                  else "项目已归档：可以结束会话。")
+        if forced_owner_exit:
+            notice = ("owner 提前退出被强制允许（--force）：你是首个入群者，"
+                      "但仍有活跃客户端 %s。请在报告中说明你未等它们退出。"
+                      % "、".join(peer["agent_id"] for peer in peers))
+    elif owner_blocked:
+        notice = ("项目已完成（%s），但你是首个入群者（owner）：必须最后退出，"
+                  "仍有 %d 个活跃客户端（%s）未退出/未静默。"
+                  % (status, len(peers),
+                     "、".join(peer["agent_id"] for peer in peers)))
+    else:
+        notice = ("项目未完成（%d 个开放任务、%d 个活认领、%d 个待验交付）："
+                  "不能结束会话。"
+                  % (len(open_ids), completion["counts"]["live_claims"],
+                     completion["counts"]["pending_deliveries"]))
+    data = {
+        "may_end": may_end,
+        "project_id": project_id,
+        "project_status": status,
+        "phase": project.get("phase"),
+        "agent_id": agent,
+        "first_entrant": first_entrant,
+        "is_first_entrant": is_first,
+        "active_peers": peers,
+        "my_live_claims": my_live_claims,
+        "open_tasks": {
+            "count": len(open_ids),
+            "by_status": {name: value for name, value in counts.items()
+                          if name not in lib.TERMINAL_TASK_STATUSES and value},
+            "ids": open_ids,
+        },
+        "ready_tasks": ready_tasks,
+        "pending_verification": pending_verification,
+        "takeover_ready": takeover_ready,
+        "orphaned_claims": orphaned,
+        "completion": completion,
+        "next_actions": next_actions,
+        "notice": notice,
+    }
+    lines = [
+        "%s [%s/%s] may_end=%s"
+        % (project_id, status, project.get("phase"), may_end),
+        "open_tasks=%d ready=%d my_live_claims=%d pending_verification=%d "
+        "orphaned_claims=%d"
+        % (len(open_ids), len(ready_tasks), len(my_live_claims),
+           len(pending_verification), len(orphaned)),
+        "first_entrant=%s is_first_entrant=%s active_peers=%s"
+        % (first_entrant or "none", is_first,
+           "、".join(peer["agent_id"] for peer in peers) or "none"),
+        "notice: %s" % notice,
+    ]
+    lines.extend("next: %s" % item for item in next_actions)
+    if getattr(args, "assert_safe", False) and not may_end:
+        raise lib.SwarmError(
+            "SESSION_NOT_SAFE",
+            "client cannot end its session: project %s is still %s; %s"
+            % (project_id, status, "；".join(next_actions)),
+            lib.EXIT_POLICY, data)
+    return lib.Result("swarm.session-guard", project_id, data, lines)
 
 
 def cmd_agents(args, ctx):
@@ -787,6 +998,15 @@ def add_subcommands(subparsers, top):
     agents.set_defaults(handler=cmd_agents)
     status = lib.add_subcommand(subparsers, "status", "board summary")
     status.set_defaults(handler=cmd_status)
+    guard = lib.add_subcommand(
+        subparsers, "session-guard",
+        "may this client end its session? (v1.3: first entrant leaves last)")
+    guard.add_argument("--assert", dest="assert_safe", action="store_true",
+                       help="exit 5 SESSION_NOT_SAFE when may_end is false")
+    guard.add_argument("--force", action="store_true",
+                       help="first entrant only: exit early without waiting for "
+                            "active peers (no project state is written)")
+    guard.set_defaults(handler=cmd_session_guard)
     deadline = lib.add_subcommand(
         subparsers, "deadline",
         "show or set PROJECT.json policy.deadline_at (A19)")
@@ -810,7 +1030,7 @@ def _handler(args, ctx):
         raise lib.SwarmError(
             "USAGE",
             "a subcommand is required: home|init|doctor|enter|verify-share|"
-            "duplicates|agents|status|deadline|next|version",
+            "duplicates|agents|status|session-guard|deadline|next|version",
             lib.EXIT_USAGE)
     return handler(args, ctx)
 

@@ -232,6 +232,21 @@ python scripts/publish_event.py emit --type task.blocked --task T-101 \
 - 主动退出前：写交接（第 7 节）+ `release`（第 3 节表）优先于"留着 claim 以防万一"。
 - OpenViking/记忆层不能替代任务调度与唤醒（见 [memory.md](memory.md) 第 6 节）。
 
+### 10.1 停滞项目（stalled）与孤儿认领（v1.2）
+
+如果所有客户端都已退出/失联，项目会停在「有未完成任务、但没有活 Agent」的状态：
+
+- `swarm.py status` 会标 `stalled: true` 并列出 `orphaned_claims`（claim 已过期但任务非终态）；
+  `enter` 的响应同样带 `stalled` / `orphaned_claims`。
+- **协调者/新入场者必须恢复，而不是等待**：对每个孤儿认领先 `claim_task.py status` 读交接记录，
+  再决定 `claim --takeover`（有证据可继续）或 `release`（无进展，回 ready 让别人做）。
+- 恢复后按正常循环推进；确认目标已完成时，先补齐已验证交付，再过
+  [verification.md](verification.md) §3.5 的项目完成门，而不是让项目永远 active。
+- 不要把「没人推进」当成完成：`session-guard` 会阻止在 active 项目上结束会话，直到项目完成门通过。
+- **先入后出**：项目 `created_by`（首个入群者）必须最后退出。恢复完成后，如果 owner 还在线，
+  应由 owner 等 `active_peers` 退出后收口；如果 owner 已失联，接管者完成收尾后按
+  `session-guard` 正常退出，并在报告里说明「owner 已失联、由 X 接管收尾」。
+
 ## 11. 旧执行者恢复时的 fencing 防护
 
 旧 Agent 回来时可能持有陈旧状态，必须按 fencing 收敛：

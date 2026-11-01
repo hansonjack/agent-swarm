@@ -363,7 +363,8 @@ def cmd_create(args, ctx):
     agent = ctx.require_agent()
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
-    lib.ensure_project_active(project, pdir)
+    # v1.2: completed projects are read-only for task mutations.
+    lib.ensure_project_writable(project, pdir, "task create")
     # A19: final/expired refuse new tasks (exit 5 BUDGET_EXHAUSTED); the
     # delivery tier refuses by default (exit 5 PHASE_RESTRICTED) and can be
     # bypassed explicitly with --allow-delivery-task. No deadline -> no change.
@@ -507,7 +508,8 @@ def cmd_update(args, ctx):
     agent = ctx.require_agent()
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
-    lib.ensure_project_active(project, pdir)
+    # v1.2: completed projects are read-only for task mutations.
+    lib.ensure_project_writable(project, pdir, "task update")
     config = ctx.config
     patch = _load_object(args.file, "task patch")
     unknown = sorted(key for key in patch if key not in MUTABLE_FIELDS)
@@ -590,6 +592,8 @@ def cmd_transition(args, ctx):
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
     config = ctx.config
+    # v1.2: completed projects are read-only for task mutations.
+    lib.ensure_project_writable(project, pdir, "task transition")
     target = args.to
     if target not in lib.TASK_STATUSES:
         raise lib.SwarmError("SEMANTIC_INVALID",
