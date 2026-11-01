@@ -666,6 +666,32 @@ def cmd_transition(args, ctx):
                 "review requires a submitted delivery for %s (use "
                 "validate_delivery.py submit)" % args.task,
                 lib.EXIT_USAGE, {"task_id": args.task})
+        # v1.4 approval gate: if a question about this task is already waiting
+        # for the user, the answer must be recorded through approval.py answer.
+        # Without an approval record the legacy --approve --approved-by path
+        # keeps working unchanged (existing tests rely on it).
+        if target == "ready" and from_status == "needs_approval":
+            pending_approval = lib.approval_for_task(pdir, args.task)
+            if (pending_approval is not None
+                    and lib.is_approval_active(pending_approval)):
+                raise lib.SwarmError(
+                    "APPROVAL_PENDING",
+                    "%s has a pending user question %s asked by %s until %s "
+                    "(tasks %s); record the answer with approval.py answer "
+                    "instead of transition --approve"
+                    % (args.task, pending_approval.get("approval_id"),
+                       pending_approval.get("requester_agent"),
+                       pending_approval.get("expires_at"),
+                       ", ".join(pending_approval.get("tasks") or [])),
+                    lib.EXIT_USAGE,
+                    {"task_id": args.task,
+                     "approval_id": pending_approval.get("approval_id"),
+                     "requester_agent": pending_approval.get("requester_agent"),
+                     "holder_tasks": list(pending_approval.get("tasks") or []),
+                     "expires_at": pending_approval.get("expires_at"),
+                     "hint": "approval.py answer --project <P> --task %s "
+                             "--decision approve --agent <requester> "
+                             "--by \"user:<id>\"" % args.task})
         # high-risk approval gate
         approved_by = getattr(args, "approved_by", None)
         if target == "ready" and is_high and require_verification:

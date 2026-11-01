@@ -11,9 +11,9 @@
 
 | 类别 | 数量 | 说明 |
 |---|---|---|
-| 采纳/改造落地 | 12 项 | 短共享上下文、证据质量门、截止期三档、空闲 nudge、原子独占写、事件限速豁免、稳定 `DEP_CYCLE`、验收条件占位词拒绝、verify 身份注册、doctor 真实校验、v1.2 完成门/结束守卫、v1.3 先入后出 |
+| 采纳/改造落地 | 13 项 | 短共享上下文、证据质量门、截止期三档、空闲 nudge、原子独占写、事件限速豁免、稳定 `DEP_CYCLE`、验收条件占位词拒绝、verify 身份注册、doctor 真实校验、v1.2 完成门/结束守卫、v1.3 先入后出、v1.4 审批门单点化 |
 | 明确拒绝 | 6 项 | MySQL 事件队列/dispatcher、ACP mid-turn 注入、成员表/operator、secret-service、语义去重、notes 写限流（理由见 §3） |
-| 测试 | **244 个（`Ran 244 tests / OK`）** | 基线 151；v1.1 +66（board 30 + deadline 21 + evidence 10 + hardening 5）；v1.2 +17（completion）；v1.3 +10（first-entrant） |
+| 测试 | **265 个（`Ran 265 tests / OK`）** | 基线 151；v1.1 +66（board 30 + deadline 21 + evidence 10 + hardening 5）；v1.2 +17（completion）；v1.3 +10（first-entrant）；v1.4 +21（approval） |
 | 代码量 | tracked +1135/−336（v1.1）+ v1.2 增量 | 新增 `scripts/board.py` 1,527 行；v1.2 集中在 swarmlib/discover/claim/validate/swarm + `tests/test_completion.py` |
 
 ## 1. Agensh 机制 → skill 落点
@@ -159,7 +159,7 @@ python scripts/swarm.py verify-share --home <temp> --concurrency 4 --json
    若用户确认不再继续，用 `--force --reason` 收尾（会记录 forced 与被跳过的 blockers）；
 4. 不要用 `rm` 或手改 JSON 清理——所有状态变化走脚本，保留审计。
 
-v1.2 回归：`Ran 244 tests / OK`（exit 0）；`session-guard`/完成门/完成后只读的端到端 smoke 见
+v1.2 回归（时点）：`Ran 244 tests / OK`（exit 0）；`session-guard`/完成门/完成后只读的端到端 smoke 见
 `.research/notes/incident-2026-11-01-early-exit.md` 与本报告 §7.3。
 
 ## 8. v1.3：先入后出（首个入群者最后退出）
@@ -186,7 +186,7 @@ v1.2 回归：`Ran 244 tests / OK`（exit 0）；`session-guard`/完成门/完�
   1h 后 owner exit 0；peer `status=left` 后 exit 0；owner `--force` exit 0 且 notice 记录强制；
   非 completed 项目 owner（含 --force）仍 exit 5；`status.first_entrant`；改写 `owner` 不影响
   `first_entrant`；`enter` 两分支字段；版本 1.3.0。
-- 全量：`Ran 244 tests / OK`（exit 0，约 6 分钟）。
+- 全量（v1.3 时点）：`Ran 244 tests / OK`（exit 0，约 6 分钟）。
 
 ### 8.4 权衡
 
@@ -194,3 +194,45 @@ v1.2 回归：`Ran 244 tests / OK`（exit 0）；`session-guard`/完成门/完�
   急用时 `--force` 并写进报告。
 - 不追求物理阻止客户端结束（那由客户端决定）；目标是把「提前退出」变成**可检测、被拒绝、需留痕**的操作，
   并用「完成后只读 + 完成门」保证其他客户端不会在 owner 收口后继续干活。
+
+## 9. v1.4：人工审批门单点化（一次一问 + 合并审批）
+
+### 9.1 现象
+
+项目 `P-goal-7666591eb6cf`（P003 视频）中，`T-007`（人工检查门）与 `T-008`（Spreado 发布审批）
+都是 `needs_approval`。用户同时收到两路提问：ZCode CLI 问「P003 人工检查是否通过、可以发布到抖音?」，
+DSH Web 问「视频已完成并通过独立质检（P0=0）。是否批准用 Spreado 发布到抖音?」；WorkBuddy 也在
+`T-007` 上报「已呈递用户」。用户感知：两个客户端在重复处理同一件事。
+
+### 9.2 根因
+
+| # | 根因 | 后果 |
+|---|---|---|
+| A1 | `needs_approval` 只是任务状态，没有「谁在问、问哪些任务、用户答过没」的共享记录 | 每个客户端各自开用户对话，用户被重复询问 |
+| A2 | 没有项目级单点约束 | `T-007` 与 `T-008` 两个待批任务可同时被不同客户端抛给用户 |
+| A3 | 不能合并审批 | 同一条发布链路的「人工检查 + 发布」被拆成两次用户确认 |
+| A4 | 答复没有幂等/审计 | 重复答复、跨客户端代答无记录可查 |
+
+### 9.3 实现（`scripts/approval.py` + `schemas/approval.schema.json`）
+
+| 能力 | 行为 |
+|---|---|
+| `ask` | 项目锁内扫描 `approvals/*.json`：同一任务已 asked → 幂等返回（`deduplicated=true`）；别的任务 asked → `APPROVAL_PENDING`(exit 3) 并给 holder；`--also T-008` 合并同链路任务；任务非 needs_approval → `APPROVAL_NOT_PENDING`(exit 2) |
+| `answer` | 幂等落盘用户答复：approve 给 tasks 每个任务写 `approval.approved_by/approved_at` 并推进 `ready`，reject 置 `cancelled`；发 `task.approved`/`task.rejected`；重复答复 → `APPROVAL_ALREADY_ANSWERED`；非 requester 必须 `--relay`（跨客户端代答留痕） |
+| `cancel` | requester 撤回问题 → `cancelled`，释放单点 |
+| 可见性 | `enter` 返回 `approvals.active/pending`；`session-guard` 返回 `pending_approvals` + 「等 X 答复，不要重复问」；`status` 每项目 `pending_approvals` |
+| 兼容 | `validate_task transition --to ready --approve --approved-by` 旧路径保留；任务存在未答复 asked 时被 `APPROVAL_PENDING` 拦住 |
+
+### 9.4 纪律（写入 SKILL §0.5 与 `protocols/approval.md`）
+
+1. 问用户前必须 `ask`；`APPROVAL_PENDING` 就等待，不重复提问。
+2. 同一项目同一时刻只有一个待答问题；同链路多个待批任务用 `--also` 合并。
+3. 用户答复只由 requester 落盘；跨客户端答复用 `--relay` 如实记录。
+4. 批准只推进到 `ready`，不替代实现、验收与高风险独立验证。
+
+### 9.5 验证
+
+- `tests/test_approval.py`（新增）：ask 幂等、跨任务 `APPROVAL_PENDING`、非 needs_approval 拒绝、
+  `--also` 合并、answer 批量 approve/重复答复/非 owner 无 `--relay` 拒绝、`--relay` 放行、reject→cancelled、
+  cancel 后可重新 ask、TTL 过期可重问、enter/session-guard/status/doctor 字段、旧 transition 兼容。
+- 全量：`Ran 265 tests / OK`（exit 0，约 6 分钟；v1.3 时点基线 244）。

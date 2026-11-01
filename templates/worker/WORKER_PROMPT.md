@@ -75,6 +75,8 @@ python scripts/validate_delivery.py submit --project {{PROJECT_ID}} --task <T> -
 - 只认领自己的任务；不碰别人的 claim。
 - 真实产物 + 验证证据；没有验证不得说完成。
 - 不验证自己的任务（高风险必须别的 Agent 验证）。
+- **问用户之前先过审批门**：`approval.py ask`（同链路多个待批任务用 `--also` 合并）；返回
+  `APPROVAL_PENDING` 就等待，**不要重复问用户**；用户答复后由 requester `approval.py answer` 落盘。
 - 会话结束前：未完成/有风险就 `publish_event.py handoff`，只释放自己未提交的任务。
 - 不把临时状态写进 OpenViking。
 

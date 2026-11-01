@@ -92,9 +92,11 @@ python scripts/validate_delivery.py submit --project {{PROJECT_ID}} --task <T> \
 1. 只认领自己的任务；不要动其他 Agent 的 claim。
 2. 每个任务都必须有真实产物 + 验证证据；没有验证不得声称完成。
 3. 不自己验证自己的任务（高风险任务必须由别的 Agent 验证；低风险可用 `--allow-self-verify` 但要在报告里标注）。
-4. 会话结束前：`publish_event.py handoff`（未完成/有风险时）+ `claim_task.py release`（只释放自己还没提交的任务）。
-5. 不猜项目/路径：项目、home、skill 根目录都以上表为准。
-6. 不把临时状态写进 OpenViking；只沉淀经验证的经验。
+4. **问用户前先 `approval.py ask`**（`--also` 合并同链路待批任务）；`APPROVAL_PENDING` 就等待，
+   不要重复问；答复由 requester `approval.py answer` 落盘。
+5. 会话结束前：`publish_event.py handoff`（未完成/有风险时）+ `claim_task.py release`（只释放自己还没提交的任务）。
+6. 不猜项目/路径：项目、home、skill 根目录都以上表为准。
+7. 不把临时状态写进 OpenViking；只沉淀经验证的经验。
 
 ## 最终报告（回给协调者）
 

@@ -1036,6 +1036,14 @@ def _enter_idle_seconds(pdir):
     return max(0, int(round(delta)))
 
 
+def _approval_nudge_text(active):
+    """v1.4: the one-sentence reminder appended to ``nudge.text`` for a pending ask."""
+    return ("已有待用户答复的审批 %s（由 %s 提问，tasks %s）：不要重复问用户，"
+            "等它收集答复；用户答复后由 requester 运行 approval.py answer 记录"
+            % (active.get("approval_id"), active.get("requester_agent"),
+               "、".join(active.get("tasks") or [])))
+
+
 def _enter_completed(home, pdir, project_id, agent, ctx, goal_key,
                      matched_by, matched_project_id, goal_similarity,
                      client_capacity, requested_task, strategy, seed, top_k,
@@ -1049,12 +1057,22 @@ def _enter_completed(home, pdir, project_id, agent, ctx, goal_key,
     project = lib.load_project(home, project_id)
     completion = lib.completion_blockers(project, pdir)
     deadline = lib.deadline_state(project)
+    # v1.4 approval gate: even a completed project reports the shared question
+    # state, so an entering client never asks the user a duplicate question.
+    approvals_state = lib.approval_state(pdir)
+    approvals = {
+        "active": approvals_state["active"],
+        "pending": [{"task_id": row["task_id"], "status": row["status"]}
+                    for row in approvals_state["pending"]],
+    }
     nudge = {
         "kind": "completed",
         "text": "项目已完成：不要创建/认领任务，结束并报告；需继续请用户显式 "
                 "update --status active",
         "since_seconds": _enter_idle_seconds(pdir),
     }
+    if approvals["active"] is not None:
+        nudge["text"] += "\n" + _approval_nudge_text(approvals["active"])
     data = {
         "action": "completed",
         "home": str(home),
@@ -1091,6 +1109,7 @@ def _enter_completed(home, pdir, project_id, agent, ctx, goal_key,
         "completion": completion,
         "stalled": False,
         "orphaned_claims": lib.orphaned_claims(pdir),
+        "approvals": approvals,
         "nudge": nudge,
     }
     lines = [
@@ -1542,12 +1561,27 @@ def cmd_enter(args, ctx):
         open_task_count=sum(1 for task in tasks
                             if task.get("status") not in lib.TERMINAL_TASK_STATUSES))
     orphaned = lib.orphaned_claims(pdir)
+    # v1.4 approval gate: expose active/pending so an entering client never asks
+    # the user a question another client is already asking.
+    approvals_state = lib.approval_state(pdir)
+    approvals = {
+        "active": approvals_state["active"],
+        "pending": [{"task_id": row["task_id"], "status": row["status"]}
+                    for row in approvals_state["pending"]],
+    }
     nudge = None
     if wait_status == "timeout":
         # A19: no claimable work and the board is quiet -> nudge the worker with
         # the copy for the current deadline tier (idle / delivery / final).
         nudge = lib.deadline_nudge(project)
         nudge["since_seconds"] = _enter_idle_seconds(pdir)
+    if approvals["active"] is not None:
+        approval_note = _approval_nudge_text(approvals["active"])
+        if nudge is None:
+            nudge = {"kind": "approval", "text": approval_note,
+                     "since_seconds": _enter_idle_seconds(pdir)}
+        else:
+            nudge["text"] = nudge["text"] + "\n" + approval_note
     data = {
         "action": action,
         "home": str(home),
@@ -1583,6 +1617,7 @@ def cmd_enter(args, ctx):
         "completion": completion,
         "stalled": stalled,
         "orphaned_claims": orphaned,
+        "approvals": approvals,
     }
     if nudge is not None:
         data["nudge"] = nudge

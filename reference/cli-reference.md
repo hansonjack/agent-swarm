@@ -41,6 +41,17 @@ v1.2 项目级错误（任何写命令都可能返回）：
 
 `release`、`handoff`、只读命令（`status`/`show`/`list`/`board read` 等）不受 completed 限制。
 
+v1.4 审批门错误（`approval.py`，exit 码见括号）：
+
+| 错误码 | 退出码 | 含义 / 动作 |
+|---|---|---|
+| `APPROVAL_PENDING` | 3 | 项目已有待用户答复的审批（或该任务在等答复）：**不要重复问用户**，等 holder 答复/过期 |
+| `APPROVAL_ALREADY_ANSWERED` | 3 | 用户已答复过：读 `decision` 继续，不要重复追问 |
+| `APPROVAL_NOT_OWNER` | 3 | 你不是提问者：让 requester 落盘；或 `--relay` 如实声明用户在别的客户端答复 |
+| `APPROVAL_EXPIRED` | 3 | 审批提问已过 TTL：不要硬答，重新 `ask` 后再请用户确认 |
+| `APPROVAL_NOT_FOUND` | 4 | 该任务没有审批记录：先 `approval.py ask` 再问用户 |
+| `APPROVAL_NOT_PENDING` | 2 | 任务不在 `needs_approval`：不要为它提问 |
+
 ---
 
 ## 1. `init_swarm.py`
@@ -59,7 +70,7 @@ python scripts/init_swarm.py check --json
 
 | 子命令 | 关键参数 | 作用 |
 |---|---|---|
-| `enter` | `--goal-file`/`--goal-text`/`--goal-stdin`，`--agent` `--client` `--session`，`--capabilities`，`--max-concurrency`（省略时保留已有值），`--role coordinator\|worker`，`--parent-agent A-...`，`--task T-###`，`--claim`，`--lease`，`--follow SECONDS`，`--poll-interval N`，`--pick score\|random\|explore`，`--top-k N`，`--jitter-ms N`，`--seed N`，`--wait-plan` | **一键入场（主入口）**：目标文本 → 确定性 `goal_key`/`project_id`，创建或加入同一项目、登记 Agent；`needs_plan`/`candidates`/`peers`/`board`/`client_capacity`；v1.1 起返回 `deadline`（§6 三档）与 `wait_status=timeout` 时的 `nudge`；v1.2 起返回 `project_status`、`completion{ready,blockers}`、`stalled`、`orphaned_claims`；v1.3 起返回 `first_entrant`、`is_first_entrant`（先入后出）；项目 `completed` 时短路返回 `action=completed`、`wait_status=project_completed`、`nudge.kind=completed`（不 claim/不规划）；`--role worker` 登记子 Agent 且永不规划；`--task` 指定认领；`--follow` 等活；`--pick random` 加权随机领取 |
+| `enter` | `--goal-file`/`--goal-text`/`--goal-stdin`，`--agent` `--client` `--session`，`--capabilities`，`--max-concurrency`（省略时保留已有值），`--role coordinator\|worker`，`--parent-agent A-...`，`--task T-###`，`--claim`，`--lease`，`--follow SECONDS`，`--poll-interval N`，`--pick score\|random\|explore`，`--top-k N`，`--jitter-ms N`，`--seed N`，`--wait-plan` | **一键入场（主入口）**：目标文本 → 确定性 `goal_key`/`project_id`，创建或加入同一项目、登记 Agent；`needs_plan`/`candidates`/`peers`/`board`/`client_capacity`；v1.1 起返回 `deadline`（§6 三档）与 `wait_status=timeout` 时的 `nudge`；v1.2 起返回 `project_status`、`completion{ready,blockers}`、`stalled`、`orphaned_claims`；v1.3 起返回 `first_entrant`、`is_first_entrant`（先入后出）；v1.4 起返回 `approvals{active,pending}`；项目 `completed` 时短路返回 `action=completed`、`wait_status=project_completed`、`nudge.kind=completed`（不 claim/不规划）；`--role worker` 登记子 Agent 且永不规划；`--task` 指定认领；`--follow` 等活；`--pick random` 加权随机领取 |
 | `search` | `--goal-text` 或 `--goal-file`，`--limit` | 高级：按目标匹配已有项目，返回候选+分数 |
 | `create` | `--name`，`--goal-file`/`--goal-statement`，`--slug`，`--deliverables`，`--acceptance`，`--force-new`，`--phase` | 高级：显式创建项目（并发同名/同目标 → `reused`） |
 | `update` | `--status` `--phase` `--plan-version` `--goal-file` `--deadline ISO` `--expect-version` `--reason` `--force` | CAS 更新项目状态/阶段/计划版本/截止期/完整 goal 对象；发 `project.updated`（阶段变化另发 `project.phase_changed`，完成发 `project.completed`）；`--deadline` 非 UTC ISO8601 → `DEADLINE_INVALID`（退出 2）；**`--status completed` 先过完成门**（未完成任务/活认领/待验交付 → `PROJECT_NOT_COMPLETE` 退出 2），`--force --reason` 显式覆盖（事件记 forced）；`--status active` 可重开已完成的只读项目 |
@@ -247,11 +258,11 @@ python scripts/score_tasks.py pheromone add --project P-swarm-3f9a2c --kind succ
 | `home` | 打印解析后的 home 与是否存在 |
 | `init` | 等价 `init_swarm.py init` |
 | `verify-share` | `--concurrency N`：跨机器共享盘自检（跨进程验证 `mkdir`/`O_EXCL`/`os.replace`/追加/延迟），返回调参建议；失败退出 2 |
-| `doctor` | Python 版本、home、可写性、schema、模板、脚本导入自检（失败退出 2） |
+| `doctor` | Python 版本、home、可写性、schema（12 份）、模板、脚本导入自检（失败退出 2） |
 | `agents` | `--project P`：列 Agent（role/parent_agent/stale/current_tasks）与每客户端容量（capacity/active/slots_free），只读 |
-| `status` | 任务状态统计、过期租约、阻塞、活认领、最近事件，以及 `deadline`（§6 三档）；v1.2 起每项目增加 `completion{ready,blockers,categories,counts}`、`stalled`、`orphaned_claims`，顶层增加 `stalled_projects`、`completion_ready_projects`；v1.3 起每项目增加 `first_entrant`（首个入群者 `created_by`） |
+| `status` | 任务状态统计、过期租约、阻塞、活认领、最近事件，以及 `deadline`（§6 三档）；v1.2 起每项目增加 `completion{ready,blockers,categories,counts}`、`stalled`、`orphaned_claims`，顶层增加 `stalled_projects`、`completion_ready_projects`；v1.3 起每项目增加 `first_entrant`；v1.4 起每项目增加 `pending_approvals` 摘要 |
 | `deadline` | `--project P`（只读）或 `--set ISO8601-UTC` / `--clear`：读写 `PROJECT.json.policy.deadline_at`（CAS + `project.updated` 事件），返回 `deadline_state`。阈值：`final` 剩余 ≤300s、`delivery` 剩余 ≤2700s（长任务）；总时长 ≤2700s 的短任务 final/delivery 同为 300s，实际只有 normal→final |
-| `session-guard` | `--project P --agent A [--assert] [--force]`：会话结束硬门。返回 `may_end`（仅项目 completed/archived 为 true）、`first_entrant`、`is_first_entrant`、`active_peers`、`my_live_claims`、`open_tasks`、`ready_tasks`、`pending_verification`、`takeover_ready`、`orphaned_claims`、`completion`、`next_actions`、`notice`；v1.3 先入后出：owner 在还有 `active_peers` 时 `may_end` 为 false，`--force` 仅解除该等待（不写盘，notice 记录强制）；`--assert` 且 may_end=false → 退出 5 `SESSION_NOT_SAFE` |
+| `session-guard` | `--project P --agent A [--assert] [--force]`：会话结束硬门。返回 `may_end`（仅项目 completed/archived 为 true）、`first_entrant`、`is_first_entrant`、`active_peers`、`pending_approvals`、`my_live_claims`、`open_tasks`、`ready_tasks`、`pending_verification`、`takeover_ready`、`orphaned_claims`、`completion`、`next_actions`、`notice`；v1.3 先入后出：owner 在还有 `active_peers` 时 `may_end` 为 false，`--force` 仅解除该等待（不写盘，notice 记录强制）；`--assert` 且 may_end=false → 退出 5 `SESSION_NOT_SAFE`；v1.4 起 `next_actions` 会提示「已有待答审批（由 X 提问），不要重复问用户」 |
 | `next` | 按 agent 选择最高分可认领任务（仅建议，不认领） |
 | `version` | skill 版本 |
 
@@ -266,7 +277,32 @@ python scripts/swarm.py deadline --project P-swarm-3f9a2c --set 2026-11-01T08:00
 python scripts/swarm.py next --project P-swarm-3f9a2c --agent A-dsh-host01 --json
 ```
 
-## 9. `board.py`（短共享上下文，v1.1 新增）
+## 9. `approval.py`（人工审批门，v1.4 新增）
+
+同一项目同一时刻**只允许一个**待用户答复的问题；问用户前先 `ask`，同链路多个待批任务用 `--also`
+合并成一次提问。数据：`approvals/AP-<主任务>.json`（`schemas/approval.schema.json`）。
+
+| 子命令 | 关键参数 | 作用 |
+|---|---|---|
+| `ask` | `--task T`，`--also T-008,...`，`--summary TEXT`，`--ttl S`（默认 1800），`--agent A` | 原子登记一次审批提问。同一任务已 asked → 幂等返回 `deduplicated=true`；项目已有别的 asked → 退出 3 `APPROVAL_PENDING`；任务不在 needs_approval → 退出 2 `APPROVAL_NOT_PENDING` |
+| `status` | `--project P`，`--task T`（可选） | 只读：全部审批记录 + `active` + `pending` 摘要 |
+| `answer` | `--task T`，`--decision approve\|reject`，`--agent A`，`--by "user:<id>"`，`--note`，`--relay` | 落盘用户答复（幂等；重复 → 退出 3 `APPROVAL_ALREADY_ANSWERED`）。approve 批量写 `approval` 并把 tasks 推进 `ready`，reject 置 `cancelled`；发 `task.approved`/`task.rejected`；非 requester 必须 `--relay` |
+| `cancel` | `--task T`，`--agent A`，`--reason` | requester 撤回提问（→ `cancelled`），释放单点让别的任务提问 |
+
+```bash
+python scripts/approval.py ask --project P --task T-007 --also T-008 \
+  --agent A-zcode-host01 --summary "P003 成片通过独立 QC；批准后 Spreado 发布抖音（含 AI 声明）。是否批准？" --json
+python scripts/approval.py status --project P --json
+python scripts/approval.py answer --project P --task T-007 --decision approve \
+  --agent A-zcode-host01 --by "user:jack" --note "同意发布" --json
+python scripts/approval.py cancel --project P --task T-007 \
+  --agent A-zcode-host01 --reason "用户要求先改片" --json
+```
+
+`validate_task.py transition --to ready --approve --approved-by` 旧路径仍可用；但任务存在未答复
+asked approval 时会被 `APPROVAL_PENDING` 拦住，必须先 `approval.py answer`。
+
+## 10. `board.py`（短共享上下文，v1.1 新增）
 
 类型：`FACT` / `OBSERVED` / `FAIL` / `CLAIM` / `PATCH_SUMMARY`；content 上限 100 字符
 （`PATCH_SUMMARY` 300）；长内容走 `--detail-file`；`read/snapshot` 只重放最近 2000 条，
@@ -294,7 +330,7 @@ python scripts/board.py grep --project P --words "(timeout|lease)&fencing" --typ
 python scripts/board.py unfold --project P --labels N-000123 --json
 ```
 
-## 10. 常见工作流
+## 11. 常见工作流
 
 ```bash
 # 主流程：每个客户端拿到同一段 /agent-swarm 目标文本

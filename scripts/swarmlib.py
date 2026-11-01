@@ -41,6 +41,7 @@ Paths (all return ``pathlib.Path``)
     ``pheromone_path(pdir, signal_id)``, ``agent_path(pdir, agent_id)``,
     ``decision_path(pdir, decision_id)``, ``delivery_path(pdir, delivery_id)``,
     ``handoff_path(pdir, task_id, seq)``, ``artifacts_dir(pdir)``,
+    ``approvals_dir(pdir)``, ``approval_path(pdir, task_id)``,
     ``ensure_project_dirs(pdir) -> list[Path]``.
 
 Time
@@ -166,6 +167,18 @@ Agents and project helpers
     ``claim_is_expired(claim, now=None) -> bool``,
     ``resolve_artifact_path(pdir, rel_path) -> Path`` (rejects escapes).
 
+Human approval gate (v1.4; written by ``scripts/approval.py``)
+    ``approvals_dir(pdir)``, ``approval_path(pdir, task_id)``,
+    ``all_approvals(pdir)``, ``read_approval(pdir, task_id)``,
+    ``approval_is_expired(doc, now=None)``, ``is_approval_active(doc, now=None)``,
+    ``active_approval(pdir, now=None)`` (the project's single pending question),
+    ``approval_for_task(pdir, task_id)``, ``expire_approvals(pdir, now=None)``
+    (lazy ``asked`` -> ``expired``; caller holds the project lock),
+    ``pending_approval_tasks(pdir, now=None)``, ``approval_state(pdir, now=None)``
+    (``{"active", "pending"}``). Constants: ``APPROVAL_STATUSES``,
+    ``APPROVAL_DECISIONS``, ``APPROVAL_TERMINAL_STATUSES``,
+    ``APPROVAL_DEFAULT_TTL_SECONDS=1800``, ``APPROVAL_ID_RE``.
+
 Errors and CLI
     ``SwarmError(code, message, exit_code=2, details=None)``
     ``add_common_args(parser, suppressed=False)``, ``make_parser(prog, desc)``,
@@ -203,7 +216,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.3.0"
+SKILL_VERSION = "1.4.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -226,6 +239,7 @@ TASK_ID_RE = re.compile(r"^T-[0-9]{3,}$")
 DELIVERY_ID_RE = re.compile(r"^DL-[0-9]{3,}$")
 DECISION_ID_RE = re.compile(r"^D-[0-9]{3,}$")
 HANDOFF_ID_RE = re.compile(r"^H-[0-9]{3,}$")
+APPROVAL_ID_RE = re.compile(r"^AP-T-[0-9]{3,}$")
 SIGNAL_ID_RE = re.compile(r"^PH-[0-9]{3,}$")
 EVENT_ID_RE = re.compile(r"^E-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$")
 AGENT_ID_RE = re.compile(r"^A-[a-z0-9][a-z0-9-]{1,59}$")
@@ -247,6 +261,10 @@ CLAIM_STATUSES = ["active", "released", "expired", "taken_over", "completed"]
 CLIENTS = [
     "dsh", "zcode", "workbuddy", "qwen", "claude-code", "codex", "doubao", "other",
 ]
+APPROVAL_STATUSES = ["asked", "approved", "rejected", "cancelled", "expired"]
+APPROVAL_DECISIONS = ["approve", "reject"]
+APPROVAL_TERMINAL_STATUSES = {"approved", "rejected", "cancelled", "expired"}
+APPROVAL_DEFAULT_TTL_SECONDS = 1800
 CAPABILITIES = [
     "research", "design", "implementation", "testing", "integration",
     "verification", "documentation", "operations",
@@ -1170,6 +1188,16 @@ def handoff_path(pdir, task_id, seq):
 
 def artifacts_dir(pdir):
     return pathlib.Path(pdir) / "artifacts"
+
+
+def approvals_dir(pdir):
+    """v1.4: project-level directory of human-approval requests."""
+    return pathlib.Path(pdir) / "approvals"
+
+
+def approval_path(pdir, task_id):
+    """v1.4: ``approvals/<main task_id>.json`` (approval_id is ``AP-<task_id>``)."""
+    return approvals_dir(pdir) / (str(task_id) + ".json")
 
 
 def ensure_project_dirs(pdir):
@@ -2397,6 +2425,167 @@ def resolve_artifact_path(pdir, rel_path):
                          "artifact path escapes the project: %r" % raw,
                          EXIT_USAGE, {"path": raw})
     return target
+
+
+# --------------------------------------------------------------------------- #
+# v1.4 human approval gate (single-point, idempotent, mergeable, auditable)
+# --------------------------------------------------------------------------- #
+# A real run had T-007 and T-008 both in needs_approval and three clients each
+# asked the user "approve publishing?" on their own. needs_approval carried no
+# requester/lease/idempotency semantics, so every client could open its own user
+# conversation. The helpers below make the *question* a shared project resource:
+# one unexpired ``asked`` record per project, several tasks merged into one
+# record, and the answer recorded once (CAS) instead of being guessed.
+
+def _load_approval_docs(pdir):
+    """Tolerant approval loader: a broken record must not break read-only guards."""
+    directory = approvals_dir(pdir)
+    if not directory.is_dir():
+        return []
+    docs = []
+    for path in sorted(directory.glob("*.json")):
+        if not path.is_file():
+            continue
+        try:
+            doc = read_json(path)
+        except SwarmError:
+            continue
+        if isinstance(doc, dict):
+            docs.append(doc)
+    return docs
+
+
+def all_approvals(pdir):
+    """Every approval request under ``approvals/`` (sorted by file name)."""
+    return _load_approval_docs(pdir)
+
+
+def read_approval(pdir, task_id):
+    """The approval request file named after *task_id* (``None`` when absent)."""
+    path = approval_path(pdir, task_id)
+    if not path.is_file():
+        return None
+    return read_json(path)
+
+
+def approval_is_expired(doc, now=None):
+    """True when a record can no longer be used to wait for/answer the user.
+
+    ``expired`` is terminal; an ``asked`` record is expired once ``expires_at``
+    is reached (``<= now``, so ``--ttl 0`` is immediately expired). Unparseable
+    timestamps count as expired (conservative: never block the project forever).
+    """
+    if not isinstance(doc, dict):
+        return True
+    status = doc.get("status")
+    if status == "expired":
+        return True
+    if status != "asked":
+        return False
+    now = now or now_utc()
+    try:
+        return parse_ts(doc.get("expires_at")) <= now
+    except (TypeError, ValueError):
+        return True
+
+
+def is_approval_active(doc, now=None):
+    """True when *doc* is the currently waiting-for-user question."""
+    return (isinstance(doc, dict) and doc.get("status") == "asked"
+            and not approval_is_expired(doc, now))
+
+
+def active_approval(pdir, now=None):
+    """The project's single unexpired ``asked`` approval (or ``None``)."""
+    docs = [doc for doc in _load_approval_docs(pdir)
+            if is_approval_active(doc, now)]
+    if not docs:
+        return None
+    docs.sort(key=lambda doc: (doc.get("asked_at") or "",
+                               doc.get("approval_id") or ""))
+    return docs[0]
+
+
+def approval_for_task(pdir, task_id):
+    """The record whose ``tasks`` cover *task_id* (active first, then the file)."""
+    candidates = [doc for doc in _load_approval_docs(pdir)
+                  if task_id in (doc.get("tasks") or [])]
+    for doc in candidates:
+        if is_approval_active(doc):
+            return doc
+    direct = read_approval(pdir, task_id)
+    if direct is not None:
+        return direct
+    return candidates[0] if candidates else None
+
+
+def expire_approvals(pdir, now=None):
+    """Lazily persist ``asked`` -> ``expired``; returns the expired main task ids.
+
+    The caller MUST hold the project lock. Expiry is materialised on disk so the
+    project's single-question slot is released for an audit-visible reason and
+    an expired record can never be mistaken for a pending question.
+    """
+    now = now or now_utc()
+    expired = []
+    directory = approvals_dir(pdir)
+    if not directory.is_dir():
+        return expired
+    for path in sorted(directory.glob("*.json")):
+        if not path.is_file():
+            continue
+        try:
+            doc = read_json(path)
+        except SwarmError:
+            continue
+        if not isinstance(doc, dict) or doc.get("status") != "asked":
+            continue
+        if not approval_is_expired(doc, now):
+            continue
+        updated = copy.deepcopy(doc)
+        updated["status"] = "expired"
+        try:
+            write_json_versioned(path, updated, doc.get("version"))
+        except SwarmError as exc:
+            if exc.code != "VERSION_CONFLICT":
+                raise
+            continue
+        expired.append(path.stem)
+    return expired
+
+
+def pending_approval_tasks(pdir, now=None):
+    """One row per ``needs_approval`` task, annotated with the active question.
+
+    Rows are ``{task_id, status, approval_id, covered, requester_agent,
+    expires_at}``; ``covered`` is true when the project's active approval covers
+    that task (so asking again would be a duplicate question).
+    """
+    active = active_approval(pdir, now)
+    covered = set(active.get("tasks") or []) if active else set()
+    rows = []
+    for task in all_tasks(pdir):
+        if task.get("status") != "needs_approval":
+            continue
+        task_id = task.get("task_id")
+        is_covered = task_id in covered
+        rows.append({
+            "task_id": task_id,
+            "status": "needs_approval",
+            "approval_id": active.get("approval_id") if is_covered else None,
+            "covered": bool(is_covered),
+            "requester_agent": (active.get("requester_agent")
+                                if is_covered else None),
+            "expires_at": active.get("expires_at") if is_covered else None,
+        })
+    rows.sort(key=lambda row: row.get("task_id") or "")
+    return rows
+
+
+def approval_state(pdir, now=None):
+    """Read-only ``{active, pending}`` snapshot used by enter/status/session-guard."""
+    return {"active": active_approval(pdir, now),
+            "pending": pending_approval_tasks(pdir, now)}
 
 
 # --------------------------------------------------------------------------- #

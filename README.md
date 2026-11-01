@@ -1,4 +1,4 @@
-﻿# agent-swarm
+# agent-swarm
 
 本机开箱即用的自主 Agent 蜂群 skill。让本机上多个客户端（DSH、Claude Code、Codex、Zcode、Qwen、
 WorkBuddy、豆包等）各自的 Agent，在**同一条 `/agent-swarm <目标>`** 输入下自动汇合为一个蜂群：
@@ -32,6 +32,15 @@ v1.2 修复真实运行暴露的「一个客户端提前结束/宣告完成后�
   紧急收口用 `session-guard --force` 并在报告里说明。
 - **停滞可见**：`status`/`enter` 返回 `completion`、`stalled`、`orphaned_claims`，后来者能发现
   「项目没人推进」并接管，而不是永远 heartbeat 空转。
+
+v1.4 修复「两个客户端同时弹出同一个审批问题」：
+
+- **审批门单点化** `scripts/approval.py`：同一项目同一时刻只允许**一个**待用户答复的问题；
+  `ask` 原子登记（重复问会被 `APPROVAL_PENDING` 拦住），`--also T-008` 可把同链路多个待批任务
+  **合并成一次提问**，`answer` 幂等落盘（批准=批量 ready，拒绝=批量 cancelled），
+  用户在别的客户端答复时用 `--relay` 如实记录。
+- **入队友情提示**：`enter` 返回 `approvals.active/pending`，`session-guard` 返回
+  `pending_approvals` 与「等谁答复、不要重复问」的 next_actions。
 
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
@@ -212,7 +221,7 @@ python scripts/swarm.py duplicates --json
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
 python scripts/swarm.py doctor                       # 全绿（11 schemas / 9 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 244 个契约测试（含完成门/会话守卫/board/deadline/证据门/并发/原子写）
+python -m unittest discover -s tests -v              # 265 个契约测试（含完成门/会话守卫/审批门/board/deadline/证据门/并发/原子写）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -247,7 +256,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 11 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告** |
-| `tests/` | 244 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫） |
+| `tests/` | 265 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装

@@ -19,7 +19,7 @@ v1.3 adds an owner condition on top of the v1.2 session guard:
   peers remain; ``--force`` relaxes only that wait (no state is written);
 * ``swarm.py status`` and both ``enter`` branches expose ``first_entrant`` /
   ``is_first_entrant``;
-* ``swarmlib.SKILL_VERSION`` is ``1.3.0``.
+* ``swarmlib.SKILL_VERSION`` is ``1.4.0``.
 
 CLI-level, one temp home per test; nothing touches the real ``~/.agent-swarm``.
 
@@ -317,9 +317,9 @@ class FirstEntrantTestCase(helpers.SwarmTestCase):
         self.assertEqual(completed["first_entrant"], self.FIRST)
         self.assertIs(completed["is_first_entrant"], True)
 
-    def test_version_is_1_3_0(self):
+    def test_version_is_1_4_0(self):
         body = self.assert_ok(self.cli("swarm.py", "version"), "swarm")
-        self.assertEqual(body["data"]["skill_version"], "1.3.0")
+        self.assertEqual(body["data"]["skill_version"], "1.4.0")
 
 
 if __name__ == "__main__":

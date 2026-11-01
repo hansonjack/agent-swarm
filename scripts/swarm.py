@@ -54,6 +54,7 @@ sys.exit(9)
 SCHEMA_NAMES = [
     "project", "task", "event", "claim", "delivery",
     "agent", "handoff", "decision", "pheromone", "config", "note",
+    "approval",
 ]
 TEMPLATE_FILES = [
     "project/GOAL.md", "project/PLAN.md", "project/README.md",
@@ -65,7 +66,7 @@ TEMPLATE_FILES = [
 SCRIPT_MODULES = [
     "swarmlib", "init_swarm", "discover_project", "validate_task",
     "claim_task", "publish_event", "validate_delivery", "score_tasks",
-    "board",
+    "board", "approval",
 ]
 
 
@@ -494,6 +495,8 @@ def cmd_status(args, ctx):
         stalled = lib.project_is_stalled(
             project, pdir, config, open_task_count=summary["open_tasks"])
         orphaned = lib.orphaned_claims(pdir)
+        # v1.4: pending human approvals are project-level, not per-task state.
+        pending_approvals = lib.approval_state(pdir)["pending"]
         rows.append({
             "project_id": project.get("project_id"),
             "name": project.get("name"),
@@ -515,6 +518,8 @@ def cmd_status(args, ctx):
             "completion": completion,
             "stalled": stalled,
             "orphaned_claims": orphaned,
+            # v1.4: approval gate summary (one question per project).
+            "pending_approvals": pending_approvals,
         })
     data = {
         "projects": rows,
@@ -542,6 +547,14 @@ def cmd_status(args, ctx):
             lines.append("  orphaned claims: %s"
                          % ", ".join(item["task_id"]
                                      for item in row["orphaned_claims"]))
+        if row["pending_approvals"]:
+            lines.append("  pending approvals: %s"
+                         % ", ".join(
+                             "%s%s" % (item["task_id"],
+                                       "(%s)" % item["approval_id"]
+                                       if item["approval_id"]
+                                       else "(ask needed)")
+                             for item in row["pending_approvals"]))
         if row["status"] == "active" and row["completion"]["ready"]:
             lines.append("  completion ready: close with update --status completed")
         deadline = row["deadline"]
@@ -734,6 +747,24 @@ def cmd_session_guard(args, ctx):
         if doc.get("status") == "submitted"]
     pending_verification.sort(key=lambda item: item.get("delivery_id") or "")
     takeover_ready = [row["task_id"] for row in orphaned if row.get("task_id")]
+    # v1.4 approval gate: one shared user question per project. The rows below
+    # tell every client who is asking, so nobody asks the user again.
+    approval_state = lib.approval_state(pdir, now)
+    active_approval = approval_state["active"]
+    pending_approvals = []
+    if active_approval is not None:
+        pending_approvals.append({
+            "kind": "active",
+            "approval_id": active_approval.get("approval_id"),
+            "tasks": list(active_approval.get("tasks") or []),
+            "requester_agent": active_approval.get("requester_agent"),
+            "client": active_approval.get("client"),
+            "asked_at": active_approval.get("asked_at"),
+            "expires_at": active_approval.get("expires_at"),
+            "summary": active_approval.get("summary"),
+        })
+    for row in approval_state["pending"]:
+        pending_approvals.append(dict(row, kind="task"))
     # v1.3 先入后出: the first entrant (immutable created_by) leaves last.
     first_entrant = lib.first_entrant(project)
     is_first = lib.is_first_entrant(project, agent)
@@ -780,6 +811,34 @@ def cmd_session_guard(args, ctx):
         else:
             next_actions.append("项目无开放任务：完成门已就绪，执行 "
                                 "update --status completed 收尾")
+    # v1.4 approval gate: one shared user question per project. Only the
+    # requester talks to the user; everybody else must wait (no duplicate ask).
+    if active_approval is not None:
+        requester = active_approval.get("requester_agent")
+        if agent and requester == agent:
+            next_actions.append(
+                "你是审批 %s 的提问者（tasks %s，expires %s）：向用户要答复后运行 "
+                "approval.py answer --task %s --decision approve|reject --by "
+                "\"user:<id>\"（用户在其他客户端答复时加 --relay）"
+                % (active_approval.get("approval_id"),
+                   "、".join(active_approval.get("tasks") or []),
+                   active_approval.get("expires_at"),
+                   (active_approval.get("tasks") or ["<task>"])[0]))
+        else:
+            next_actions.append(
+                "审批 %s 已由 %s 在问用户（tasks %s，expires %s）：等它收集用户答复，"
+                "不要重复问用户"
+                % (active_approval.get("approval_id"), requester,
+                   "、".join(active_approval.get("tasks") or []),
+                   active_approval.get("expires_at")))
+    elif approval_state["pending"]:
+        pending_ids = [row["task_id"] for row in approval_state["pending"]
+                       if row.get("task_id")]
+        next_actions.append(
+            "有 %d 个 needs_approval 任务（%s）但没有待答复审批：先运行 "
+            "approval.py ask --task %s [--also T-xxx,...]（同项目只允许一个待答问题；"
+            "同链路的多个审批用 --also 合并）再问用户"
+            % (len(pending_ids), "、".join(pending_ids), pending_ids[0]))
     if owner_blocked:
         next_actions.append(
             "你是首个入群者（owner），必须最后退出：等以下客户端退出/静默后再结束："
@@ -828,6 +887,9 @@ def cmd_session_guard(args, ctx):
         "takeover_ready": takeover_ready,
         "orphaned_claims": orphaned,
         "completion": completion,
+        # v1.4: the project's single unanswered user question + every
+        # needs_approval task (who is asking, until when, what is covered).
+        "pending_approvals": pending_approvals,
         "next_actions": next_actions,
         "notice": notice,
     }

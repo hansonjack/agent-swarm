@@ -13,6 +13,7 @@ description: >
   v1.2 内置：项目完成门（PROJECT_NOT_COMPLETE）、完成后只读（PROJECT_COMPLETED）、
   会话结束硬门（swarm.py session-guard）、stalled/orphaned 检测。
   v1.3 内置「先入后出」：项目 created_by（首个入群者）必须最后退出，其他 Agent 退出后才允许收口。
+  v1.4 内置「审批门单点化」：approval.py 一次一问 + 可合并审批，任何 Agent 问用户前必须先登记。
   OpenViking 作为每台机器本地的经验记忆（可选）。
   不要用普通待办清单式项目管理替代它——那不会让多个 Agent 形成可验证的蜂群。
 license: Apache-2.0
@@ -74,6 +75,7 @@ python scripts/discover_project.py enter \
 | `takeover_ready` 非空 | 有租约过期的任务 | 读交接记录后按 `recovery.md` 决定是否 `claim --takeover`（不要自动抢） |
 | `stalled: true` / `orphaned_claims` 非空 | 项目有未完成工作但没有活跃 Agent | 你是协调者时**必须恢复**：接管过期认领或 `release`，不要空转等待 |
 | `action: completed` / `wait_status: project_completed` | 项目已完成（或已归档） | **不要建任务/认领/提交**；结束会话并报告（重开需用户显式 `update --status active`） |
+| `approvals.active` 非空 | 已有待用户答复的审批 | **不要重复问用户**；等 holder 答复/过期，或你是 holder 时用 `approval.py answer` 落盘（§0.5） |
 | 有可领任务 + 支持子 Agent | 该扇出了 | 按 §3 派生 worker，不要自己一个人串行做 |
 
 规划者入场后还要：建任务（`validate_task.py create --dedup-mode strict --ready`；依赖未完成的
@@ -154,6 +156,27 @@ python scripts/swarm.py session-guard --project <P> --agent <A> --assert --json
   作为「为什么可以结束」的证据。
 - 入群顺序即退出顺序：`enter` 会返回 `first_entrant` / `is_first_entrant`；你是第一个入群者时，
   默认承担协调者/收尾者职责（§3 的 1 协调者 + M worker 也以你为中心）。
+
+### 0.5 人工审批门（v1.4：一次一问 + 可合并）
+
+`needs_approval` 任务和高风险动作，**问用户之前必须先过单点审批门**：
+
+```bash
+# 先登记（同链路多个待批任务用 --also 合并成一次提问）
+python scripts/approval.py ask --project <P> --task T-007 --also T-008 --agent <A> \
+  --summary "P003 成片完成并通过独立 QC；批准后按文档用 Spreado 发布到抖音（含 AI 声明）。是否批准？" \
+  --ttl 1800 --json
+# 有其它待答问题 -> APPROVAL_PENDING：闭嘴等待，不要再问用户
+python scripts/approval.py status --project <P> --json
+# 用户答复后记录（批准=批量 ready，拒绝=批量 cancelled；重复答复会报 APPROVAL_ALREADY_ANSWERED）
+python scripts/approval.py answer --project <P> --task T-007 --decision approve \
+  --agent <A> --by "user:jack" --note "同意发布" --json
+```
+
+硬规则：① 同一项目同一时刻只允许**一个**待用户答复的问题；② 先 `ask` 再问，`APPROVAL_PENDING`
+就等待，不重复提问；③ 用户答复只由 requester 落盘，用户在别的客户端答复用 `--relay` 如实记录，
+不许替用户猜；④ 批准只把任务推进到 `ready`，不替代实现/验证；⑤ 用户不答/要改方向用
+`approval.py cancel` 释放单点。详见 `protocols/approval.md`。
 
 ## 1. 为什么"同样的输入"能自动汇合
 
@@ -275,6 +298,7 @@ delivery 与 final 同为 300s、final 优先，因此**短任务实际只经历
 | 8 重分配与恢复 | 租约、心跳、幂等、接管、fencing | `protocols/recovery.md` |
 | 9 完成与沉淀 | 验收→交付索引→经验沉淀 | `protocols/memory.md` |
 | — | 短共享上下文（note/read/snapshot/grep/unfold） | `protocols/shared-context.md` |
+| — | 人工审批门（一次一问/合并审批/答复落盘） | `protocols/approval.md` |
 | — | 信息素 / 扇出 / OpenViking | `protocols/pheromone-and-exploration.md`、`worker-fanout.md`、`openviking-swarm.md` |
 
 去重 `0.6×文本相似 + 0.4×outputs Jaccard`（strict/warn/off）；评分
@@ -293,6 +317,7 @@ discovery 70% / design 50% / implementation 25% / integration 15%。细节以协
 | 完成后项目只读 | 继续在 completed 项目里建任务/认领/提交 | `PROJECT_COMPLETED`：先 `update --status active` 显式重开（用户确认） |
 | 不许带着活认领结束会话 | 任务卡在 in_progress、其他客户端永远等 | 结束前 `swarm.py session-guard --assert` 通过；否则 submit 或 handoff+release |
 | 先入后出 | 首个入群者先退出、留下还在跑的 peer | owner 必须等 `active_peers` 退出/静默后再收口；紧急才 `session-guard --force` 并报告 |
+| 审批一次一问 | 多个客户端各自弹「是否批准」 | 问用户前先 `approval.py ask`（可 `--also` 合并）；`APPROVAL_PENDING` 就等待，不重复问 |
 | 交付证据必须具体可查 | `TBD`/`未验证`/`应该可以` 糊过去 | `EVIDENCE_INVALID`：改路径/行锚/sha256/exit code/测试命令 |
 | 产物真实可校验 | 只写总结 | `artifacts/` + sha256 + 测试输出 |
 | 事件只追加 | 编辑 events/*.jsonl | `publish_event.py emit` |
@@ -318,13 +343,19 @@ discovery 70% / design 50% / implementation 25% / integration 15%。细节以协
 | `PROJECT_NOT_COMPLETE` | 项目还有未完成工作：按 `blockers` 收尾；只有用户明确要求才 `--force` |
 | `PROJECT_COMPLETED` | 项目已完成只读：结束并报告；重开需用户确认后 `update --status active` |
 | `SESSION_NOT_SAFE` | `may_end=false`：按 `next_actions` 继续，不要结束会话 |
+| `APPROVAL_PENDING` | 已有待用户答复的审批（或该任务在等答复）：不要重复问用户，等 holder 答复/过期 |
+| `APPROVAL_ALREADY_ANSWERED` | 用户已经答复过：读记录按 decision 继续，不要重复追问 |
+| `APPROVAL_NOT_OWNER` | 你不是提问者：让 requester 落盘，或用 `--relay` 如实声明用户在别的客户端答复 |
+| `APPROVAL_NOT_PENDING` / `APPROVAL_NOT_FOUND` | 任务不在可审批状态/没有审批记录：不要为它提问，先 `ask` 或检查任务 |
+| `APPROVAL_EXPIRED` | 提问已过 TTL：重新 `ask` 后再请用户确认 |
 | `LOCK_TIMEOUT` | 退避重试一次；持续失败报告阻塞 |
 
 ## 9. 安全、预算与完成判定
 
 遵守客户端与项目权限，不绕过平台限制、不访问未授权数据。发布/付款/改价/退款/删关键数据/部署
-必须 `needs_approval` 并由用户批准。到预算或截止期按 §6 降级，整理成果与剩余问题。凭据不进
-共享盘；发现明文密钥落盘要主动提醒。
+必须 `needs_approval`，并且必须经 `approval.py`（§0.5）单点向用户确认——**同一项目同一时刻只问一次**，
+批准只把任务推进到 `ready`，不替代实现/验证。到预算或截止期按 §6 降级，整理成果与剩余问题。
+凭据不进共享盘；发现明文密钥落盘要主动提醒。
 
 项目完成 = 用户目标验收条件全部满足 + 关键交付物存在且验证 + 无未解决关键阻塞 +
 风险/限制/未完成项已披露 + 交付索引与运行说明已生成（不是"所有任务都标完成"）：

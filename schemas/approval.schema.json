@@ -1,0 +1,190 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "agent-swarm Human Approval Request",
+  "description": "One project-level 'ask the user' record under approvals/<main_task_id>.json (approval_id = AP-<main_task_id>). v1.4 makes asking the user single-point, idempotent, mergeable and auditable: only one asked record may be unexpired per project, a record may cover several tasks (merged question), and the answer is recorded here instead of being guessed by each client. additionalProperties are rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "approval_id",
+    "project_id",
+    "tasks",
+    "requester_agent",
+    "client",
+    "asked_at",
+    "expires_at",
+    "status",
+    "summary",
+    "decision",
+    "answered_by",
+    "answered_by_agent",
+    "answered_at",
+    "note",
+    "schema_version",
+    "version"
+  ],
+  "properties": {
+    "approval_id": {
+      "$ref": "#/definitions/approval_id"
+    },
+    "project_id": {
+      "$ref": "#/definitions/project_id"
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/definitions/task_id"
+      },
+      "description": "Tasks this one question covers; the main task is first. All tasks must have been needs_approval when asked."
+    },
+    "requester_agent": {
+      "$ref": "#/definitions/agent_id"
+    },
+    "client": {
+      "$ref": "#/definitions/client"
+    },
+    "asked_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "expires_at": {
+      "$ref": "#/definitions/timestamp"
+    },
+    "status": {
+      "$ref": "#/definitions/status"
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000,
+      "description": "The question shown to the user: what to look at, what approval does, what rejection means."
+    },
+    "decision": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/decision"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "User decision; null while the question is unanswered."
+    },
+    "answered_by": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Human identity, e.g. \"user:jack\"; null until answered."
+    },
+    "answered_by_agent": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/agent_id"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Agent that recorded the answer (the requester, or another agent answering with --relay)."
+    },
+    "answered_at": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Timestamp the answer was recorded; null until answered."
+    },
+    "note": {
+      "oneOf": [
+        {
+          "type": "string",
+          "maxLength": 2000
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Answer note / cancellation reason; null when absent."
+    },
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "CAS version, incremented on every write."
+    }
+  },
+  "definitions": {
+    "approval_id": {
+      "type": "string",
+      "pattern": "^AP-T-[0-9]{3,}$",
+      "description": "AP-<main task id> (e.g. AP-T-007); the file is approvals/<main task id>.json."
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^P-[a-z0-9][a-z0-9-]{0,39}-[0-9a-f]{6,16}$",
+      "description": "Format P-<slug>-<6..16 hex> (CONTRACT §3; deterministic ids are P-goal-<12hex>)."
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^T-[0-9]{3,}$",
+      "description": "Format T-<3+ digits> (CONTRACT §3)."
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]{1,59}$",
+      "description": "Format A-<client>-<slug> (CONTRACT §3)."
+    },
+    "client": {
+      "type": "string",
+      "enum": [
+        "dsh",
+        "zcode",
+        "workbuddy",
+        "qwen",
+        "claude-code",
+        "codex",
+        "doubao",
+        "other"
+      ],
+      "description": "Client name enum (CONTRACT §4.7)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC RFC3339 with seconds precision (CONTRACT §3)."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "asked",
+        "approved",
+        "rejected",
+        "cancelled",
+        "expired"
+      ],
+      "description": "asked = waiting for the user; approved/rejected = answered; cancelled = requester withdrew before an answer; expired = TTL passed unanswered (re-ask is allowed)."
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "reject"
+      ]
+    }
+  }
+}
