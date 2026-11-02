@@ -64,6 +64,7 @@ v1.8 评审修复（状态机/交付/审批不变量）：
 | `RISK_DOWNGRADE_FORBIDDEN` | 5 | 非终态任务禁止降低 `risk_level` 绕过高危审批：保持原风险或走审批 |
 | `PERMISSION_DENIED` | 5 | 非 claim 持有者修改任务，或用 Agent id 冒充用户答复/审批：改用真实用户或 claim 者 |
 | `APPROVAL_RELAY_UNANCHORED` | 3 | `approval.py answer --relay` 没有 live claim 锚定：记录为未锚定转发并提示，不据此声称用户已确认 |
+| `FILE_BUSY` | 3 | 文件共享冲突重试预算（默认 10s，`AGENT_SWARM_FILE_RETRY_SECONDS`）耗尽：等待后重试，不要把该错误当数据冲突 |
 
 ---
 
@@ -271,7 +272,9 @@ python scripts/score_tasks.py pheromone add --project P-swarm-3f9a2c --kind succ
 |---|---|
 | `home` | 打印解析后的 home 与是否存在 |
 | `init` | 等价 `init_swarm.py init` |
-| `verify-share` | `--concurrency N`：跨机器共享盘自检（跨进程验证 `mkdir`/`O_EXCL`/`os.replace`/追加/延迟），返回调参建议；失败退出 2 |
+| `verify-share` | `--concurrency N`：跨机器共享盘自检（跨进程验证 `mkdir`/`O_EXCL`/`os.replace`/硬链接/追加/延迟），返回调参建议；失败退出 2 |
+| `enter` | 等价 `discover_project.py enter`（一键入场；`--goal-file/--goal-text/--goal-stdin`） |
+| `duplicates` | `[--threshold 0.9]`：检测重复项目组并给 `suggested_canonical`，只读 |
 | `doctor` | Python 版本、home、可写性、schema（12 份）、模板、脚本导入自检（失败退出 2） |
 | `agents` | `--project P`：列 Agent（role/parent_agent/stale/current_tasks）与每客户端容量（capacity/active/slots_free），只读 |
 | `status` | 任务状态统计、过期租约、阻塞、活认领、最近事件，以及 `deadline`（§6 三档）；v1.2 起每项目增加 `completion{ready,blockers,categories,counts}`、`stalled`、`orphaned_claims`，顶层增加 `stalled_projects`、`completion_ready_projects`；v1.3 起每项目增加 `first_entrant`；v1.4 起每项目增加 `pending_approvals` 摘要 |

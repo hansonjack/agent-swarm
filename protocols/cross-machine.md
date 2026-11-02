@@ -75,7 +75,8 @@ python scripts/swarm.py verify-share --home "$AGENT_SWARM_HOME" --concurrency 4 
 ```
 
 - 它在 `<HOME>/.share-check/<uuid>/` 内跑跨进程自测并清理：mkdir 原子竞争、`O_EXCL` 创建竞争、
-  `os.replace` 原子覆盖 + 回读、追加写入可见性与顺序、往返延迟 median/p95、mtime 粒度。
+  `os.replace` 原子覆盖 + 回读、硬链接原子发布（v1.9 起 critical）、追加写入可见性与顺序、
+  往返延迟 median/p95、mtime 粒度。
 - exit 0 才可在该 home 上认领/交付；exit 2 表示至少一个 critical check 失败 → 换挂载/修权限，
   **不要**带着不通过的自检去 `enter --claim`。
 - `init_swarm.py check` 只是单进程快速子集：writable / `O_EXCL` create+delete / `os.replace` /

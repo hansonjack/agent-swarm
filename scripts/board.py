@@ -518,6 +518,12 @@ def _load_detail_payload(args):
     return None
 
 
+def _cleanup_orphan_detail(path):
+    """Remove a detail file whose note JSON was never published (review BD-1)."""
+    _unlink_quiet(path)
+    return not pathlib.Path(path).exists()
+
+
 def _allocate_note(pdir, make_doc, detail_bytes):
     directory = notes_dir(pdir)
     try:
@@ -526,8 +532,9 @@ def _allocate_note(pdir, make_doc, detail_bytes):
         raise lib.SwarmError(
             "INTERNAL", "cannot create notes directory %s: %s" % (directory, exc),
             lib.EXIT_INTERNAL, {"path": str(directory)})
+    floor = 0
     for _attempt in range(32):
-        number = _max_note_number(pdir) + 1
+        number = max(_max_note_number(pdir), floor) + 1
         note_id = "N-%06d" % number
         detail_written = None
         detail_meta = None
@@ -536,6 +543,17 @@ def _allocate_note(pdir, make_doc, detail_bytes):
             try:
                 _create_bytes_exclusive(target, detail_bytes)
             except FileExistsError:
+                # Review BD-1: a crash between "detail file written" and "note
+                # file published" used to leave an orphan detail file that made
+                # every later detail-bearing note retry the same id 32 times and
+                # fail with a permanent INTERNAL. Allocation runs under the
+                # project lock and note_id is one past every existing note, so a
+                # detail file at this id belongs to nobody: remove it and reuse
+                # the id. If it cannot be removed, skip the id (never loop on the
+                # same number) so the board stays writable.
+                if note_path(pdir, note_id).exists() or not _cleanup_orphan_detail(
+                        target):
+                    floor = number
                 continue
             except OSError as exc:
                 raise lib.SwarmError(
@@ -1195,9 +1213,18 @@ def cmd_snapshot(args, ctx):
         board_degraded = bool(cursor_bad or dir_bad or skipped)
         max_seen = max((entry["_n"] for entry in entries), default=0)
         next_cursor = max(cursor_before, max_seen)
-        unread_raw = [entry for entry in entries if entry["_n"] > cursor_before]
-        admitted = replay_entries(unread_raw, now)
-        view, expired_filtered, deduped_away = select_entries(admitted, now, True)
+        # Review BD-2: replay the whole window exactly like ``read`` does, then
+        # keep the unread slice. Replaying only the unread subset lost
+        # cross-cursor state - a PATCH_SUMMARY replacing an already-read note was
+        # presented as brand new (replaced_ids/first_ts wrong) and FAIL
+        # invalidation of a read note was not reflected - so ``snapshot`` and
+        # ``read`` disagreed about the same note. Counters remain scoped to the
+        # unread rows, so the wire format does not change.
+        admitted = replay_entries(entries, now)
+        unread_admitted = [entry for entry in admitted
+                           if entry["_n"] > cursor_before]
+        view, expired_filtered, deduped_away = select_entries(
+            unread_admitted, now, True)
         if view:
             rendered = format_view(view, t0, now)
         else:

@@ -22,6 +22,9 @@ description: >
   （客户端/蜂群/Agent/任务池/归属/进度）与功能闸门评分卡；监控不参与 claim/verify。
   v1.8 按评审修复：goal 身份/路径校验/原子版本写、完成门与交付状态锁内复查、split 继承 risk、
   gate-claim lint 对齐、`--relay` 留痕；监控 schema 迁移/XSS/token 修复。
+  v1.9 完成评审剩余 P2/P3：锁判活/事件索引/board 恢复、goal-file/follow/claim_errors、
+  verify-share 硬链接、交付证据门收紧与自验限制、监控对账/缓存/空数据评估；低中危自验需
+  `--allow-self-verify`，证据门拒绝 TODO/裸 `/`/非零 exit。
   不要用普通待办清单式项目管理替代它——那不会让多个 Agent 形成可验证的蜂群。
 license: Apache-2.0
 ---

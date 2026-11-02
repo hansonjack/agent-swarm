@@ -48,12 +48,14 @@ _EVIDENCE_EXACT_PLACEHOLDERS = (
 
 # Weak prefixes: rejected when the match ends on a non-alphabetic boundary, so
 # "pendingness" is not treated as the placeholder "pending" (Agensh
-# verifier.py:30-44 behaviour).
+# verifier.py:30-44 behaviour). Review F8: "pending review of ...", "TODO/待办"
+# and similar review-shaped non-answers are placeholders too, not evidence.
 _EVIDENCE_WEAK_PREFIXES = (
     "to be verified", "will verify", "not verified", "unverified",
     "should work", "should pass", "should be", "looks right", "looks correct",
     "looks good", "looks fine", "seems to work", "seems fine", "seems correct",
-    "seems right", "obviously", "presumably",
+    "seems right", "obviously", "presumably", "pending", "todo", "tbd", "tba",
+    "待办",
 )
 
 # Weak phrases that fail anywhere in the string (they hedge the evidence).
@@ -62,23 +64,42 @@ _EVIDENCE_WEAK_FRAGMENTS = (
     "looks correct", "looks good", "looks fine", "seems to work", "seems fine",
     "not verified", "unverified", "to be verified", "will verify",
     "未验证", "待验证", "应该可以", "应该没问题", "看起来", "似乎", "理论上",
-    "大概", "估且",
+    "大概", "估且", "姑且", "probably", "感觉没问题", "感觉还行", "待办",
 )
 
-# At least one concrete anchor must be present. Keep this permissive enough for
-# Chinese prose that cites a real artifact ("artifacts/验收.md 复核通过").
+# Review F8: a hedge that explicitly says it was *resolved* ("previously
+# unverified branch, now covered by tests/x.py") is honest evidence, not a hedge.
+_EVIDENCE_RESOLVED_FRAGMENTS = ("unverified", "not verified", "to be verified",
+                                "will verify")
+_EVIDENCE_RESOLVED_BEFORE_RE = re.compile(
+    r"(?:previously|formerly|earlier|was|were|曾经|之前|此前)\s*$",
+    re.IGNORECASE)
+_EVIDENCE_RESOLVED_AFTER_RE = re.compile(
+    r"(?:\bnow\b|\bsince\b|\bnowadays\b|已(?:经|被)?|现已).{0,60}?"
+    r"(?:\bcovered\b|\bverified\b|\bpasses\b|\bpassing\b|\bfixed\b|\bgreen\b"
+    r"|覆盖|验证|通过|修复)",
+    re.IGNORECASE | re.DOTALL)
+
+# At least one concrete anchor must be present. Review F8: a bare "/" is not an
+# anchor on its own, and a failing exit code is not proof of success either.
 _EVIDENCE_ANCHOR_RE = re.compile(
-    r"[\\/]"                                   # path separator
-    r"|#L?\d+"                                 # line anchor
-    r"|::"                                     # symbol anchor
+    r"#L?\d+"                                   # line anchor
+    r"|::"                                      # symbol anchor
     r"|\bsha(?:256)?\s*[:=]\s*[0-9a-fA-F]{8,}"  # hash
-    r"|\bexit(?:_code)?\s*[=:]?\s*\d+"          # exit code
-    r"|\b\d+\s*(?:pass(?:ed)?|tests?|通过)\b"   # "12 passed" / "3 tests"
+    r"|\bexit(?:_code| code)?\s*[=:]?\s*0\b"    # a *successful* exit code only
+    r"|\b\d+\s*(?:pass(?:ed)?|tests?)\b"        # "12 passed" / "3 tests"
+    r"|\d+\s*个?测试(?:通过|全部通过)"            # "3 个测试通过"
     r"|\b[\w.\-/]+\.(?:md|txt|json|jsonl|py|js|ts|html|csv|log|out|png|jpg|"
     r"pdf|yml|yaml|toml|sh|ps1|sql)\b"          # file name with extension
     r"|\b(?:python|pytest|npm|pnpm|node|go|cargo|make|unittest)\b",  # command
     re.IGNORECASE,
 )
+
+# A cited non-zero exit code is a failed run, not evidence of the acceptance.
+_NONZERO_EXIT_RE = re.compile(
+    r"\bexit(?:_code| code)?\s*[=:]?\s*([1-9][0-9]*)\b", re.IGNORECASE)
+_ZERO_EXIT_RE = re.compile(
+    r"\bexit(?:_code| code)?\s*[=:]?\s*0\b", re.IGNORECASE)
 
 
 def _is_placeholder_evidence(text):
@@ -98,6 +119,28 @@ def _is_placeholder_evidence(text):
     return False
 
 
+def _resolved_weakness(lowered, index, fragment):
+    """True when a hedge fragment is explicitly reported as resolved (F8)."""
+    if fragment not in _EVIDENCE_RESOLVED_FRAGMENTS:
+        return False
+    before = lowered[:index]
+    if not _EVIDENCE_RESOLVED_BEFORE_RE.search(before):
+        return False
+    return _EVIDENCE_RESOLVED_AFTER_RE.search(lowered[index + len(fragment):]) is not None
+
+
+def _weak_fragment_problem(lowered):
+    """Return the first hedging fragment in *lowered* that is not resolved."""
+    for fragment in _EVIDENCE_WEAK_FRAGMENTS:
+        index = lowered.find(fragment)
+        if index < 0:
+            continue
+        if _resolved_weakness(lowered, index, fragment):
+            continue
+        return fragment
+    return None
+
+
 def _evidence_problem(entry):
     """Return a human-readable problem string for one acceptance entry."""
     criterion = entry.get("criterion")
@@ -106,16 +149,19 @@ def _evidence_problem(entry):
     if not text:
         return "%s has no evidence (cite a path, test output or hash)" % label
     lowered = text.lower()
-    for fragment in _EVIDENCE_WEAK_FRAGMENTS:
-        if fragment in lowered:
-            return ("%s evidence is hedged (%r): state what was actually "
-                    "verified" % (label, fragment))
+    fragment = _weak_fragment_problem(lowered)
+    if fragment is not None:
+        return ("%s evidence is hedged (%r): state what was actually "
+                "verified" % (label, fragment))
     if _is_placeholder_evidence(text):
         return ("%s evidence is a placeholder (%r): cite a concrete artifact, "
                 "line anchor or test result" % (label, text[:60]))
+    if _NONZERO_EXIT_RE.search(text) and not _ZERO_EXIT_RE.search(text):
+        return ("%s evidence cites a failing exit code (%r): only a successful "
+                "(exit 0) run is proof" % (label, text[:60]))
     if not _EVIDENCE_ANCHOR_RE.search(text):
-        return ("%s evidence has no concrete anchor (%r): add a path, #L line, "
-                "::symbol, sha256, exit code or test command"
+        return ("%s evidence has no concrete anchor (%r): add a path with an "
+                "extension, #L line, ::symbol, sha256, exit 0 or test command"
                 % (label, text[:60]))
     return None
 
@@ -221,12 +267,29 @@ def _compute_checks(pdir, delivery, task):
                             % (label, entry.get("bytes"), size))
     tests = delivery.get("tests") or []
     task_type = (task or {}).get("type")
-    if task_type in TEST_REQUIRED_TYPES:
-        passed = any(int(entry.get("exit_code", 1)) == 0 for entry in tests)
-        if not passed:
+    # F11: a test record is evidence only when the command is reproducible and the
+    # claimed exit code is recorded. A bare "passed": true with no command cannot
+    # be re-run and therefore cannot prove anything.
+    reproducible = []
+    for entry in tests:
+        command = str(entry.get("command") or "").strip()
+        try:
+            exit_code = int(entry.get("exit_code", 1))
+        except (TypeError, ValueError):
+            exit_code = 1
+        if not command:
             checks["tests_passed"] = False
-            problems.append("task type %r requires at least one test with "
-                            "exit_code 0" % task_type)
+            problems.append(
+                "test entry has no command to reproduce: record the command and "
+                "its exit code (or drop the unproven test record)")
+            continue
+        if exit_code == 0:
+            reproducible.append(entry)
+    if task_type in TEST_REQUIRED_TYPES:
+        if not reproducible:
+            checks["tests_passed"] = False
+            problems.append("task type %r requires at least one test with a "
+                            "non-empty command and exit_code 0" % task_type)
     # A recorded test output is evidence only if it exists inside the project;
     # a dangling result_path means the run was never captured.
     for entry in tests:
@@ -542,19 +605,28 @@ def _verification_errors(pdir, project, delivery, task, verifier,
     errors.extend("evidence: %s" % item
                   for item in _evidence_problems(delivery))
     policy = project.get("policy") or {}
-    if (task.get("risk_level") == "high"
-            and policy.get("require_independent_verification_for_high_risk",
-                           True)
-            and verifier == delivery.get("agent_id")
+    risk_level = task.get("risk_level")
+    if risk_level == "high":
+        require_independent = bool(
+            policy.get("require_independent_verification_for_high_risk", True))
+    else:
+        require_independent = bool(policy.get("require_verification", True))
+    # F11: verification is not a rubber stamp. High risk always needs an
+    # independent verifier, and low/medium may not be produced and verified
+    # end-to-end by the same agent either — unless the caller explicitly passes
+    # --allow-self-verify (which is recorded in the event details below).
+    if (require_independent and verifier == delivery.get("agent_id")
             and not allow_self_verify):
         return checks, errors, lib.SwarmError(
             "PERMISSION_DENIED",
-            "risk_level high requires independent verification; --by %s is the "
+            "risk_level %s requires independent verification; --by %s is the "
             "submitter (pass --allow-self-verify only with explicit approval)"
-            % verifier,
+            % (risk_level or "unknown", verifier),
             lib.EXIT_POLICY,
             {"task_id": task.get("task_id"), "verifier": verifier,
-             "submitter": delivery.get("agent_id")})
+             "submitter": delivery.get("agent_id"),
+             "risk_level": risk_level,
+             "allow_self_verify_flag": "--allow-self-verify"})
     return checks, errors, None
 
 
@@ -674,6 +746,8 @@ def cmd_verify(args, ctx):
         written_delivery = lib.write_json_versioned(
             lib.delivery_path(pdir, delivery.get("delivery_id")), verified,
             current_delivery.get("version"))
+    claim_cleanup_warnings = []
+    retired_claim = None
     try:
         with lib.lock(pdir, "task-{}".format(task["task_id"]),
                       timeout=lib.lock_timeout_of(config),
@@ -711,15 +785,29 @@ def cmd_verify(args, ctx):
             merged = copy.deepcopy(current)
             merged["status"] = "completed"
             merged["result"] = result
-            live_claim = None
             claim_file = lib.claim_path(pdir, task["task_id"])
-            if claim_file.is_file():
-                live_claim = lib.read_json(claim_file)
-                lib.archive_claim(pdir, live_claim, "completed")
-                claim_file.unlink()
+            pending_claim = lib.read_json(claim_file) if claim_file.is_file() else None
             merged["claim"] = None
+            # F3: write the terminal task *before* retiring the claim. If this
+            # write fails, the claim is still live (retryable) and the delivery
+            # rollback below restores `submitted` — no dead claim, no leaked
+            # capacity slot. Only a completed task may consume the claim.
             lib.write_json_versioned(lib.task_path(pdir, task["task_id"]),
                                      merged, current.get("version"))
+            if pending_claim is not None:
+                retired_claim = pending_claim
+                try:
+                    lib.archive_claim(pdir, pending_claim, "completed")
+                except Exception as exc:  # pragma: no cover - I/O failure path
+                    claim_cleanup_warnings.append(
+                        "task completed but its claim history write failed: %s"
+                        % exc)
+                try:
+                    claim_file.unlink()
+                except OSError as exc:  # pragma: no cover - I/O failure path
+                    claim_cleanup_warnings.append(
+                        "task completed but its claim file could not be removed: "
+                        "%s" % exc)
     except Exception:
         # Roll the delivery back so a retry is possible, unless the completed task
         # already references it (F1-D: never erase referenced evidence).
@@ -746,8 +834,10 @@ def cmd_verify(args, ctx):
         except Exception:
             pass
         raise
-    if live_claim is not None:
-        lib.update_agent_tasks(pdir, live_claim.get("agent_id"),
+    if retired_claim is not None:
+        # F3: release the holder's capacity slot once the task is terminal, even
+        # if the claim file cleanup above only partially succeeded.
+        lib.update_agent_tasks(pdir, retired_claim.get("agent_id"),
                                remove=task["task_id"])
     lib.emit_event(pdir, project["project_id"], actor, ctx.client, ctx.session_id,
                    "delivery.verified",
@@ -755,7 +845,10 @@ def cmd_verify(args, ctx):
                                            task["task_id"]),
                    task_id=task["task_id"],
                    details={"delivery_id": written_delivery["delivery_id"],
-                            "verified_by": verifier, "checks": checks},
+                            "verified_by": verifier, "checks": checks,
+                            "allow_self_verify": bool(
+                                getattr(args, "allow_self_verify", False)),
+                            "claim_cleanup_warnings": claim_cleanup_warnings},
                    config=config)
     lib.emit_event(pdir, project["project_id"], actor, ctx.client, ctx.session_id,
                    "task.completed",
@@ -769,7 +862,8 @@ def cmd_verify(args, ctx):
             "task_id": task["task_id"],
             "task_status": "completed",
             "checks": checks,
-            "verifier": verifier}
+            "verifier": verifier,
+            "warnings": claim_cleanup_warnings}
     lines = ["verified %s for %s -> completed"
              % (written_delivery["delivery_id"], task["task_id"])]
     return lib.Result("validate_delivery.verify", project["project_id"], data,

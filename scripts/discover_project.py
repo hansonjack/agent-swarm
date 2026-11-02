@@ -28,6 +28,7 @@ import math
 import os
 import pathlib
 import random
+import secrets
 import shutil
 import sys
 import time
@@ -44,6 +45,13 @@ ENTER_CLAIM_ATTEMPTS = 3
 ENTER_CANDIDATE_LIMIT = 5
 GOAL_STATEMENT_MAX = 8000
 PEER_STALE_SECONDS = 900  # peers silent for >15min are marked stale
+
+# Review F-05: an O_EXCL creation marker in <home>/projects/.creating/ makes the
+# mkdir -> PROJECT.json publish window recoverable, and F-08 caps the number of
+# distinct claim failures echoed in one enter response.
+ENTER_CREATION_MARKER_DIR = ".creating"
+ENTER_CREATION_LEASE_SECONDS = 60.0
+ENTER_CLAIM_ERRORS_MAX = 10
 
 # A16 asynchronous entry / random pickup
 ENTER_DEFAULT_POLL_SECONDS = 5.0
@@ -283,13 +291,35 @@ def _dedupe(items):
     return out
 
 
-def _read_goal_file(path):
-    """Accept a bare goal object or a document with a top-level ``goal``."""
+def _read_goal_text(path):
+    """Read a goal file as strict UTF-8 (BOM tolerated) or fail with exit 2.
+
+    Review F-04: every command that takes ``--goal-file`` (enter/create/search/
+    update) must read the same bytes; a non-UTF-8 file used to escape as an
+    uncaught ``UnicodeDecodeError`` (exit 6) instead of a clear usage error.
+    """
     goal_path = pathlib.Path(path)
     if not goal_path.is_file():
         raise lib.SwarmError("NOT_FOUND", "goal file not found: %s" % goal_path,
                              lib.EXIT_NOT_FOUND, {"path": str(goal_path)})
-    text = goal_path.read_text(encoding="utf-8-sig")
+    try:
+        return goal_path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise lib.SwarmError(
+            "SEMANTIC_INVALID",
+            "goal file %s is not valid UTF-8 (%s); save it as UTF-8 (a BOM is "
+            "allowed)" % (goal_path, exc),
+            lib.EXIT_USAGE,
+            {"path": str(goal_path), "encoding": "utf-8", "error": str(exc)})
+    except OSError as exc:
+        raise lib.SwarmError(
+            "INTERNAL", "cannot read goal file %s: %s" % (goal_path, exc),
+            lib.EXIT_INTERNAL, {"path": str(goal_path)})
+
+
+def _read_goal_file(path):
+    """Accept a bare goal object or a document with a top-level ``goal``."""
+    text = _read_goal_text(path)
     try:
         doc = json.loads(text)
     except ValueError:
@@ -337,26 +367,40 @@ def _goal_from_args(args):
 
 
 def _read_enter_goal(args):
-    """A15.2: raw goal text comes from exactly one of text/file/stdin."""
-    sources = [
-        (bool((getattr(args, "goal_text", None) or "").strip()),
-         lambda: args.goal_text),
-        (bool(getattr(args, "goal_file", None)),
-         lambda: pathlib.Path(args.goal_file).read_text(encoding="utf-8-sig")),
-        (bool(getattr(args, "goal_stdin", False)), _read_stdin_text),
-    ]
-    chosen = [read for present, read in sources if present]
-    if len(chosen) != 1:
+    """A15.2: goal text comes from exactly one of text/file/stdin.
+
+    Review F-04: when ``--goal-file`` holds a JSON goal document (the exact file
+    ``create``/``search``/``update`` accept), entry identity is that document's
+    ``statement`` rather than the file's raw JSON bytes, so one goal file can no
+    longer yield two different ``goal_key``/project ids. A plain-text file (the
+    A15.1 "verbatim user message" case) is still used verbatim.
+    """
+    present = []
+    if (getattr(args, "goal_text", None) or "").strip():
+        present.append("text")
+    if getattr(args, "goal_file", None):
+        present.append("file")
+    if getattr(args, "goal_stdin", False):
+        present.append("stdin")
+    if len(present) != 1:
         raise lib.SwarmError(
             "USAGE",
             "provide exactly one of --goal-text, --goal-file or --goal-stdin",
             lib.EXIT_USAGE)
-    try:
-        raw = chosen[0]()
-    except FileNotFoundError:
-        raise lib.SwarmError("NOT_FOUND",
-                             "goal file not found: %s" % args.goal_file,
-                             lib.EXIT_NOT_FOUND, {"path": args.goal_file})
+    if present[0] == "file":
+        goal = _read_goal_file(args.goal_file)
+        raw = goal.get("statement") or ""
+        if not str(raw).strip():
+            raise lib.SwarmError(
+                "SEMANTIC_INVALID",
+                "goal file %s is a JSON goal document without a non-empty "
+                "'statement'; pass --goal-text/--goal-stdin or add "
+                "\"statement\" to the file" % args.goal_file,
+                lib.EXIT_USAGE, {"path": args.goal_file})
+    elif present[0] == "text":
+        raw = args.goal_text
+    else:
+        raw = _read_stdin_text()
     raw = (raw or "").strip()
     if not lib.normalize_goal(raw):
         raise lib.SwarmError(
@@ -722,50 +766,173 @@ def _validate_project_file(path):
     return doc
 
 
+def _creation_marker_path(home, project_id):
+    """Path of the O_EXCL creation marker for one deterministic project dir."""
+    return (pathlib.Path(home) / "projects" / ENTER_CREATION_MARKER_DIR
+            / ("%s.json" % project_id))
+
+
+def _read_creation_marker(home, project_id):
+    path = _creation_marker_path(home, project_id)
+    if not path.is_file():
+        return None
+    try:
+        marker = lib.read_json(path)
+    except lib.SwarmError:
+        return None
+    return marker if isinstance(marker, dict) else None
+
+
+def _creation_marker_is_live(marker):
+    """True while the marker owner may still be publishing PROJECT.json."""
+    try:
+        created = lib.parse_ts(marker.get("created_at"))
+    except (TypeError, ValueError):
+        return False
+    age = (lib.now_utc() - created).total_seconds()
+    # A future timestamp (cross-machine clock skew) counts as freshly written.
+    return age <= ENTER_CREATION_LEASE_SECONDS
+
+
+def _acquire_creation_marker(home, project_id, agent):
+    """Claim exclusive right to build ``projects/<project_id>`` (F-05)."""
+    marker = {
+        "project_id": project_id,
+        "agent_id": agent,
+        "created_at": lib.ts_str(),
+        "token": secrets.token_hex(8),
+    }
+    try:
+        lib.create_json_exclusive(_creation_marker_path(home, project_id), marker)
+        return marker["token"]
+    except FileExistsError:
+        return None
+    except OSError as exc:
+        raise lib.SwarmError(
+            "INTERNAL",
+            "cannot create the project creation marker for %s: %s"
+            % (project_id, exc),
+            lib.EXIT_INTERNAL, {"project_id": project_id})
+
+
+def _release_creation_marker(home, project_id, token):
+    """Delete the marker only if it still belongs to *token* (never a successor)."""
+    path = _creation_marker_path(home, project_id)
+    try:
+        marker = lib.read_json(path)
+    except lib.SwarmError:
+        return
+    if not isinstance(marker, dict) or marker.get("token") != token:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    try:
+        path.parent.rmdir()
+    except OSError:
+        pass
+
+
+def _create_entered_project(pdir, project_id, goal_key, name, goal, agent,
+                            config):
+    """Publish PROJECT.json + scaffold for the marker owner (A15.2 step 2).
+
+    ``pdir`` may already exist without a valid PROJECT.json: that is the poisoned
+    state left by a creator that crashed between ``mkdir`` and the publish
+    (review F-05). The creation marker guarantees exactly one process is here and
+    ``write_json`` publishes atomically, so completing the creation is safe and
+    self-healing instead of failing every later ``enter`` with PROJECT_DIR_RACE.
+    """
+    path = lib.project_json_path(pdir)
+    created_dir = False
+    try:
+        pdir.mkdir(parents=False, exist_ok=False)
+        created_dir = True
+    except FileExistsError:
+        created_dir = False
+    try:
+        if path.is_file():
+            # An older-skill writer published while the marker was contended.
+            return "joined", _validate_project_file(path), pdir
+        project = _build_project_doc(project_id, name, goal, "discovery", agent,
+                                     config, goal_key=goal_key,
+                                     openviking_enabled=True)
+        with lib.lock(pdir, "project",
+                      timeout=lib.lock_timeout_of(config),
+                      stale_seconds=lib.stale_lock_of(config)):
+            if path.is_file():  # lost a genuine race despite the marker
+                return "joined", _validate_project_file(path), pdir
+            lib.write_json(path, project)
+            _scaffold_project(pdir, project, goal)
+        return "created", project, pdir
+    except Exception:
+        if created_dir and not path.is_file():
+            shutil.rmtree(str(pdir), ignore_errors=True)
+        raise
+
+
 def _ensure_entered_project(home, project_id, goal_key, name, goal, agent,
                             config):
-    """Atomically create or join the deterministic project (A15.2 step 2)."""
+    """Atomically create or join the deterministic project (A15.2 step 2).
+
+    Review F-05 hardening: an ``O_EXCL`` marker under ``projects/.creating/`` is
+    written *before* ``mkdir``, so a crash between the mkdir and the PROJECT.json
+    publish no longer poisons the deterministic project directory forever. A live
+    creator is waited for; once its marker is stale, the next entrant completes
+    the atomic publish itself.
+    """
     pdir = lib.project_dir(home, project_id)
     path = lib.project_json_path(pdir)
     if path.is_file():
         return "joined", _validate_project_file(path), pdir
-    created = False
-    try:
-        pdir.mkdir(parents=False, exist_ok=False)
-        created = True
-    except FileExistsError:
-        created = False
-    if created:
+    token = _acquire_creation_marker(home, project_id, agent)
+    if token is not None:
         try:
-            project = _build_project_doc(project_id, name, goal, "discovery",
-                                         agent, config, goal_key=goal_key,
-                                         openviking_enabled=True)
-            with lib.lock(pdir, "project",
-                          timeout=lib.lock_timeout_of(config),
-                          stale_seconds=lib.stale_lock_of(config)):
-                lib.write_json(path, project)
-                _scaffold_project(pdir, project, goal)
-            return "created", project, pdir
-        except Exception:
-            if not path.is_file():
-                shutil.rmtree(str(pdir), ignore_errors=True)
-            raise
-    # Lost the mkdir race: wait for the winner to publish a valid PROJECT.json.
-    deadline = time.monotonic() + ENTER_MKDIR_WAIT_SECONDS
+            return _create_entered_project(pdir, project_id, goal_key, name,
+                                           goal, agent, config)
+        finally:
+            _release_creation_marker(home, project_id, token)
+    # Another entrant owns creation: wait for it to publish (or its marker to go
+    # stale, in which case this entrant takes over the publish).
+    wait_seconds = ENTER_MKDIR_WAIT_SECONDS + ENTER_CREATION_LEASE_SECONDS
+    deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
         if path.is_file():
             try:
                 return "joined", _validate_project_file(path), pdir
             except lib.SwarmError:
                 pass
+        marker_path = _creation_marker_path(home, project_id)
+        marker = _read_creation_marker(home, project_id)
+        if marker is None and marker_path.is_file():
+            # A corrupt/unreadable marker can only be a crash artifact (the file
+            # is otherwise published atomically): drop it and retry instead of
+            # waiting out the whole creation lease.
+            try:
+                marker_path.unlink()
+            except OSError:
+                pass
+            continue
+        if marker is None or not _creation_marker_is_live(marker):
+            if marker is not None:
+                _release_creation_marker(home, project_id,
+                                         marker.get("token"))
+            token = _acquire_creation_marker(home, project_id, agent)
+            if token is not None:
+                try:
+                    return _create_entered_project(pdir, project_id, goal_key,
+                                                   name, goal, agent, config)
+                finally:
+                    _release_creation_marker(home, project_id, token)
         time.sleep(0.1)
     raise lib.SwarmError(
         "PROJECT_DIR_RACE",
         "project directory %s exists but no valid PROJECT.json appeared within "
-        "%ss" % (pdir, ENTER_MKDIR_WAIT_SECONDS),
+        "%ss" % (pdir, wait_seconds),
         lib.EXIT_CONFLICT,
         {"project_id": project_id, "project_dir": str(pdir),
-         "waited_seconds": ENTER_MKDIR_WAIT_SECONDS})
+         "waited_seconds": wait_seconds})
 
 
 def _board_snapshot(pdir):
@@ -861,6 +1028,35 @@ def _enter_jitter(seed, jitter_ms):
     delay = random.Random(int(seed) ^ 0x5EED).uniform(0.0, limit_ms / 1000.0)
     if delay > 0:
         time.sleep(delay)
+
+
+def _enter_lease_seconds(project, config, override=None):
+    """Lease length for an enter claim, read from the *current* project doc."""
+    policy = (project or {}).get("policy") or {}
+    return int(override
+               or policy.get("lease_seconds")
+               or lib.config_get(config, "defaults.lease_seconds", 1800))
+
+
+def _add_claim_errors(errors, entries):
+    """Append claim failures with a hard cap and (task_id, code) dedupe.
+
+    Review F-08: a long ``--follow`` loop retried one requested task every poll
+    and appended a fresh failure each time (~17k rows, multi-megabyte response).
+    The response now carries at most ``ENTER_CLAIM_ERRORS_MAX`` distinct rows.
+    """
+    if isinstance(entries, dict):
+        entries = [entries]
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        key = (entry.get("task_id"), entry.get("code"))
+        if any((existing.get("task_id"), existing.get("code")) == key
+               for existing in errors):
+            continue
+        if len(errors) >= ENTER_CLAIM_ERRORS_MAX:
+            return
+        errors.append(entry)
 
 
 def _enter_try_claim(pdir, project, agent, ctx, config, lease, strategy,
@@ -1215,13 +1411,25 @@ def _nearest_active_project_id(home, raw_goal):
     return best_id
 
 
-def cmd_enter(args, ctx):
-    """A15.2/A16.2/A16.3: one-command entry, async follow, random pickup."""
-    agent = ctx.require_agent()
-    raw_goal = _read_enter_goal(args)
-    goal_key = lib.goal_key(raw_goal)
-    project_id = lib.deterministic_project_id(raw_goal)
-    name = (getattr(args, "name", None) or lib.derive_goal_name(raw_goal))[:80]
+def _enter_poll_interval(poll_arg, config):
+    """A16.2: explicit --poll-interval wins; else the configured/default value."""
+    if poll_arg is not None:
+        return poll_arg
+    try:
+        configured = float(lib.config_get(
+            config, "defaults.enter_poll_interval_seconds",
+            ENTER_DEFAULT_POLL_SECONDS) or ENTER_DEFAULT_POLL_SECONDS)
+    except (TypeError, ValueError):
+        configured = ENTER_DEFAULT_POLL_SECONDS
+    return max(ENTER_DEFAULT_POLL_SECONDS, configured)
+
+
+def _parse_enter_options(args):
+    """Validate the enter flags once and return them normalized (A15/A16/A18).
+
+    Extracted from the former 486-line ``cmd_enter`` (review P2-4) without any
+    behaviour change: each error keeps its code, message and exit status.
+    """
     capabilities = _split_csv(getattr(args, "capabilities", None))
     if getattr(args, "claim", False) and not capabilities:
         raise lib.SwarmError(
@@ -1251,12 +1459,12 @@ def cmd_enter(args, ctx):
         raise lib.SwarmError("USAGE", "--wait-plan must be a number >= 0",
                              lib.EXIT_USAGE)
     if wait_plan < 0:
-        raise lib.SwarmError("USAGE", "--wait-plan must be >= 0", lib.EXIT_USAGE)
+        raise lib.SwarmError("USAGE", "--wait-plan must be >= 0",
+                             lib.EXIT_USAGE)
     lease_override = getattr(args, "lease", None)
     if lease_override is not None and int(lease_override) <= 0:
         raise lib.SwarmError("USAGE", "--lease must be a positive integer",
                              lib.EXIT_USAGE)
-    # A16.2/A16.3 options
     try:
         follow = float(getattr(args, "follow", 0) or 0)
     except (TypeError, ValueError):
@@ -1266,15 +1474,13 @@ def cmd_enter(args, ctx):
         raise lib.SwarmError("USAGE", "--follow must be >= 0", lib.EXIT_USAGE)
     follow = min(follow, ENTER_FOLLOW_MAX_SECONDS)
     poll_arg = getattr(args, "poll_interval", None)
-    if poll_arg is None:
-        poll_interval = ENTER_DEFAULT_POLL_SECONDS
-    else:
+    if poll_arg is not None:
         try:
-            poll_interval = float(poll_arg)
+            poll_arg = float(poll_arg)
         except (TypeError, ValueError):
             raise lib.SwarmError("USAGE", "--poll-interval must be > 0",
                                  lib.EXIT_USAGE)
-        if poll_interval <= 0:
+        if poll_arg <= 0:
             raise lib.SwarmError("USAGE", "--poll-interval must be > 0",
                                  lib.EXIT_USAGE)
     strategy = getattr(args, "pick", None) or "score"
@@ -1298,45 +1504,46 @@ def cmd_enter(args, ctx):
         raise lib.SwarmError("USAGE", "--jitter-ms must be an integer >= 0",
                              lib.EXIT_USAGE)
     if jitter_ms < 0:
-        raise lib.SwarmError("USAGE", "--jitter-ms must be >= 0", lib.EXIT_USAGE)
+        raise lib.SwarmError("USAGE", "--jitter-ms must be >= 0",
+                             lib.EXIT_USAGE)
     jitter_ms = min(jitter_ms, JITTER_MAX_MS)
-    seed = _enter_seed(agent, getattr(args, "seed", None))
     # A18.1 roles and assigned-task mode
     role_arg = getattr(args, "role", None)
     parent_arg = getattr(args, "parent_agent", None)
     requested_task = getattr(args, "task", None)
     if parent_arg is not None and not lib.AGENT_ID_RE.match(parent_arg):
-        raise lib.SwarmError("SEMANTIC_INVALID",
-                             "--parent-agent must be a valid agent id (got %r)"
-                             % parent_arg, lib.EXIT_USAGE,
-                             {"parent_agent": parent_arg})
+        raise lib.SwarmError(
+            "SEMANTIC_INVALID",
+            "--parent-agent must be a valid agent id (got %r)" % parent_arg,
+            lib.EXIT_USAGE, {"parent_agent": parent_arg})
     if requested_task is not None:
         if not getattr(args, "claim", False):
-            raise lib.SwarmError("USAGE",
-                                 "--task requires --claim", lib.EXIT_USAGE)
+            raise lib.SwarmError("USAGE", "--task requires --claim",
+                                 lib.EXIT_USAGE)
         if not lib.TASK_ID_RE.match(requested_task):
-            raise lib.SwarmError("SEMANTIC_INVALID",
-                                 "--task must be a task id (got %r)"
-                                 % requested_task, lib.EXIT_USAGE,
-                                 {"task": requested_task})
+            raise lib.SwarmError(
+                "SEMANTIC_INVALID",
+                "--task must be a task id (got %r)" % requested_task,
+                lib.EXIT_USAGE, {"task": requested_task})
+    return {
+        "capabilities": capabilities,
+        "max_concurrency": max_concurrency,
+        "wait_plan": wait_plan,
+        "lease_override": lease_override,
+        "follow": follow,
+        "poll_arg": poll_arg,
+        "strategy": strategy,
+        "top_k": top_k,
+        "jitter_ms": jitter_ms,
+        "role": role_arg,
+        "parent_agent": parent_arg,
+        "requested_task": requested_task,
+    }
 
-    home = lib.ensure_home(ctx.home)
-    config = lib.load_config(home)
-    if poll_arg is None:
-        try:
-            configured = float(lib.config_get(
-                config, "defaults.enter_poll_interval_seconds",
-                ENTER_DEFAULT_POLL_SECONDS) or ENTER_DEFAULT_POLL_SECONDS)
-        except (TypeError, ValueError):
-            configured = ENTER_DEFAULT_POLL_SECONDS
-        poll_interval = max(ENTER_DEFAULT_POLL_SECONDS, configured)
-    goal = _enter_goal_doc(raw_goal)
-    # A17.2: deterministic identity first, then similarity fallback, then create.
+
+def _resolve_entry_project(home, raw_goal, goal_key, name, goal, agent, config):
+    """A17.2: deterministic identity first, similarity fallback, then create."""
     det_id = lib.deterministic_project_id(raw_goal)
-    project_id = det_id
-    matched_by = "deterministic"
-    matched_project_id = det_id
-    goal_similarity = 1.0
     det_dir = lib.project_dir(home, det_id)
     det_file = lib.project_json_path(det_dir)
     if det_file.is_file():
@@ -1352,22 +1559,184 @@ def cmd_enter(args, ctx):
                 lib.EXIT_POLICY,
                 {"project_id": det_id, "status": "archived", "reason": reason,
                  "nearest_project_id": nearest})
-        action, pdir = "joined", det_dir
-    else:
-        matches = _similar_active_projects(home, raw_goal, config)
-        if matches:
-            project = matches[0]["project"]
-            pdir = lib.project_dir(home, project["project_id"])
-            action = "joined"
-            matched_by = "goal_similarity"
-            matched_project_id = project["project_id"]
-            project_id = matched_project_id
-            goal_similarity = matches[0]["similarity"]
+        return {"action": "joined", "project": project, "pdir": det_dir,
+                "project_id": det_id, "matched_by": "deterministic",
+                "matched_project_id": det_id, "goal_similarity": 1.0}
+    matches = _similar_active_projects(home, raw_goal, config)
+    if matches:
+        project = matches[0]["project"]
+        return {"action": "joined", "project": project,
+                "pdir": lib.project_dir(home, project["project_id"]),
+                "project_id": project["project_id"],
+                "matched_by": "goal_similarity",
+                "matched_project_id": project["project_id"],
+                "goal_similarity": matches[0]["similarity"]}
+    action, project, pdir = _ensure_entered_project(
+        home, det_id, goal_key, name, goal, agent, config)
+    return {"action": action, "project": project, "pdir": pdir,
+            "project_id": project["project_id"], "matched_by": "deterministic",
+            "matched_project_id": project["project_id"], "goal_similarity": 1.0}
+
+
+def _enter_claim_attempt(pdir, project, agent, ctx, config, lease_seconds,
+                         requested_task, strategy, top_k, seed, jitter_ms,
+                         candidates, claim_errors):
+    """A15.2/A18.1: try the requested task first, else the scored candidate."""
+    claimed = None
+    pick_info = _pick_payload(strategy, seed, top_k, None, [])
+    task_assignment = None
+    if requested_task:
+        requested_claim, info = _enter_claim_requested(
+            pdir, project, agent, ctx, config, lease_seconds,
+            requested_task, jitter_ms, seed, candidates)
+        if requested_claim is not None:
+            claimed = requested_claim
+            pick_info = info
+            task_assignment = "requested"
         else:
-            action, project, pdir = _ensure_entered_project(
-                home, det_id, goal_key, name, goal, agent, config)
-            project_id = project["project_id"]
-            matched_project_id = project_id
+            _add_claim_errors(claim_errors, info)
+            task_assignment = "fallback"
+    if claimed is None and candidates:
+        claimed, errors, pick_info = _enter_try_claim(
+            pdir, project, agent, ctx, config, lease_seconds, strategy,
+            top_k, seed, jitter_ms)
+        _add_claim_errors(claim_errors, errors)
+        if claimed is not None and requested_task:
+            task_assignment = "fallback"
+        tasks, board = _board_snapshot(pdir)
+        if claimed is None and not claim_errors and board["tasks"] > 0:
+            held = lib.live_claims(pdir)
+            if held:
+                _add_claim_errors(claim_errors, {
+                    "task_id": held[0].get("task_id"),
+                    "code": "CLAIM_TAKEN",
+                    "message": "no claimable candidate remained; "
+                               "candidate(s) are held by other agents",
+                })
+    return {"claimed": claimed, "pick_info": pick_info,
+            "task_assignment": task_assignment}
+
+
+def _enter_follow_loop(state):
+    """A16.2 follow: poll the *fresh* board every round; never reuse a snapshot.
+
+    Review F-07: the loop used to keep using the entry-time PROJECT.json snapshot
+    for status/candidates/claiming, so a project completed with ``--force`` while
+    an agent followed it (up to 24h) kept handing out claims. Each poll now
+    re-reads PROJECT.json, stops on completed/archived, and passes the fresh
+    document to candidate scoring and the claim path.
+    Review F-08: claim failures go through ``_add_claim_errors`` (dedupe + cap).
+    """
+    deadline = state["follow_started"] + state["follow"]
+    last_heartbeat = state["follow_started"]
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(state["poll_interval"], remaining))
+        state["poll_cycles"] += 1
+        if time.monotonic() - last_heartbeat >= ENTER_HEARTBEAT_SECONDS:
+            _enter_follow_heartbeat(state["pdir"], state["project_id"],
+                                    state["agent"], state["ctx"],
+                                    state["config"])
+            last_heartbeat = time.monotonic()
+        fresh_project = lib.load_project(state["home"], state["project_id"])
+        status = fresh_project.get("status")
+        state["project"] = fresh_project
+        if status in ("completed", "archived"):
+            # F-07: a completed (or archived) project is terminal for this
+            # follower: stop without claiming anything else.
+            state["completed"] = status == "completed"
+            break
+        tasks, board = _board_snapshot(state["pdir"])
+        if board["tasks"] > 0:
+            lib.release_plan_lease(state["pdir"], state["agent"],
+                                   state["config"])
+            state["needs_plan"] = False
+        elif state["effective_role"] != "worker":
+            plan_lease, planning_owner = lib.acquire_plan_lease(
+                state["pdir"], state["project_id"], state["agent"],
+                state["ctx"].client, state["ctx"].session_id, state["config"])
+            state["planning_lease"] = plan_lease
+            state["needs_plan"] = planning_owner
+            if planning_owner:
+                break
+        agent_doc = (lib.read_agent(state["pdir"], state["agent"])
+                     or state["agent_doc"])
+        state["agent_doc"] = agent_doc
+        fresh = []
+        if board["tasks"] > 0:
+            fresh = _enter_candidates(
+                state["pdir"], fresh_project, agent_doc, state["config"],
+                limit=max(ENTER_CANDIDATE_LIMIT, state["top_k"]))
+            state["candidates"] = fresh[:ENTER_CANDIDATE_LIMIT]
+        if state["claimed"] is not None:
+            break
+        if not state["claim_enabled"] and fresh:
+            # A16.5: follow without --claim is observe-only.
+            break
+        if not state["claim_enabled"]:
+            continue
+        lease_seconds = _enter_lease_seconds(fresh_project, state["config"],
+                                             state["lease_override"])
+        if state["requested_task"] and state["claimed"] is None:
+            requested_claim, info = _enter_claim_requested(
+                state["pdir"], fresh_project, state["agent"], state["ctx"],
+                state["config"], lease_seconds, state["requested_task"],
+                state["jitter_ms"], state["seed"], state["candidates"])
+            if requested_claim is not None:
+                state["claimed"] = requested_claim
+                state["pick_info"] = info
+                state["task_assignment"] = "requested"
+                break
+            _add_claim_errors(state["claim_errors"], info)
+            state["task_assignment"] = "fallback"
+        if fresh and state["claimed"] is None:
+            claimed, errors, pick_info = _enter_try_claim(
+                state["pdir"], fresh_project, state["agent"], state["ctx"],
+                state["config"], lease_seconds, state["strategy"],
+                state["top_k"], state["seed"], state["jitter_ms"])
+            _add_claim_errors(state["claim_errors"], errors)
+            state["claimed"] = claimed
+            state["pick_info"] = pick_info
+            if claimed is not None and state["requested_task"]:
+                state["task_assignment"] = "fallback"
+            tasks, board = _board_snapshot(state["pdir"])
+            state["needs_plan"] = board["tasks"] == 0
+            if claimed is not None:
+                break
+    return state
+
+
+
+def cmd_enter(args, ctx):
+    """A15.2/A16.2/A16.3: one-command entry, async follow, random pickup."""
+    agent = ctx.require_agent()
+    raw_goal = _read_enter_goal(args)
+    goal_key = lib.goal_key(raw_goal)
+    name = (getattr(args, "name", None) or lib.derive_goal_name(raw_goal))[:80]
+    options = _parse_enter_options(args)
+    capabilities = options["capabilities"]
+    strategy = options["strategy"]
+    top_k = options["top_k"]
+    jitter_ms = options["jitter_ms"]
+    requested_task = options["requested_task"]
+    seed = _enter_seed(agent, getattr(args, "seed", None))
+
+    home = lib.ensure_home(ctx.home)
+    config = lib.load_config(home)
+    poll_interval = _enter_poll_interval(options["poll_arg"], config)
+    follow = options["follow"]
+    goal = _enter_goal_doc(raw_goal)
+    entry = _resolve_entry_project(home, raw_goal, goal_key, name, goal, agent,
+                                   config)
+    action = entry["action"]
+    project = entry["project"]
+    pdir = entry["pdir"]
+    project_id = entry["project_id"]
+    matched_by = entry["matched_by"]
+    matched_project_id = entry["matched_project_id"]
+    goal_similarity = entry["goal_similarity"]
 
     if action == "created":
         lib.emit_event(pdir, project_id, agent, ctx.client, ctx.session_id,
@@ -1378,8 +1747,9 @@ def cmd_enter(args, ctx):
                        config=config)
     agent_doc, agent_created = lib.ensure_agent(
         pdir, project_id, agent, ctx.client, capabilities=capabilities or None,
-        session_id=ctx.session_id, max_concurrency=max_concurrency,
-        config=config, role=role_arg, parent_agent=parent_arg)
+        session_id=ctx.session_id, max_concurrency=options["max_concurrency"],
+        config=config, role=options["role"],
+        parent_agent=options["parent_agent"])
     effective_role = lib.agent_role(agent_doc)
     capacity_stats = lib.client_agent_stats(pdir, ctx.client, config)
     client_capacity = {
@@ -1388,9 +1758,10 @@ def cmd_enter(args, ctx):
         "active_agents": capacity_stats["active"],
         "slots_free": capacity_stats["slots_free"],
     }
-    if parent_arg and lib.read_agent(pdir, parent_arg) is None:
+    if options["parent_agent"] and lib.read_agent(
+            pdir, options["parent_agent"]) is None:
         parent_warning = ("parent agent %s is not registered in this project"
-                          % parent_arg)
+                          % options["parent_agent"])
     else:
         parent_warning = ""
     if agent_created:
@@ -1415,9 +1786,13 @@ def cmd_enter(args, ctx):
             home, pdir, project_id, agent, ctx, goal_key, matched_by,
             matched_project_id, goal_similarity, client_capacity,
             requested_task, strategy, seed, top_k, name)
+    # F-07: the board/planning/claim code below must not use the entry-time
+    # project snapshot; re-resolve after the agent registration above.
+    project = fresh_project
 
     tasks, board = _board_snapshot(pdir)
     # A17.3: one planner per empty project. A18.1: workers never plan.
+    planning_lease = None
     if board["tasks"] == 0 and effective_role != "worker":
         planning_lease, planning_owner = lib.acquire_plan_lease(
             pdir, project["project_id"], agent, ctx.client, ctx.session_id,
@@ -1428,8 +1803,8 @@ def cmd_enter(args, ctx):
             lib.release_plan_lease(pdir, agent, config)
         planning_lease, planning_owner = lib.read_plan_lease(pdir), False
         needs_plan = False
-    if needs_plan and wait_plan > 0:
-        deadline = time.monotonic() + wait_plan
+    if needs_plan and options["wait_plan"] > 0:
+        deadline = time.monotonic() + options["wait_plan"]
         while time.monotonic() < deadline:
             time.sleep(ENTER_POLL_SECONDS)
             tasks, board = _board_snapshot(pdir)
@@ -1451,106 +1826,63 @@ def cmd_enter(args, ctx):
     claim_errors = []
     task_assignment = None
     pick_info = _pick_payload(strategy, seed, top_k, None, [])
-    lease_seconds = int(lease_override
-                        or (project.get("policy") or {}).get("lease_seconds")
-                        or lib.config_get(config, "defaults.lease_seconds", 1800))
     if getattr(args, "claim", False):
-        if requested_task:
-            requested_claim, info = _enter_claim_requested(
-                pdir, project, agent, ctx, config, lease_seconds,
-                requested_task, jitter_ms, seed, candidates)
-            if requested_claim is not None:
-                claimed = requested_claim
-                pick_info = info
-                task_assignment = "requested"
-            else:
-                claim_errors.append(info)
-                task_assignment = "fallback"
-        if claimed is None and candidates:
-            claimed, errors, pick_info = _enter_try_claim(
-                pdir, project, agent, ctx, config, lease_seconds, strategy,
-                top_k, seed, jitter_ms)
-            claim_errors.extend(errors)
-            if claimed is not None and requested_task:
-                task_assignment = "fallback"
-            tasks, board = _board_snapshot(pdir)
-            needs_plan = board["tasks"] == 0
-            if claimed is None and not claim_errors and board["tasks"] > 0:
-                held = lib.live_claims(pdir)
-                if held:
-                    claim_errors.append({
-                        "task_id": held[0].get("task_id"),
-                        "code": "CLAIM_TAKEN",
-                        "message": "no claimable candidate remained; "
-                                   "candidate(s) are held by other agents",
-                    })
+        lease_seconds = _enter_lease_seconds(project, config,
+                                             options["lease_override"])
+        batch = _enter_claim_attempt(
+            pdir, project, agent, ctx, config, lease_seconds, requested_task,
+            strategy, top_k, seed, jitter_ms, candidates, claim_errors)
+        claimed = batch["claimed"]
+        pick_info = batch["pick_info"]
+        task_assignment = batch["task_assignment"]
 
     follow_started = time.monotonic()
     poll_cycles = 0
     if follow > 0:
-        deadline = follow_started + follow
-        last_heartbeat = follow_started
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(poll_interval, remaining))
-            poll_cycles += 1
-            if time.monotonic() - last_heartbeat >= ENTER_HEARTBEAT_SECONDS:
-                _enter_follow_heartbeat(pdir, project_id, agent, ctx, config)
-                last_heartbeat = time.monotonic()
-            tasks, board = _board_snapshot(pdir)
-            if board["tasks"] > 0:
-                lib.release_plan_lease(pdir, agent, config)
-                needs_plan = False
-            elif effective_role != "worker":
-                planning_lease, planning_owner = lib.acquire_plan_lease(
-                    pdir, project["project_id"], agent, ctx.client,
-                    ctx.session_id, config)
-                needs_plan = planning_owner
-                if planning_owner:
-                    break
-            agent_doc = lib.read_agent(pdir, agent) or agent_doc
-            fresh = []
-            if board["tasks"] > 0:
-                fresh = _enter_candidates(
-                    pdir, project, agent_doc, config,
-                    limit=max(ENTER_CANDIDATE_LIMIT, top_k))
-                candidates = fresh[:ENTER_CANDIDATE_LIMIT]
-            if claimed is not None:
-                break
-            if not getattr(args, "claim", False) and fresh:
-                # A16.5: follow without --claim is observe-only; report the
-                # candidate(s) as soon as work is visible and never claim.
-                break
-            if getattr(args, "claim", False):
-                if requested_task and claimed is None:
-                    requested_claim, info = _enter_claim_requested(
-                        pdir, project, agent, ctx, config, lease_seconds,
-                        requested_task, jitter_ms, seed, candidates)
-                    if requested_claim is not None:
-                        claimed = requested_claim
-                        pick_info = info
-                        task_assignment = "requested"
-                        break
-                    claim_errors.append(info)
-                    task_assignment = "fallback"
-                if fresh and claimed is None:
-                    claimed, errors, pick_info = _enter_try_claim(
-                        pdir, project, agent, ctx, config, lease_seconds,
-                        strategy, top_k, seed, jitter_ms)
-                    claim_errors.extend(errors)
-                    if claimed is not None and requested_task:
-                        task_assignment = "fallback"
-                    tasks, board = _board_snapshot(pdir)
-                    needs_plan = board["tasks"] == 0
-                    if claimed is not None:
-                        break
+        state = {
+            "home": home, "pdir": pdir, "project": project,
+            "project_id": project_id, "agent": agent, "agent_doc": agent_doc,
+            "ctx": ctx, "config": config, "follow": follow,
+            "poll_interval": poll_interval, "effective_role": effective_role,
+            "claim_enabled": bool(getattr(args, "claim", False)),
+            "requested_task": requested_task, "strategy": strategy,
+            "top_k": top_k, "seed": seed, "jitter_ms": jitter_ms,
+            "lease_override": options["lease_override"],
+            "candidates": candidates, "claim_errors": claim_errors,
+            "needs_plan": needs_plan, "claimed": claimed,
+            "pick_info": pick_info, "task_assignment": task_assignment,
+            "planning_lease": planning_lease, "follow_started": follow_started,
+            "poll_cycles": 0, "completed": False,
+        }
+        state = _enter_follow_loop(state)
+        candidates = state["candidates"]
+        claim_errors = state["claim_errors"]
+        needs_plan = state["needs_plan"]
+        claimed = state["claimed"]
+        pick_info = state["pick_info"]
+        task_assignment = state["task_assignment"]
+        planning_lease = state["planning_lease"]
+        poll_cycles = state["poll_cycles"]
+        project = state["project"]
     waited_seconds = (round(time.monotonic() - follow_started, 2)
                       if follow > 0 else 0.0)
 
+    # F-07: completion can land while following (e.g. update --status completed
+    # --force by another client). Stop and report it instead of the board
+    # payload; a claim already held is still reported by the normal path below.
+    fresh_project = lib.load_project(home, project_id)
+    project = fresh_project
+    if follow > 0 and claimed is None and project.get("status") == "completed":
+        return _enter_completed(
+            home, pdir, project_id, agent, ctx, goal_key, matched_by,
+            matched_project_id, goal_similarity, client_capacity,
+            requested_task, strategy, seed, top_k, name)
+
+    # A17.4: an archived project is read-only. It can be archived while a client
+    # follows it, so never touch its planning lease or tell the client to plan.
+    archived_now = project.get("status") == "archived"
     tasks, board = _board_snapshot(pdir)
-    if board["tasks"] > 0:
+    if board["tasks"] > 0 and not archived_now:
         lib.release_plan_lease(pdir, agent, config)
         needs_plan = False
     lease_now = lib.read_plan_lease(pdir)
@@ -1560,7 +1892,7 @@ def cmd_enter(args, ctx):
     else:
         planning = lib.planning_payload(lease_now, agent)
     if board["tasks"] == 0:
-        needs_plan = bool(planning.get("owner"))
+        needs_plan = False if archived_now else bool(planning.get("owner"))
     agent_doc = lib.read_agent(pdir, agent) or agent_doc
     final_candidates = []
     if board["tasks"] > 0:

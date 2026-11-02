@@ -577,7 +577,15 @@ def cmd_start(args, ctx):
                 % (task_id, current.get("status")),
                 lib.EXIT_USAGE,
                 {"task_id": task_id, "status": current.get("status")})
-        atomicity = lib.task_atomicity_problems(current)
+        # F12: use the same refined chain-wording detector as validate_task
+        # create/update/lint, so a task accepted at creation is not blocked at
+        # start (and vice versa) by different wording heuristics.
+        try:
+            from validate_task import task_atomicity_problems
+        except ImportError:  # pragma: no cover - unusual import layout
+            task_atomicity_problems = lib.task_atomicity_problems
+        atomicity = task_atomicity_problems(current)
+        non_atomic_override = None
         if atomicity and not getattr(args, "allow_non_atomic", False):
             raise lib.SwarmError(
                 "TASK_NOT_ATOMIC",
@@ -586,6 +594,17 @@ def cmd_start(args, ctx):
                 % (task_id, "; ".join(atomicity[:3]), task_id),
                 lib.EXIT_USAGE,
                 {"task_id": task_id, "problems": atomicity})
+        if atomicity:
+            # F13: --allow-non-atomic is a policy bypass, so it is audited like
+            # the create/update overrides: a written reason in task.notes and in
+            # the start event. No silent bypass.
+            non_atomic_override = (getattr(args, "reason", None) or "").strip()
+            if not non_atomic_override:
+                raise lib.SwarmError(
+                    "USAGE",
+                    "--reason is required when --allow-non-atomic is used",
+                    lib.EXIT_USAGE,
+                    {"task_id": task_id, "problems": atomicity})
         embedded = current.get("claim") or {}
         if embedded.get("fencing_token") != claim["fencing_token"]:
             raise lib.SwarmError(
@@ -594,18 +613,30 @@ def cmd_start(args, ctx):
                 lib.EXIT_CONFLICT, {"task_id": task_id})
         merged = copy.deepcopy(current)
         merged["status"] = "in_progress"
+        if non_atomic_override is not None:
+            merged["notes"] = ((merged.get("notes") or "").rstrip()
+                               + "\nnon-atomic override (start): "
+                               + non_atomic_override).strip()
         lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
                                  current.get("version"))
     lib.update_agent_tasks(pdir, agent)
+    event_details = {"from": "claimed", "to": "in_progress",
+                     "reason": reason}
+    if non_atomic_override is not None:
+        event_details["non_atomic_override"] = non_atomic_override
+        event_details["atomicity_problems"] = atomicity
     lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
                    "task.updated", "%s claimed -> in_progress" % task_id,
                    task_id=task_id,
-                   details={"from": "claimed", "to": "in_progress",
-                            "reason": reason},
+                   details=event_details,
                    config=config)
     data = {"task_id": task_id, "from": "claimed", "to": "in_progress",
-            "reason": reason, "fencing_token": claim["fencing_token"]}
+            "reason": reason, "fencing_token": claim["fencing_token"],
+            "atomicity": atomicity,
+            "non_atomic_override": non_atomic_override}
     lines = ["%s: claimed -> in_progress" % task_id]
+    if non_atomic_override is not None:
+        lines.append("  warning: non-atomic override: %s" % non_atomic_override)
     return lib.Result("claim_task.start", project["project_id"], data, lines)
 
 

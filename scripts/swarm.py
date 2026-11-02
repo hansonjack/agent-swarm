@@ -221,6 +221,51 @@ def _share_latency_samples(base, count=20):
     return samples
 
 
+def _hardlink_check(base):
+    """Review F-06: ``create_json_exclusive`` publishes with ``os.link()``.
+
+    The self-test used to certify a shared home without testing hard links, even
+    though the crash-consistency of atomic create depends on them (without
+    support the library silently falls back to a direct ``O_EXCL`` write that can
+    leave a partial claim/lease file behind a crash). Returns ``(ok, detail)``.
+    """
+    source = base / "hardlink-source.txt"
+    target = base / "hardlink-target.txt"
+    payload = "hardlink-probe"
+    try:
+        source.write_text(payload, encoding="utf-8")
+    except OSError as exc:
+        return False, "cannot create the hard-link probe: %s" % exc
+    try:
+        try:
+            os.link(str(source), str(target))
+        except FileExistsError:
+            return False, "os.link() says the fresh probe target already exists"
+        except (OSError, NotImplementedError) as exc:
+            return False, (
+                "hard links are not supported on this filesystem (%s); "
+                "create_json_exclusive falls back to a direct O_EXCL write, so a "
+                "crash mid-publish can leave a partial claim/lease file" % exc)
+        try:
+            content = target.read_text(encoding="utf-8")
+        except OSError as exc:
+            return False, "cannot read back the hard link: %s" % exc
+        if content != payload:
+            return False, "hard link read-back mismatch: %r" % content
+        try:
+            if not os.path.samefile(str(source), str(target)):
+                return False, "os.path.samefile() disagrees: link is not shared"
+        except OSError:
+            pass  # content read-back above is the minimum certification
+        return True, "os.link() supported: atomic create is crash-consistent"
+    finally:
+        for path in (target, source):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
 def _verify_share(home, concurrency):
     home = pathlib.Path(home)
     parent = home / ".share-check"
@@ -254,6 +299,11 @@ def _verify_share(home, concurrency):
         add("o_excl_race", len(winners) == 1 and winners[0] == disk,
             "winners=%d codes=%s content_match=%s"
             % (len(winners), codes, winners[:1] == [disk]),
+            (time.perf_counter() - t0) * 1000.0)
+
+        t0 = time.perf_counter()
+        hardlink_ok, hardlink_detail = _hardlink_check(base)
+        add("hardlink_atomic_publish", hardlink_ok, hardlink_detail,
             (time.perf_counter() - t0) * 1000.0)
 
         target = base / "replace.txt"
@@ -337,9 +387,21 @@ def _verify_share(home, concurrency):
                  % ("sub-second" if subsecond else "coarse (~1s+)"))
     notes.append("run verify-share on every machine that mounts this home; "
                  "swarm.config.json overrides these recommendations")
-    critical_names = ["mkdir_race", "o_excl_race", "replace_atomic",
-                      "append_visible"]
+    critical_names = ["mkdir_race", "o_excl_race", "hardlink_atomic_publish",
+                      "replace_atomic", "append_visible"]
     by_name = {item["name"]: item for item in checks}
+    hardlink_row = by_name.get("hardlink_atomic_publish")
+    if hardlink_row is None:
+        notes.append("hardlink publish: NOT tested (the self-test stopped early)")
+    elif hardlink_row["ok"]:
+        notes.append("hardlink publish: supported; create_json_exclusive is "
+                     "crash-consistent (TempFile + os.link + O_EXCL fallback)")
+    else:
+        notes.append("hardlink publish: NOT supported; create_json_exclusive "
+                     "silently falls back to a direct O_EXCL write (still "
+                     "exclusive, but a crash mid-write can leave a partial "
+                     "claim/lease file) - prefer a local filesystem or a share "
+                     "with hard-link support, or accept the degraded window")
     ok = all(name in by_name and by_name[name]["ok"]
              for name in critical_names)
     return {

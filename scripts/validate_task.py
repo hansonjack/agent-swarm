@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import json
 import pathlib
+import re
 import sys
 
 import swarmlib as lib
@@ -78,6 +79,67 @@ def _semantic_error_code(errors):
         if "(%s)" % code in joined:
             return code
     return "SEMANTIC_INVALID"
+
+
+# --------------------------------------------------------------------------- #
+# v1.5 atomicity: a task is one independently claimable work package
+#
+# Review F12: swarmlib's shared marker list treated "同时" as a chain (false
+# positives on legitimate one-step Chinese tasks) while missing numbered steps,
+# "then"/"之后" and the no-space "a;b" form. The canonical helper is shared with
+# other CLIs, so this module refines the title/objective chain rule locally and
+# keeps swarmlib's structural limits.
+# --------------------------------------------------------------------------- #
+_CHAIN_CN_MARKERS = ("然后", "接着", "并且", "以及", "之后", "再发布")
+_CHAIN_THEN_RE = re.compile(r"\bthen\s+([A-Za-z][A-Za-z'-]*)", re.IGNORECASE)
+_CHAIN_STEP_RE = re.compile(
+    r"(?:^|[\s，。；;])(?:\(\s*[0-9]{1,2}\s*\)"
+    r"|第\s*[一二三四五六七八九十百0-9]+\s*步"
+    r"|步骤\s*[0-9]+|[0-9]{1,2}\s*[.)、]\s+)")
+_CHAIN_SEMICOLON_RE = re.compile(r"[;；]")
+
+
+def _then_chain(text):
+    """True when "then" introduces another action (not a state pair).
+
+    "Blocked then unblocked" describes one state transition, while "render then
+    publish" is two steps: the word after "then" must be an actionable form.
+    """
+    for match in _CHAIN_THEN_RE.finditer(text):
+        word = match.group(1).lower()
+        if word.endswith(("ed", "ing")):
+            continue
+        return True
+    return False
+
+
+def _chain_problems(task):
+    """Review F12: one consistent chain detector for every wording form."""
+    text = "%s\n%s" % (task.get("title") or "", task.get("objective") or "")
+    lowered = text.lower()
+    for marker in _CHAIN_CN_MARKERS:
+        if marker in text:
+            return ["title/objective chains multiple steps (%r); split it into "
+                    "independent tasks" % marker]
+    if _then_chain(lowered):
+        return ["title/objective chains multiple steps ('then'); split it into "
+                "independent tasks"]
+    if _CHAIN_STEP_RE.search(text):
+        return ["title/objective contains numbered steps; split it into "
+                "independent tasks"]
+    if _CHAIN_SEMICOLON_RE.search(text):
+        return ["title/objective chains multiple steps (';'); split it into "
+                "independent tasks"]
+    return []
+
+
+def task_atomicity_problems(task):
+    """Atomicity gate: swarmlib structural limits + the refined chain wording."""
+    problems = [problem for problem in lib.task_atomicity_problems(task)
+                if not problem.startswith(
+                    "title/objective chains multiple steps")]
+    problems.extend(_chain_problems(task))
+    return problems
 
 
 # --------------------------------------------------------------------------- #
@@ -252,6 +314,46 @@ def _derive_status(task, ready_requested, tasks_by_id, project):
     return "proposed"
 
 
+def _normalized_set(items):
+    return {lib.normalize_text(item) for item in (items or [])}
+
+
+def _dedup_fallback_relation(candidate, new_task):
+    """lib.dedup_relation minus the self-wording exemption (review F7)."""
+    same_outputs = (_normalized_set(candidate.get("outputs"))
+                    == _normalized_set(new_task.get("outputs")))
+    if same_outputs and candidate.get("outputs"):
+        return "duplicate_of"
+    if lib.normalize_text(candidate.get("objective") or "") == lib.normalize_text(
+            new_task.get("objective") or ""):
+        return "partial_overlap"
+    return "related"
+
+
+def _dedup_relation(candidate, new_task):
+    """Review F7: ``independent_verification`` is a task *role*, not a wording.
+
+    The old rule let a copy of a task escape strict dedup just by putting
+    "verify"/"复核" in its own title or objective. The exemption now requires an
+    actual verification task (``type == "verification"``) that is anchored to the
+    candidate (depends on it or produces one of its outputs).
+    """
+    relation = lib.dedup_relation(candidate, new_task)
+    if relation != "independent_verification":
+        return relation
+    if str(new_task.get("type") or "") != "verification":
+        return _dedup_fallback_relation(candidate, new_task)
+    if candidate.get("task_id") in set(new_task.get("dependencies") or []):
+        return relation
+    candidate_outputs = {lib.normalize_text(item)
+                         for item in candidate.get("outputs") or []}
+    outputs = {lib.normalize_text(item)
+               for item in new_task.get("outputs") or []}
+    if candidate_outputs and (outputs & candidate_outputs):
+        return relation
+    return _dedup_fallback_relation(candidate, new_task)
+
+
 def _dedup_candidates(pdir, candidate, threshold):
     matches = []
     for other in lib.all_tasks(pdir):
@@ -264,7 +366,7 @@ def _dedup_candidates(pdir, candidate, threshold):
     if not matches:
         return None
     best_similarity, best_task = matches[0]
-    relation = lib.dedup_relation(best_task, candidate)
+    relation = _dedup_relation(best_task, candidate)
     return {
         "relation": relation,
         "related_tasks": [item[1]["task_id"] for item in matches],
@@ -415,7 +517,7 @@ def cmd_create(args, ctx):
             lib.EXIT_USAGE, {"errors": errors})
 
     # v1.5: a published task must be one atomic, independently claimable unit.
-    atomicity = lib.task_atomicity_problems(task)
+    atomicity = task_atomicity_problems(task)
     non_atomic_override = None
     if atomicity:
         if not getattr(args, "allow_non_atomic", False):
@@ -439,54 +541,9 @@ def cmd_create(args, ctx):
     threshold = float(lib.config_get(config,
                                      "defaults.dedup_similarity_threshold", 0.6))
     dedup_record = None
-    candidate_info = None
-    if dedup_mode != "off":
-        candidate_info = _dedup_candidates(pdir, task, threshold)
-        if candidate_info is not None:
-            relation = candidate_info["relation"]
-            dedup_record = {
-                "relation": relation,
-                "related_tasks": candidate_info["related_tasks"],
-                "similarity": candidate_info["similarity"],
-                "checked_at": candidate_info["checked_at"],
-            }
-            task["dedup"] = dedup_record
-            if relation != "independent_verification" and dedup_mode == "strict":
-                raise lib.SwarmError(
-                    "DUPLICATE_TASK",
-                    "%s: %s duplicate of %s (similarity %.3f)"
-                    % (relation, task.get("title"),
-                       candidate_info["_best"]["task_id"],
-                       candidate_info["similarity"]),
-                    lib.EXIT_CONFLICT,
-                    {"relation": relation,
-                     "candidates": candidate_info["_matches"]})
-            warnings.append("dedup: %s with %s (similarity %.3f)"
-                            % (relation, candidate_info["_matches"][0]["task_id"],
-                               candidate_info["similarity"]))
-
-    problems, budget_warnings = _budget_check(
-        pdir, project, lib.all_tasks(pdir), config, task, agent,
-        ctx.session_id)
-    warnings.extend("budget: %s=%s >= %s" % (item["reason"], item["value"],
-                                             item["limit"])
-                    for item in budget_warnings)
+    problems = []
     forced = False
-    if problems:
-        if not getattr(args, "force", False):
-            raise lib.SwarmError(
-                "BUDGET_EXCEEDED",
-                "task creation would exceed budget: %s"
-                % ", ".join("%s=%s>=%s" % (item["reason"], item["value"],
-                                           item["limit"])
-                            for item in problems),
-                lib.EXIT_POLICY, {"problems": problems, "warnings": warnings})
-        forced = True
-        warnings.append("budget gate bypassed with --force")
-
-    final = dict(task)
-    final["dedup"] = dedup_record
-    final["status"] = task["status"]
+    final = None
 
     def build(task_id):
         doc = copy.deepcopy(final)
@@ -510,8 +567,59 @@ def cmd_create(args, ctx):
         lib.require_deadline_allows_create(
             fresh_project,
             allow_delivery=bool(getattr(args, "allow_delivery_task", False)))
+        # F7: dedup and the budget gate used to be checked before this lock, so
+        # two concurrent creates could both pass strict dedup (and the open-task
+        # budget) and publish duplicates. Re-check both inside the lock.
+        tasks_now = lib.all_tasks(pdir)
+        if dedup_mode != "off":
+            candidate_info = _dedup_candidates(pdir, task, threshold)
+            if candidate_info is not None:
+                relation = candidate_info["relation"]
+                dedup_record = {
+                    "relation": relation,
+                    "related_tasks": candidate_info["related_tasks"],
+                    "similarity": candidate_info["similarity"],
+                    "checked_at": candidate_info["checked_at"],
+                }
+                task["dedup"] = dedup_record
+                if (relation != "independent_verification"
+                        and dedup_mode == "strict"):
+                    raise lib.SwarmError(
+                        "DUPLICATE_TASK",
+                        "%s: %s duplicate of %s (similarity %.3f)"
+                        % (relation, task.get("title"),
+                           candidate_info["_best"]["task_id"],
+                           candidate_info["similarity"]),
+                        lib.EXIT_CONFLICT,
+                        {"relation": relation,
+                         "candidates": candidate_info["_matches"]})
+                warnings.append(
+                    "dedup: %s with %s (similarity %.3f)"
+                    % (relation, candidate_info["_matches"][0]["task_id"],
+                       candidate_info["similarity"]))
+        problems, budget_warnings = _budget_check(
+            pdir, fresh_project, tasks_now, config, task, agent,
+            ctx.session_id)
+        warnings.extend("budget: %s=%s >= %s" % (item["reason"], item["value"],
+                                                 item["limit"])
+                        for item in budget_warnings)
+        if problems:
+            if not getattr(args, "force", False):
+                raise lib.SwarmError(
+                    "BUDGET_EXCEEDED",
+                    "task creation would exceed budget: %s"
+                    % ", ".join("%s=%s>=%s" % (item["reason"], item["value"],
+                                               item["limit"])
+                                for item in problems),
+                    lib.EXIT_POLICY,
+                    {"problems": problems, "warnings": warnings})
+            forced = True
+            warnings.append("budget gate bypassed with --force")
+        final = dict(task)
+        final["dedup"] = dedup_record
+        final["status"] = task["status"]
         # A17.3: the first task of an empty project belongs to the planner.
-        if len(lib.all_tasks(pdir)) == 0:
+        if len(tasks_now) == 0:
             lib.check_planning_lease(pdir, agent)
         written = lib.allocate_numbered(pdir, "task", build)
     # A17.3: the planner's first task completes planning; release its lease.
@@ -647,7 +755,7 @@ def cmd_update(args, ctx):
                 "patched task is invalid: %s" % "; ".join(errors[:5]),
                 lib.EXIT_USAGE, {"errors": errors})
         # v1.5: edits may not sneak a non-atomic task back in either.
-        atomicity = lib.task_atomicity_problems(merged)
+        atomicity = task_atomicity_problems(merged)
         if atomicity:
             if not getattr(args, "allow_non_atomic", False):
                 raise lib.SwarmError(
@@ -1032,7 +1140,7 @@ def cmd_lint(args, ctx):
         task_id = task.get("task_id") or "?"
         for error in lib.validate_doc("task", task):
             _append(errors, "SCHEMA_INVALID", "board/tasks/%s.json" % task_id, error)
-        task_atomicity = lib.task_atomicity_problems(task)
+        task_atomicity = task_atomicity_problems(task)
         if task_atomicity:
             _append(warnings, "NON_ATOMIC_TASK",
                     "board/tasks/%s.json" % task_id,
@@ -1361,7 +1469,7 @@ def cmd_split(args, ctx):
         child["parent_task_id"] = args.task
         child["dependencies"] = sorted(set(
             list(child.get("dependencies") or []) + parent_deps))
-        atomicity = lib.task_atomicity_problems(child)
+        atomicity = task_atomicity_problems(child)
         if atomicity:
             raise lib.SwarmError(
                 "NON_ATOMIC_TASK",
@@ -1405,30 +1513,70 @@ def cmd_split(args, ctx):
         lib.require_deadline_allows_create(
             fresh_project,
             allow_delivery=bool(getattr(args, "allow_delivery_task", False)))
-        current = lib.read_task(pdir, args.task)
-        if current.get("version") != parent.get("version"):
-            raise lib.SwarmError(
-                "VERSION_CONFLICT",
-                "version conflict on %s: expected %s, found %s"
-                % (args.task, parent.get("version"), current.get("version")),
-                lib.EXIT_CONFLICT,
-                {"task_id": args.task, "expected": parent.get("version"),
-                 "actual": current.get("version")})
-        for index in range(len(normalized)):
-            written.append(lib.allocate_numbered(pdir, "task",
-                                                 _build_for(index)))
-        child_ids = [doc["task_id"] for doc in written]
-        note = "split into %s: %s" % (", ".join(child_ids),
-                                      getattr(args, "reason", None) or "")
-        merged = copy.deepcopy(current)
-        merged["status"] = "blocked"
-        merged["claim"] = None
-        merged["notes"] = ((merged.get("notes") or "").rstrip()
-                           + "\n" + note).strip()
-        merged_task = lib.write_json_versioned(lib.task_path(pdir, args.task),
-                                               merged, current.get("version"))
-        claimed = lib.read_json(claim_file) if claim_file.is_file() else None
-        if claimed is not None:
+        # F4: take the parent *task* lock (project -> task order, the same order
+        # verify/claim/release use) so renew/start/release/transition cannot
+        # interleave with the parent CAS. Claim publication and the parent
+        # `blocked` write are one critical section; if the parent write fails the
+        # published children are rolled back instead of staying on the market
+        # while the parent is still in_progress.
+        with lib.lock(pdir, "task-{}".format(args.task),
+                      timeout=lib.lock_timeout_of(config),
+                      stale_seconds=lib.stale_lock_of(config)):
+            current = lib.read_task(pdir, args.task)
+            if current.get("version") != parent.get("version"):
+                raise lib.SwarmError(
+                    "VERSION_CONFLICT",
+                    "version conflict on %s: expected %s, found %s"
+                    % (args.task, parent.get("version"),
+                       current.get("version")),
+                    lib.EXIT_CONFLICT,
+                    {"task_id": args.task, "expected": parent.get("version"),
+                     "actual": current.get("version")})
+            if current.get("status") in lib.TERMINAL_TASK_STATUSES:
+                raise lib.SwarmError(
+                    "ILLEGAL_TRANSITION",
+                    "cannot split %s while it is %r"
+                    % (args.task, current.get("status")),
+                    lib.EXIT_USAGE,
+                    {"task_id": args.task, "status": current.get("status")})
+            claimed = lib.read_json(claim_file) if claim_file.is_file() else None
+            if claimed is None or claimed.get("agent_id") != agent:
+                raise lib.SwarmError(
+                    "LEASE_LOST",
+                    "splitting %s requires the live claim held by %s; claim it "
+                    "first" % (args.task, agent),
+                    lib.EXIT_CONFLICT,
+                    {"task_id": args.task,
+                     "holder": (claimed or {}).get("agent_id")})
+            if lib.claim_is_expired(claimed):
+                raise lib.SwarmError(
+                    "LEASE_EXPIRED",
+                    "the claim on %s expired at %s"
+                    % (args.task, claimed.get("lease_until")),
+                    lib.EXIT_CONFLICT, {"task_id": args.task})
+            try:
+                for index in range(len(normalized)):
+                    written.append(lib.allocate_numbered(pdir, "task",
+                                                         _build_for(index)))
+                child_ids = [doc["task_id"] for doc in written]
+                note = "split into %s: %s" % (", ".join(child_ids),
+                                              getattr(args, "reason", None) or "")
+                merged = copy.deepcopy(current)
+                merged["status"] = "blocked"
+                merged["claim"] = None
+                merged["notes"] = ((merged.get("notes") or "").rstrip()
+                                   + "\n" + note).strip()
+                lib.write_json_versioned(lib.task_path(pdir, args.task),
+                                         merged, current.get("version"))
+            except Exception:
+                # F4: no half-split state — remove any children already
+                # published before the parent CAS/write failed.
+                for doc in written:
+                    try:
+                        lib.task_path(pdir, doc["task_id"]).unlink()
+                    except OSError:
+                        pass
+                raise
             lib.archive_claim(pdir, claimed, "released")
             try:
                 claim_file.unlink()

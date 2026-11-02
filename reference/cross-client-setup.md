@@ -85,6 +85,8 @@ python scripts/discover_project.py enter --goal-file <逐字保存的用户文�
 - [ ] `python scripts/swarm.py doctor` 退出 0
 - [ ] `python scripts/swarm.py home` 输出 `C:\Users\<user>\.agent-swarm`
 - [ ] `python scripts/swarm.py verify-share --concurrency 4` 退出 0（本机目录也应通过）
+  - v1.9 起 `hardlink_atomic_publish` 是 **critical**：共享盘不支持硬链接时自检 exit 2，并在 notes 说明
+    `create_json_exclusive` 会降级为直接 O_EXCL 写（崩溃窗口可能留半写 claim/lease）。
 - [ ] 客户端 A 输入目标 → 生成项目与 5–9 个任务
 - [ ] 客户端 B（可稍后）输入同一段 → `joined`，看到 A 的任务与认领
 - [ ] B 能验证 A 的交付（共享同一 home，hash 重算通过）

@@ -81,15 +81,19 @@ JSON and atomic writes
 Locking
     ``lock(base_dir, name, timeout=None, stale_seconds=None)`` context manager
         Directory mutex: atomic ``os.mkdir(<base>/.lock/<name>.lock)``, writes
-        ``owner.json``, exponential backoff with jitter, stale recovery by
-        rename, ``LOCK_TIMEOUT`` (exit 3) on timeout. Missing lock dir on
-        release is not an error. Locks are always released via ``finally``.
+        ``owner.json`` with ``host``/``pid``/``nonce``, exponential backoff with
+        jitter, liveness-aware stale recovery by rename (a same-host live pid is
+        never reclaimed; release/reclaim verify the nonce), ``LOCK_TIMEOUT``
+        (exit 3) on timeout. Missing lock dir on release is not an error. Locks
+        are always released via ``finally``.
 
 Identifiers
     ``slugify(name)``, ``new_project_id(name)``, ``next_numeric_id(names, prefix)``,
     ``allocate_numbered(pdir, kind, build_doc) -> doc`` (caller holds the
     project lock; kinds: ``task|delivery|decision|pheromone|handoff``),
-    ``next_claim_seq(pdir, task_id) -> int`` (caller holds the project lock),
+    ``next_claim_seq(pdir, task_id) -> int`` (caller holds the project lock;
+        a corrupt live claim raises ``SCHEMA_INVALID`` instead of silently
+        reusing a fencing seq),
     ``maximum_numeric_id(pdir, kind) -> int``,
     ``new_fencing_token(claim_seq) -> "<seq>-<8hex>"``,
     ``handoff_seq_for_task(pdir, task_id) -> int``,
@@ -144,6 +148,10 @@ Events
         (``BUDGET_EXCEEDED`` exit 5; exempt types always recorded).
         Returns ``None`` when a duplicate heartbeat was suppressed.
     ``append_event(pdir, event, config=None) -> dict|None``
+        Heartbeat dedupe and the rate window read a process-local, mtime+size
+        validated incremental index of the append-only files, so an append does
+        not re-parse the whole history under the lock; a foreign append,
+        rewrite or truncation triggers a full rebuild.
     ``iter_events(pdir, since_date=None) -> iterator`` (oldest first),
     ``read_event_files(pdir) -> [(path, lineno, text)]``,
     ``last_event_for_agent(pdir, agent_id) -> dict|None``,
@@ -208,6 +216,7 @@ import secrets
 import shutil
 import socket
 import sys
+import threading
 import time
 import traceback
 import unicodedata
@@ -216,7 +225,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.8.0"
+SKILL_VERSION = "1.9.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -314,6 +323,15 @@ STALE_LOCK_SECONDS = 120.0
 # deliberately much shorter than the project lock's 120s.
 VERSION_LOCK_TIMEOUT_SECONDS = 15.0
 VERSION_LOCK_STALE_SECONDS = 60.0
+# Review SW-5: Windows sharing violations (antivirus, a network share, a slow
+# disk) can hold a file for longer than the old ~1.5s retry budget, after which
+# the bare ``PermissionError`` surfaced as a generic INTERNAL (exit 6). Retry
+# with an exponential backoff for a real budget and, when it is exhausted, raise
+# an explicit ``FILE_BUSY`` (exit 3) that names the locked path. The budget is
+# overridable through ``AGENT_SWARM_FILE_RETRY_SECONDS`` (tests / slow shares).
+FILE_RETRY_SECONDS = 10.0
+FILE_RETRY_MIN_DELAY_SECONDS = 0.005
+FILE_RETRY_MAX_DELAY_SECONDS = 0.25
 
 DEFAULT_CONFIG = {
     "version": 1,
@@ -723,22 +741,67 @@ def json_compact(doc):
     return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
 
-def _read_text_with_retry(path):
-    """Read UTF-8 text, retrying transient Windows sharing violations."""
+def _file_retry_seconds():
+    """Effective retry budget; ``AGENT_SWARM_FILE_RETRY_SECONDS`` overrides it."""
+    raw = os.environ.get("AGENT_SWARM_FILE_RETRY_SECONDS")
+    if raw is None:
+        return FILE_RETRY_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return FILE_RETRY_SECONDS
+
+
+def _is_transient_file_error(exc):
+    """True for Windows sharing/lock violations (ERROR_SHARING_VIOLATION etc.)."""
+    return (isinstance(exc, PermissionError)
+            or getattr(exc, "winerror", None) in (5, 32))
+
+
+def _file_retry_delay(attempt):
+    capped = min(attempt, 6)
+    return (min(FILE_RETRY_MAX_DELAY_SECONDS,
+                FILE_RETRY_MIN_DELAY_SECONDS * (2 ** capped))
+            + random.uniform(0.0, 0.003))
+
+
+def _raise_file_busy(path, seconds, last_error):
+    """Review SW-5: explicit error instead of a bare PermissionError/INTERNAL."""
+    raise SwarmError(
+        "FILE_BUSY",
+        "file stayed locked by another process for %.1fs: %s: %s"
+        % (seconds, path, last_error),
+        EXIT_CONFLICT,
+        {"path": str(path), "retry_seconds": seconds,
+         "winerror": getattr(last_error, "winerror", None)})
+
+
+def _read_text_with_retry(path, retry_seconds=None):
+    """Read UTF-8 text, retrying transient Windows sharing violations.
+
+    Review SW-5: the budget defaults to ``FILE_RETRY_SECONDS`` (10s) and is
+    parameterisable per call; exhausting it raises ``FILE_BUSY`` (exit 3)
+    instead of leaking a bare ``PermissionError`` that the CLI would report as
+    an opaque INTERNAL error.
+    """
+    budget = (_file_retry_seconds() if retry_seconds is None
+              else max(0.0, float(retry_seconds)))
+    deadline = time.monotonic() + budget
+    attempt = 0
     last_error = None
-    for attempt in range(25):
+    while True:
         try:
             return path.read_text(encoding="utf-8-sig")
         except FileNotFoundError:
             raise
         except OSError as exc:
-            last_error = exc
-            winerror = getattr(exc, "winerror", None)
-            transient = isinstance(exc, PermissionError) or winerror in (5, 32)
-            if not transient:
+            if not _is_transient_file_error(exc):
                 raise
-            time.sleep(0.005 * (attempt + 1) + random.uniform(0.0, 0.003))
-    raise last_error
+            last_error = exc
+            if time.monotonic() >= deadline:
+                _raise_file_busy(path, budget, last_error)
+            time.sleep(_file_retry_delay(attempt))
+            attempt += 1
 
 
 def read_json(path):
@@ -746,7 +809,9 @@ def read_json(path):
 
     A UTF-8 BOM is tolerated on input (Windows editors add one); files written
     by this library never contain a BOM. Transient Windows sharing violations
-    from concurrent atomic replaces are retried.
+    from concurrent atomic replaces are retried; when the retry budget is
+    exhausted the error is ``FILE_BUSY`` (exit 3, see review SW-5), not a bare
+    INTERNAL.
     """
     path = pathlib.Path(path)
     try:
@@ -754,6 +819,8 @@ def read_json(path):
     except FileNotFoundError:
         raise SwarmError("NOT_FOUND", "file not found: %s" % path,
                          EXIT_NOT_FOUND, {"path": str(path)})
+    except SwarmError:
+        raise
     except OSError as exc:
         raise SwarmError("INTERNAL", "cannot read %s: %s" % (path, exc),
                          EXIT_INTERNAL, {"path": str(path)})
@@ -765,19 +832,25 @@ def read_json(path):
                          EXIT_USAGE, {"path": str(path)})
 
 
-def _replace_with_retry(tmp, path):
+def _replace_with_retry(tmp, path, retry_seconds=None):
+    """``os.replace`` with the SW-5 retry budget; exhaustion -> FILE_BUSY (3)."""
+    budget = (_file_retry_seconds() if retry_seconds is None
+              else max(0.0, float(retry_seconds)))
+    deadline = time.monotonic() + budget
+    attempt = 0
     last_error = None
-    for attempt in range(25):
+    while True:
         try:
             os.replace(str(tmp), str(path))
             return
         except OSError as exc:
-            last_error = exc
-            winerror = getattr(exc, "winerror", None)
-            if not (isinstance(exc, PermissionError) or winerror in (5, 32)):
+            if not _is_transient_file_error(exc):
                 raise
-            time.sleep(0.005 * (attempt + 1) + random.uniform(0.0, 0.003))
-    raise last_error
+            last_error = exc
+            if time.monotonic() >= deadline:
+                _raise_file_busy(path, budget, last_error)
+            time.sleep(_file_retry_delay(attempt))
+            attempt += 1
 
 
 def _atomic_write_text(path, text):
@@ -924,14 +997,106 @@ def create_json_exclusive(path, doc):
 # --------------------------------------------------------------------------- #
 # Directory mutex
 # --------------------------------------------------------------------------- #
+# Review SW-3: stale recovery used to trust only the directory mtime, so a
+# holder stuck in a >STALE_LOCK_SECONDS critical section (slow disk, breakpoint,
+# long GC) could have its lock renamed and deleted, producing two holders; the
+# release path also removed whatever directory happened to sit at the path,
+# which could be a successor's lock. owner.json now carries ``host``/``pid``
+# (liveness probe) plus a random ``nonce`` (ownership check): a same-host live
+# pid is never reclaimed, and both the reclaim and the release re-read the
+# nonce and back off when the directory is no longer ours.
+
+_LOCK_HOST = socket.gethostname().strip().lower()
+_LOCK_OWNER_QUERY = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
+
+
+def _win_pid_alive(pid):
+    """Windows liveness probe: OpenProcess proves whether the pid exists.
+
+    ``os.kill(pid, 0)`` terminates the process on Windows, so it cannot be used
+    here. Access denied (ERROR_ACCESS_DENIED=5) still proves the process exists
+    (it belongs to another user); ERROR_INVALID_PARAMETER (87) means "no such
+    process". Unknown failures are treated as alive, because refusing to reclaim
+    is always safer than stealing a live lock.
+    """
+    try:
+        import ctypes  # local import: only Windows needs it
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int,
+                                         ctypes.c_uint32]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(_LOCK_OWNER_QUERY, 0, int(pid))
+        if handle:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            return True
+        return ctypes.get_last_error() == 5
+    except Exception:  # noqa: BLE001 - a probe must never break the mutex
+        return True
+
+
+def _pid_alive(pid):
+    """Best-effort "is this local pid still running?" (review SW-3)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return _win_pid_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _read_lock_owner(path):
+    """The lock directory's owner.json map ({} when missing or unreadable)."""
+    try:
+        doc = json.loads((pathlib.Path(path) / "owner.json").read_text(
+            encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _lock_owner_alive(owner):
+    """True only when owner.json names this host and the pid is still running."""
+    host = owner.get("host")
+    if not isinstance(host, str) or host.strip().lower() != _LOCK_HOST:
+        return False
+    return _pid_alive(owner.get("pid"))
+
+
+def _lock_is_stale(path, mtime, stale):
+    """Decide whether an existing lock may be reclaimed (review SW-3).
+
+    A same-host owner whose pid is provably alive is *never* reclaimed, however
+    old the directory mtime is. Everyone else (cross-host owner, unreadable
+    owner.json, dead pid) falls back to the mtime budget: liveness cannot be
+    probed across a share, and a just-crashed process still needs the stale
+    window so a crash does not trigger a stampede.
+    """
+    if _lock_owner_alive(_read_lock_owner(path)):
+        return False
+    return (time.time() - mtime) > stale
+
 
 @contextlib.contextmanager
 def lock(base_dir, name, timeout=None, stale_seconds=None):
     """Directory mutex under ``<base_dir>/.lock/<name>.lock``.
 
-    Atomic ``os.mkdir`` acquisition, owner.json metadata, exponential backoff
-    with jitter, stale recovery by rename, LOCK_TIMEOUT (exit 3). Always
-    released in a ``finally`` block. Missing lock dir on release is fine.
+    Atomic ``os.mkdir`` acquisition, owner.json metadata (host/pid/nonce),
+    exponential backoff with jitter, liveness-aware stale recovery by rename,
+    LOCK_TIMEOUT (exit 3). Release and reclaim re-read the owner nonce, so a
+    lock that was reclaimed by someone else is never deleted by its old holder.
+    Always released in a ``finally`` block. Missing lock dir on release is fine.
     """
     base = pathlib.Path(base_dir)
     lock_root = base / ".lock"
@@ -942,6 +1107,7 @@ def lock(base_dir, name, timeout=None, stale_seconds=None):
     deadline = time.monotonic() + timeout
     attempt = 0
     acquired = False
+    owner = None
     while not acquired:
         try:
             os.mkdir(str(path))
@@ -951,14 +1117,35 @@ def lock(base_dir, name, timeout=None, stale_seconds=None):
                 mtime = path.stat().st_mtime
             except FileNotFoundError:
                 continue
-            if (time.time() - mtime) > stale:
-                stale_name = lock_root / ("%s.lock.stale.%x" % (name, int(time.time())))
+            if _lock_is_stale(path, mtime, stale):
+                observed = _read_lock_owner(path)
+                stale_name = lock_root / ("%s.lock.stale.%x.%s" % (
+                    name, int(time.time()), secrets.token_hex(2)))
+                renamed = False
                 try:
                     os.rename(str(path), str(stale_name))
-                    shutil.rmtree(str(stale_name), ignore_errors=True)
+                    renamed = True
+                except FileNotFoundError:
+                    pass
                 except OSError:
                     pass
-                continue
+                if renamed:
+                    moved = _read_lock_owner(stale_name)
+                    if ((moved.get("nonce") or observed.get("nonce"))
+                            and moved.get("nonce") != observed.get("nonce")):
+                        # We renamed a successor's fresh lock (it was
+                        # re-acquired between our staleness check and the
+                        # rename): put it back untouched instead of deleting
+                        # someone else's mutex.
+                        try:
+                            if not path.exists():
+                                os.rename(str(stale_name), str(path))
+                        except OSError:
+                            pass
+                    else:
+                        shutil.rmtree(str(stale_name), ignore_errors=True)
+                # Fall through to the deadline check/backoff: a lock that keeps
+                # racing back into existence must time out, not spin forever.
             if time.monotonic() >= deadline:
                 raise SwarmError(
                     "LOCK_TIMEOUT",
@@ -974,25 +1161,32 @@ def lock(base_dir, name, timeout=None, stale_seconds=None):
     try:
         owner = {
             "pid": os.getpid(),
-            "host": socket.gethostname(),
+            "host": _LOCK_HOST,
+            "nonce": secrets.token_hex(8),
             "agent_id": os.environ.get("AGENT_SWARM_AGENT", ""),
             "acquired_at": ts_str(),
         }
         try:
             (path / "owner.json").write_text(json_compact(owner), encoding="utf-8")
         except OSError:
-            pass
+            # Without owner.json we cannot prove ownership on release; leave the
+            # directory for the stale sweep instead of risking a successor's
+            # lock. (Writing owner.json in an acquired dir essentially never
+            # fails; this is the conservative branch.)
+            owner = None
         yield path
     finally:
-        if acquired:
-            try:
-                (path / "owner.json").unlink()
-            except OSError:
-                pass
-            try:
-                os.rmdir(str(path))
-            except OSError:
-                pass
+        if acquired and owner is not None:
+            current = _read_lock_owner(path)
+            if current.get("nonce") == owner.get("nonce"):
+                try:
+                    (path / "owner.json").unlink()
+                except OSError:
+                    pass
+                try:
+                    os.rmdir(str(path))
+                except OSError:
+                    pass
 
 
 # --------------------------------------------------------------------------- #
@@ -1397,6 +1591,32 @@ def allocate_numbered(pdir, kind, build_doc, path_fn=None):
                      EXIT_INTERNAL)
 
 
+def _live_claim_seq(live):
+    """``claim_seq`` of the live claim file, or 0 when it is not there.
+
+    Review SW-4: a corrupt live claim must never be swallowed — silently
+    treating it as 0 reuses a fencing seq, which is exactly the ambiguity
+    fencing is meant to rule out. Only the benign "claimed then released while
+    we were looking" race (NOT_FOUND) falls back to the history maximum; any
+    other read/parse error propagates so the caller can repair the claim file.
+    """
+    try:
+        doc = read_json(live)
+    except SwarmError as exc:
+        if exc.code == "NOT_FOUND":
+            return 0
+        raise
+    value = doc.get("claim_seq") if isinstance(doc, dict) else None
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        raise SwarmError(
+            "SCHEMA_INVALID",
+            "live claim %s has an invalid claim_seq %r; refusing to reuse a "
+            "fencing sequence - repair or remove the claim file" % (live, value),
+            EXIT_USAGE, {"path": str(live), "claim_seq": value})
+
+
 def next_claim_seq(pdir, task_id):
     """Next claim_seq for a task (max of history + live) + 1. Project lock held."""
     history_dir = pathlib.Path(pdir) / "board" / "claims" / "history"
@@ -1409,10 +1629,7 @@ def next_claim_seq(pdir, task_id):
                 best = max(best, int(match.group(1)))
     live = claim_path(pdir, task_id)
     if live.is_file():
-        try:
-            best = max(best, int(read_json(live).get("claim_seq") or 0))
-        except Exception:
-            pass
+        best = max(best, _live_claim_seq(live))
     return best + 1
 
 
@@ -3074,11 +3291,264 @@ def iter_events(pdir, since_date=None):
             yield doc
 
 
+# --------------------------------------------------------------------------- #
+# Event append index (review SW-6)
+# --------------------------------------------------------------------------- #
+# ``append_event`` used to materialize and parse *every* event file inside the
+# ``events`` lock on each append (heartbeat dedupe + per-agent rate limit), i.e.
+# O(E) per append -> O(E^2) over a busy project, and it kept the lock held while
+# parsing (which fed SW-3). The process-local index below is built with one full
+# scan on cold start and then kept current incrementally: files are fingerprinted
+# by (size, mtime_ns), only a growing newest day file is read from its previous
+# offset, and any other change (rewrite, truncation, deletion, a new file in the
+# middle) falls back to a full rebuild. The JSONL files remain the single source
+# of truth; the index is only a cache, so a stale or corrupt index can never
+# change a heartbeat/rate decision, it only costs a rescan.
+#
+# Residual: the cache is per process. A fresh CLI process still pays one cold
+# scan; long-lived emitters (``enter``/``follow`` loops, scripts that emit
+# several events) amortize it. Persisting the cursor would be a follow-up.
+
+_EVENT_INDEX = {}
+_EVENT_INDEX_LOCK = threading.RLock()
+_EVENT_INDEX_MAX_PROJECTS = 64
+
+
+def _event_index_key(pdir):
+    return os.path.normcase(os.path.abspath(str(pdir)))
+
+
+def _event_file_states(events_dir):
+    """``[(name, size, mtime_ns)]`` for ``*.jsonl``, oldest (by name) first."""
+    states = []
+    try:
+        with os.scandir(str(events_dir)) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".jsonl"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                states.append((entry.name, stat.st_size, stat.st_mtime_ns))
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise SwarmError(
+            "INTERNAL", "cannot scan the events directory %s: %s"
+            % (events_dir, exc), EXIT_INTERNAL, {"path": str(events_dir)})
+    states.sort(key=lambda item: item[0])
+    return states
+
+
+def _read_event_chunk(path, offset):
+    """Read from *offset*; return ``(complete_lines, new_offset)``.
+
+    Only whole lines are consumed: a concurrent append that left a partial line
+    at EOF is re-read on the next refresh instead of being cached as garbage.
+    """
+    try:
+        with open(str(path), "rb") as handle:
+            handle.seek(offset)
+            raw = handle.read()
+    except OSError:
+        return b"", offset
+    cut = raw.rfind(b"\n")
+    if cut < 0:
+        return b"", offset
+    chunk = raw[:cut + 1]
+    return chunk, offset + len(chunk)
+
+
+def _parse_event_lines(chunk):
+    events = []
+    for line in chunk.decode("utf-8", "replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(doc, dict):
+            events.append(doc)
+    return events
+
+
+_EVENT_TAIL_BYTES = 256
+
+
+def _event_tail_hash(path, consumed):
+    """sha256 of the last <=256 cached bytes, used to prove a prefix is intact.
+
+    Appending only extends the file, so the bytes before the cached offset must
+    still hash the same. A rewrite (even one that keeps a same-looking size, e.g.
+    newline style changes) alters the tail and forces a full rebuild instead of
+    being mistaken for an append.
+    """
+    start = max(0, consumed - _EVENT_TAIL_BYTES)
+    try:
+        with open(str(path), "rb") as handle:
+            handle.seek(start)
+            raw = handle.read(consumed - start)
+    except OSError:
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _empty_event_index():
+    return {"files": {}, "last": {}, "series": {}, "count": 0}
+
+
+def _index_events(index, events):
+    for event in events:
+        agent = event.get("agent_id")
+        agent = agent if isinstance(agent, str) else ""
+        index["last"][agent] = event
+        try:
+            epoch = parse_ts(event.get("ts")).timestamp()
+        except (TypeError, ValueError):
+            epoch = None
+        index["series"].setdefault(agent, []).append((epoch, event.get("type")))
+        index["count"] += 1
+
+
+def _event_scan_full(events_dir, states):
+    index = _empty_event_index()
+    for name, _size, mtime_ns in states:
+        path = events_dir / name
+        chunk, consumed = _read_event_chunk(path, 0)
+        index["files"][name] = {"size": consumed, "mtime_ns": mtime_ns,
+                                "tail_hash": _event_tail_hash(path, consumed)}
+        if chunk:
+            _index_events(index, _parse_event_lines(chunk))
+    return index
+
+
+def _event_index_matches(index, states):
+    files = index["files"]
+    if set(files) != {name for name, _size, _mtime in states}:
+        return False
+    for name, size, mtime_ns in states:
+        cached = files[name]
+        if cached["size"] != size or cached["mtime_ns"] != mtime_ns:
+            return False
+    return True
+
+
+def _event_index_can_append(events_dir, index, states):
+    """True only when the newest day file grew and its cached prefix is intact."""
+    names = [name for name, _size, _mtime in states]
+    if set(index["files"]) != set(names):
+        return False
+    changed = []
+    for position, (name, size, mtime_ns) in enumerate(states):
+        cached = index["files"][name]
+        if cached["size"] != size or cached["mtime_ns"] != mtime_ns:
+            changed.append(position)
+    if not changed:
+        return True
+    if changed != [len(states) - 1]:
+        return False
+    name, size, _mtime = states[-1]
+    cached = index["files"][name]
+    if size <= cached["size"]:
+        return False
+    return _event_tail_hash(events_dir / name, cached["size"]) == cached["tail_hash"]
+
+
+def _event_index(pdir):
+    """Return the process-local event index for *pdir*, refreshing if stale."""
+    events_dir = pathlib.Path(pdir) / "board" / "events"
+    key = _event_index_key(pdir)
+    states = _event_file_states(events_dir)
+    with _EVENT_INDEX_LOCK:
+        index = _EVENT_INDEX.get(key)
+        if index is not None and _event_index_matches(index, states):
+            return index
+        if (index is not None
+                and _event_index_can_append(events_dir, index, states)):
+            for name, size, mtime_ns in states:
+                path = events_dir / name
+                cached = index["files"].get(name)
+                if (cached is not None and cached["size"] == size
+                        and cached["mtime_ns"] == mtime_ns):
+                    continue
+                offset = cached["size"] if cached is not None else 0
+                chunk, consumed = _read_event_chunk(path, offset)
+                if chunk:
+                    _index_events(index, _parse_event_lines(chunk))
+                index["files"][name] = {
+                    "size": consumed, "mtime_ns": mtime_ns,
+                    "tail_hash": _event_tail_hash(path, consumed)}
+            return index
+        index = _event_scan_full(events_dir, states)
+        if key not in _EVENT_INDEX and len(_EVENT_INDEX) >= _EVENT_INDEX_MAX_PROJECTS:
+            _EVENT_INDEX.pop(next(iter(_EVENT_INDEX)), None)
+        _EVENT_INDEX[key] = index
+        return index
+
+
+def _event_index_note_append(pdir, event, path, line_bytes):
+    """Fold one just-appended line into the cached index (append fast path)."""
+    key = _event_index_key(pdir)
+    with _EVENT_INDEX_LOCK:
+        index = _EVENT_INDEX.get(key)
+        if index is None:
+            return
+        name = path.name
+        try:
+            stat = path.stat()
+        except OSError:
+            _EVENT_INDEX.pop(key, None)
+            return
+        cached = index["files"].get(name)
+        if cached is None:
+            # A brand-new day file is acceptable only at the end of the file
+            # order; anything else means the index is out of date.
+            if index["files"] and name <= max(index["files"]):
+                _EVENT_INDEX.pop(key, None)
+                return
+        elif cached["size"] != stat.st_size - line_bytes:
+            # Another writer touched the file (or our cache was behind already):
+            # drop the cache and let the next refresh rebuild it.
+            _EVENT_INDEX.pop(key, None)
+            return
+        tail_hash = _event_tail_hash(path, stat.st_size)
+        if tail_hash is None:
+            _EVENT_INDEX.pop(key, None)
+            return
+        _index_events(index, [event])
+        index["files"][name] = {"size": stat.st_size,
+                                "mtime_ns": stat.st_mtime_ns,
+                                "tail_hash": tail_hash}
+
+
+def _event_series_count(index, agent_id, seconds, exclude_exempt=False):
+    """Count *agent_id*'s events inside the last *seconds* (index view)."""
+    now_epoch = now_utc().timestamp()
+    series = index["series"].get(agent_id) or ()
+    count = 0
+    for epoch, event_type in reversed(series):
+        if exclude_exempt and event_type in EVENT_RATE_EXEMPT:
+            continue
+        if epoch is None:
+            continue
+        if (now_epoch - epoch) > seconds:
+            break
+        count += 1
+    return count
+
+
 def last_event_for_agent(pdir, agent_id):
-    for event in reversed(list(iter_events(pdir))):
-        if event.get("agent_id") == agent_id:
-            return event
-    return None
+    """Last event (any type) recorded for *agent_id*, or None.
+
+    Served from the SW-6 index; the returned copy cannot mutate the cache.
+    """
+    with _EVENT_INDEX_LOCK:
+        event = _event_index(pdir)["last"].get(agent_id)
+        return copy.deepcopy(event) if isinstance(event, dict) else None
 
 
 def count_agent_events_since(pdir, agent_id, seconds=60, exclude_exempt=False):
@@ -3086,26 +3556,20 @@ def count_agent_events_since(pdir, agent_id, seconds=60, exclude_exempt=False):
 
     ``exclude_exempt=True`` skips EVENT_RATE_EXEMPT types, so a burst of
     exempt events (task.completed, delivery.verified, ...) does not consume the
-    rate budget that is meant to limit chatty progress/status events.
+    rate budget that is meant to limit chatty progress/status events. Served
+    from the SW-6 index (same semantics as the previous full-file scan).
     """
-    now = now_utc()
-    count = 0
-    for event in reversed(list(iter_events(pdir))):
-        if event.get("agent_id") != agent_id:
-            continue
-        if exclude_exempt and event.get("type") in EVENT_RATE_EXEMPT:
-            continue
-        try:
-            if (now - parse_ts(event.get("ts"))).total_seconds() > seconds:
-                break
-        except ValueError:
-            continue
-        count += 1
-    return count
+    with _EVENT_INDEX_LOCK:
+        index = _event_index(pdir)
+        return _event_series_count(index, agent_id, seconds, exclude_exempt)
 
 
 def append_event(pdir, event, config=None):
-    """Append one event under the ``events`` lock (fsync, append-only)."""
+    """Append one event under the ``events`` lock (fsync, append-only).
+
+    Heartbeat dedupe and the per-agent rate limit read the SW-6 incremental
+    index instead of re-parsing every event file under the lock.
+    """
     config = config or DEFAULT_CONFIG
     pdir = pathlib.Path(pdir)
     errors = validate_doc("event", event)
@@ -3115,8 +3579,9 @@ def append_event(pdir, event, config=None):
                          EXIT_USAGE, {"errors": errors})
     with lock(pdir, "events", timeout=lock_timeout_of(config),
               stale_seconds=stale_lock_of(config)):
+        index = _event_index(pdir)
         if event.get("type") == "agent.heartbeat":
-            previous = last_event_for_agent(pdir, event.get("agent_id"))
+            previous = index["last"].get(event.get("agent_id"))
             if previous and previous.get("type") == "agent.heartbeat":
                 try:
                     delta = (parse_ts(event.get("ts"))
@@ -3130,8 +3595,8 @@ def append_event(pdir, event, config=None):
                 limit = int(config_get(config, "defaults.max_events_per_minute", 40))
             except (TypeError, ValueError):
                 limit = 40
-            if count_agent_events_since(pdir, event.get("agent_id"), 60,
-                                        exclude_exempt=True) >= limit:
+            if _event_series_count(index, event.get("agent_id"), 60,
+                                   exclude_exempt=True) >= limit:
                 raise SwarmError(
                     "BUDGET_EXCEEDED",
                     "event rate limit hit for agent %s (%d events/minute)"
@@ -3141,10 +3606,12 @@ def append_event(pdir, event, config=None):
         path = events_day_path(pdir, event.get("ts"))
         path.parent.mkdir(parents=True, exist_ok=True)
         line = json_compact(event) + "\n"
+        line_bytes = len(line.encode("utf-8"))
         with open(path, "a", encoding="utf-8", newline="\n") as fh:
             fh.write(line)
             fh.flush()
             os.fsync(fh.fileno())
+        _event_index_note_append(pdir, event, path, line_bytes)
     return event
 
 

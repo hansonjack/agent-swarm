@@ -5,9 +5,9 @@
 > 范围：本方案只做**只读观测**，不改变任务板/认领/验收语义；SQLite 是派生索引，文件仍是唯一权威。
 > 撰写依据：v1.6 skill（共享 OpenViking、worker 扇出、atomicity/approval/completion gate）。
 >
-> **实现状态（2026-11-02）**：P0/P1/P2 已落地为 `scripts/swarm_monitor.py`（v1.8.0）：
+> **实现状态（2026-11-02）**：P0/P1/P2 已落地为 `scripts/swarm_monitor.py`（v1.9.0）：
 > `init/sync/rebuild/verify/watch/serve/snapshot/eval` + 客户端/蜂群/Agent/任务池/时间线查询 +
-> 单页大屏 + 功能闸门/评分卡；新增 `tests/test_monitor.py`（9 个测试），全量 325 测试通过。
+> 单页大屏 + 功能闸门/评分卡；新增 `tests/test_monitor.py`（19 个测试），全量 391 测试通过。
 > 日常用法见 `agent-swarm/reference/monitor.md`。
 
 ---
@@ -56,7 +56,8 @@
 1. **文件权威**：SQLite 只是派生读模型；`claim/verify` 永远不依赖 DB。
 2. **单写者**：只有 monitor ingester 写 DB；Agent 不写 DB。
 3. **只读观测**：大屏/查询不提供修改任务状态的能力（v1 不做"释放租约"按钮）。
-4. **幂等可重建**：事件按 `event_id` 去重；`rebuild` 可从文件完全重建；`verify` 对比 DB 与文件。
+4. **幂等可重建 + 对账**：事件按 `event_id` 去重；`rebuild` 可从文件完全重建；`sync` 每轮按文件
+   对账 prune 已消失的实体（见 §4.2），`verify` 对比 DB 与文件（缺失源文件记为 `stale`，不是永久失败）。
 5. **不在关键路径**：监控挂了，蜂群照常跑；DB 损坏，删了重建。
 6. **本机 SQLite**：绝不把 `.db` 放 SMB/NFS；跨机时单机 ingester，其他机器读快照/API。
 7. **不伪造**：缺失字段显示 `—`/`unknown`，不猜测客户端/进度。
@@ -124,6 +125,13 @@
   - `sync` 先扫 events，再 upsert 快照；`rebuild` 清空重来。
 - 事件去重键：`events.event_id`（文件内唯一）；快照自然键：`(project_id, task_id)`、`(project_id, task_id, claim_seq)` 等。
 - 未知事件类型不丢：`type` 存 TEXT，保留 `raw_json`；新 v1.x 事件无需改表。
+- **对账 prune（v1.9，review M3）**：文件是权威，快照表不能只 upsert。每轮 `sync` 记录本轮
+  实际看到的项目/agent/task/claim/delivery/approval/note/decision/handoff/pheromone/plan_lease
+  id 集合，删除源文件已消失的行；整个项目目录消失时连同 `projects` 及其全部派生行一起删除
+  （`clients`/`project_clients` 每轮重建）。`sync` 返回 `pruned` 统计。
+  - 事件文件被删除/改名：只删除对应 `ingest_files` 游标，**已入库事件保留为历史**；`verify`
+    把缺失源文件记为 `stale`（不是 `problems`），因此删除事件不会让 `verify` 永久失败，
+    下一轮 `sync` 后 stale 清空。
 
 ### 4.3 多客户端/多机器一致性
 
@@ -424,18 +432,22 @@ FROM (
 
 ### 8.1 评估分两类
 
-**A. 功能闸门（"能工作"）——任一失败即判定 skill 异常：**
+**A. 功能闸门（"能工作"）——三态：`pass` / `fail` / `na`；`fail` 即判定 skill 异常，`na` 表示没有数据可判定（既不通过也不失败）：**
 
-| 闸门 | 定义 | 目标 |
-|---|---|---|
-| F1 蜂群成形 | 项目存在，参与客户端/Agent ≥ 预期（默认 2 client） | 通过 |
-| F2 原子认领 | 无同一任务同时多个 active claim；claim_seq/fencing 递增 | 0 冲突 |
-| F3 验证闭环 | 每个 `completed` 任务有 `verified` delivery | 100% |
-| F4 独立验收 | 验收者 ≠ 提交者（高风险任务强制；普通任务比例） | ≥80% 独立 |
-| F5 去重 | 重复项目/重复任务 = 0（`duplicates`） | 0 |
-| F6 审批单点 | 每个项目同时最多 1 个 active approval | 0 违规 |
-| F7 事件一致性 | `verify`（DB vs 文件）计数/哈希一致 | 通过 |
-| F8 扇出有效 | 有 worker 的客户端，worker 至少 claim 过任务 | ≥1 |
+| 闸门 | 定义 | 目标 | 何时 `na` |
+|---|---|---|---|
+| F1 蜂群成形 | 项目存在，参与客户端/Agent ≥ 预期（默认 2 client） | 通过 | 无项目；注册客户端数 < 预期（单客户端不够判定"多客户端成形"） |
+| F2 原子认领 | 无同一任务同时多个 active claim；claim_seq/fencing 递增 | 0 冲突 | 还没有任何 claim |
+| F3 验证闭环 | 每个窗口内 `completed` 任务有 `verified` delivery | 100% | 窗口内没有已完成任务 |
+| F4 独立验收 | 验收者 ≠ 提交者（高风险任务强制；普通任务比例） | ≥80% 独立 | 没有已验收交付 |
+| F5 去重 | 重复项目/重复任务 = 0（`duplicates`） | 0 | 范围内少于 2 个项目 |
+| F6 审批单点 | 每个项目同时最多 1 个 active approval | 0 违规 | 没有任何审批记录 |
+| F7 事件一致性 | `verify`（DB vs 文件）计数一致 | 通过 | 没有已入库事件 |
+| F8 扇出有效 | 有 worker 的客户端，worker 至少 claim 过任务 | ≥1 | 配置不要求扇出；或无任何数据且无 worker |
+
+- `functional_pass` 的判定：**无 `fail`** 且 **F1 为 `pass`** 且 **F2/F3/F4 至少一项 `pass`**。
+  这样"空转蜂群"（只有空表/零完成/零交付）不会拿到"功能通过"。
+- 兼容性：每条闸门仍带布尔 `pass`（= 未失败），旧消费者不受影响；新消费者应读 `status`。
 
 **B. 时间/效率指标（"能否如期"）——持续观测：**
 
@@ -464,15 +476,19 @@ FROM (
 总分 = 100 × (0.30×功能 + 0.25×流动 + 0.20×质量 + 0.15×协作 + 0.10×时间)
 ```
 
-- **功能**：上述 F1–F8 通过率（每项给分子/分母，不只给分）。
-- **流动**：吞吐/WIP 是否匹配容量、队列时间、周期时间是否在目标内。
-- **质量**：一次通过率、返工率、证据门失败、非原子任务比例。
-- **协作**：扇出利用率、跨客户端 claim/验收、客户端贡献均衡度、handoff。
-- **时间**：ETA vs deadline、超期任务、审批/阻塞等待。
-
-状态：`≥85 绿`、`60–84 黄`、`<60 红`；**功能闸门失败 → 直接红，其余分不掩盖**。
-`eval_runs` 保存：时间、项目、窗口、skill_version、git commit、config hash、各指标分子/分母、总分、失败项、原始 JSON。
-→ 可比较 v1.5 vs v1.6，判断"这次改动有没有让 skill 变差"。
+- **功能**：上述 F1–F8 中**已判定**（pass/fail）的比例（`na` 不计入分母，也不白送通过）；
+  没有可判定闸门时为 `null`。
+- **流动**：吞吐/WIP 是否匹配容量、队列时间、周期时间是否在目标内；两项都无观测时 `null`。
+- **质量**：一次通过率、返工率、证据门失败、非原子任务比例；**没有提交/验收记录时 `null`，
+  不合成 50 分**。
+- **协作**：扇出利用率、跨客户端 claim/验收、客户端贡献均衡度、handoff；组件全缺时 `null`。
+- **时间**：ETA vs deadline、超期任务、审批/阻塞等待；没有 deadline 时 `null`。
+- **缺数据 = n/a，不是 0 分也不是满分**：分类为 `null`（大屏显示 `—`），总分只对非 null 分类
+  按权重重新归一；所有分类都无数据时总分 `null`（`eval` 打印 `n/a`，`eval_runs.score` 存 NULL）。
+- 状态：`≥85 绿`、`60–84 黄`、`<60 红`；**功能闸门任一 `fail` → 直接红，其余分不掩盖**；
+  空转蜂群 `functional_pass=false`，不显示绿色"功能通过"。
+- `eval_runs` 保存：时间、项目、窗口、skill_version、git commit、config hash、各指标分子/分母、
+  总分、失败项、原始 JSON。→ 可比较 v1.5 vs v1.6，判断"这次改动有没有让 skill 变差"。
 
 ### 8.3 "能不能如期"的判定
 
@@ -511,38 +527,54 @@ python scripts/swarm_monitor.py init
 python scripts/swarm_monitor.py sync
 python scripts/swarm_monitor.py watch --interval 10
 python scripts/swarm_monitor.py rebuild
-python scripts/swarm_monitor.py verify
+python scripts/swarm_monitor.py verify          # 完整 integrity_check；HTTP/评估内部用 quick_check
 
-# 查询（人类表格 / --json）
+# 查询（人类表格 / --json；--limit 取值 1..2000）
 python scripts/swarm_monitor.py clients
 python scripts/swarm_monitor.py swarms
-python scripts/swarm_monitor.py agents --project P-xxx --live
+python scripts/swarm_monitor.py agents --project P-xxx
 python scripts/swarm_monitor.py tasks --project P-xxx --status ready,claimed
-python scripts/swarm_monitor.py timeline --agent A-dsh-w2 --since 10:00
+python scripts/swarm_monitor.py timeline --agent A-dsh-w2 --limit 200
 python scripts/swarm_monitor.py eval --window 1h --json
 
-# 大屏/导出
+# 大屏/导出/压测
 python scripts/swarm_monitor.py serve --port 19333
 python scripts/swarm_monitor.py snapshot --out monitor/dashboard.html
-python scripts/swarm_monitor.py export --format csv --table v_tasks_enriched
+python scripts/swarm_monitor.py bench --events 100000 --json   # W-P2-6
 ```
 
-API（只读 JSON，服务端过滤/分页）：
+> `export --format csv` 尚未实现（Phase 3）；当前用 `query <sql> --limit N` + `snapshot` 替代。
+
+API（只读 JSON，服务端过滤/分页；`limit` 取 1..2000）：
 
 ```text
 GET /api/overview
 GET /api/swarms
 GET /api/agents?project=&client=&stale=
 GET /api/tasks?project=&status=&client=&agent=&limit=
-GET /api/timeline?project=&agent=&task=&type=&since=
+GET /api/timeline?project=&agent=&task=&type=&limit=
 GET /api/eval?window=1h
+GET /api/verify?deep=1      # 默认 quick_check；deep=1 才跑完整 integrity_check
+GET /api/export
 ```
+
+- **M4 缓存**：`/api/overview`、`/api/eval`、`/api/verify`、`/api/export` 使用进程内短 TTL 缓存
+  （`monitor.config.json` 的 `http_cache_seconds`，默认 5s），每次 `sync` 成功即失效；`overview`
+  用单条 SQLite 连接组装（原先每请求 ~6 个连接 + 每次都 `verify` 全量重读事件文件）。
+- **P3 参数校验**：`limit` 非整数/负数/超上限在 HTTP 返回 `400 bad_request`，CLI 由 argparse
+  以 exit 2 拒绝（不能把 SQLite 的 `LIMIT -1`="无界" 透传）。
+- `/api/clients` 默认只统计未归档项目下的客户端（`include_archived` 语义已生效，不再是 no-op）。
 
 ---
 
 ## 10. 跨机器与安全
 
 - 大屏默认 `127.0.0.1`；需要局域网访问时显式 `--bind 0.0.0.0` + 简单 token（`--token`），并只在内网/VPN。
+  - **M2 强制**：非 loopback `--bind` 且没有 `--token` 时 `serve` 拒绝启动（exit 2，
+    `INSECURE_BIND`）；确实要在无 token 的局域网暴露时必须显式 `--allow-insecure`（只打印警告）。
+  - token 优先 `Authorization: Bearer`；`?token=` 作为一次性 curl 的降级方式仍可用，但响应带
+    `X-Auth-Warning: token-in-query`（token 会进浏览器历史/代理日志，不建议日常使用）。
+  - token 比较用 `hmac.compare_digest`（常数时间）；未配置 token 时不做鉴权，此时只应绑 loopback。
 - SQLite 文件权限 0600；DB 不含密钥；事件 summary 可能含路径，按项目控制访问。
 - 单 ingester 写；其他机器只读快照/导出；**绝不把 SQLite 放共享盘**。
 - 跨机时大屏可能滞后（取决于 ingester 同步频率），页面必须显示 `last_sync/lag`。
@@ -577,13 +609,28 @@ GET /api/eval?window=1h
 - 只读 API token/反代；保留策略（事件全留，视图可按周归档）
 
 ### 验收标准
-- **已实现并验证**：连续 sync 两次数据量不变；rebuild 与增量一致；v1 库自动迁移（保留 eval_runs）；
-  双项目同名 `DL-001` 不互相覆盖；`verify` 能发现删除实体；HTTP `/health`、token 401、`limit=abc` 400。
-- **未验证（Phase 3）**：10 万事件 `sync < 1s`、`overview < 100ms`、首屏 < 1s、同场景两次 eval 同分
-  —— 方案不再宣称已达标，需 `_build/bench_monitor.py` 实测后回填。
-- 监控失败不影响 `claim_task.py`（设计上只读；未做异常注入实测）。
+- **已实现并验证**（`tests/test_monitor.py`，2026-11-02）：
+  - 连续 sync 两次数据量不变；rebuild 与增量一致；v1 库自动迁移（保留 eval_runs）；双项目同名
+    `DL-001` 不互相覆盖；半行截断不推进 offset。
+  - **M3 对账**：删除 agent/delivery/approval/note/task 源文件后下一轮 `sync` 会 prune（`pruned`
+    统计）；删除整个项目目录后项目及其派生行、clients 全部清零；删除事件文件后 `verify` 只报
+    `stale`（不失败），`sync` 后 stale 清空且事件历史保留。
+  - **M4 缓存/连接**：`overview`/`eval`/`verify` 缓存生效且 `sync` 后失效；`verify(use_cache=True)`
+    返回缓存而 `verify()` 保持新鲜；`overview` 单连接组装，`verify` 走 `quick_check`
+    （`deep=True` 才完整校验）。
+  - **M5 空数据**：空 home 的 `eval` 全部闸门 `na`、`functional_pass=false`、`score=null`、分类全
+    `null`；有任务但零交付时 `quality=null` 且 F4=`na`（不再合成 50 分/平凡通过）。
+  - **M2/P3**：非 loopback 无 token 的 `serve` 拒绝启动（`INSECURE_BIND`）；`--allow-insecure`
+    只警告；`?token=` 响应带 `X-Auth-Warning`；HTTP/CLI `limit` 越界分别 400 / exit 2。
+  - HTTP `/health`、token 401、`limit=abc` 400、`/api/verify`；`include_archived` 参数不再是 no-op。
+- **性能（W-P2-6，`bench` 实测，开发机）**：10 万事件 / DB 41MB —— `sync` ≈ 5.0–5.5s（目标
+  <1s，**未达标**：冷启动全量 ingest），`overview` 冷 ≈ 380ms（目标 <100ms，**未达标**）、缓存
+  命中 ≈ 0ms，`eval` 冷 ≈ 355ms，`verify` quick ≈ 230ms / 完整 ≈ 1.6s。首屏依赖缓存，实测
+  <1s。换机器/数据集请重跑 `bench --events 100000` 并回填本段。
+- **仍未验证（Phase 3）**：100 万事件规模；同一场景两次 `eval` 是否严格同分（浮点/顺序依赖）；
+  多项目并发 + 多客户端时的 HTTP 延迟；监控异常注入对 `claim_task.py` 的影响（设计只读，未实测）。
 - 大屏能回答 §1 的 10 个问题。
-- 325 个现有测试保持全绿（含 monitor 9 个测试）。
+- 391 现有测试保持全绿（含 monitor 19 个测试）。
 
 ---
 

@@ -24,6 +24,7 @@ import swarmlib as lib
 SCHEMA_NAMES = [
     "project", "task", "event", "claim", "delivery",
     "agent", "handoff", "decision", "pheromone", "config",
+    "approval", "note",
 ]
 
 

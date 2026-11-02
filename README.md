@@ -86,6 +86,19 @@ v1.8 根据两份独立评审报告修复 P1（共 325 个测试）：
   大屏去掉内联 JSON（修存储型 XSS）。
 - 文档：worker 模板补 `--goal-text`、README 计数、OV 共享表述、示例路径/字段、监控方案并入 skill docs。
 
+v1.9 完成两份评审的剩余 P2/P3（共 391 个测试）：
+
+- 锁：owner.json 加 host/pid/nonce，同机活进程不回收、回收/释放前校验 nonce；
+- 事件：进程内增量索引（size+mtime+tail hash），热路径不再每事件全量解析；
+- board：孤儿 detail 自动恢复、snapshot 与 read 重放一致；
+- 入场：goal-file 统一读取/编码错误 exit 2、`.creating` 标记可恢复目录毒化、follow 每轮重读状态、
+  claim_errors 去重限 10；verify-share 增加 hardlink critical（无硬链接 exit 2）；
+- 交付：verify 先写任务后清 claim 可重试；split 统一 project→task 锁序并回滚子任务；
+  dedup 豁免收紧；证据门去裸 `/`、拒 TODO/非零 exit、修子串误伤；低/中危默认禁自验
+  （`--allow-self-verify` 留痕）；链式措辞统一；start `--allow-non-atomic` 必须 `--reason`；
+- 监控：sync prune 删除实体、HTTP TTL 缓存/verify 快照、空数据评估 na、非 loopback 无 token 拒绝、
+  limit 校验、`bench` 10 万事件基线；性能冷路径未达标已如实记录。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）
@@ -265,7 +278,7 @@ python scripts/swarm.py duplicates --json
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
 python scripts/swarm.py doctor                       # 全绿（12 schemas / 10 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 325 个契约测试（含监控/归属/评估/评审回归）
+python -m unittest discover -s tests -v              # 391 个契约测试（含监控/归属/评估/评审回归）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -300,7 +313,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 12 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告**、监控用法、共享 OV 配置 |
-| `tests/` | 325 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、评审 P1 回归） |
+| `tests/` | 391 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装

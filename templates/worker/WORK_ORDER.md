@@ -61,7 +61,7 @@ python scripts/board.py snapshot --project {{PROJECT_ID}} --agent {{AGENT_ID}} -
 python scripts/claim_task.py start --project {{PROJECT_ID}} --task <T> --agent {{AGENT_ID}} --json
 # 3) 干活：读任务输入，产物写 artifacts/，测试证据写 tests/（真实文件，不要只写总结）
 python scripts/validate_task.py show --project {{PROJECT_ID}} --task <T> --json
-# 4) 长任务每 <=600s 续租
+# 4) 长任务每 <=300s 续租
 python scripts/claim_task.py renew --project {{PROJECT_ID}} --task <T> --agent {{AGENT_ID}} --json
 # 5) 一条可复用结论就广播（不是进度流水账；上限 100 字符，PATCH_SUMMARY 300）
 python scripts/board.py note --project {{PROJECT_ID}} --agent {{AGENT_ID}} \
