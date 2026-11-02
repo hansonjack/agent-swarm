@@ -85,7 +85,8 @@ def _agent_doc_or_default(pdir, project_id, agent_id, client):
     return doc
 
 
-def _deps_and_approval(pdir, task, project, tasks_by_id):
+def _deps_and_approval(pdir, task, project, tasks_by_id,
+                       allow_unapproved=False):
     ok, problems = lib.task_deps_satisfied(pdir, task, tasks_by_id)
     if not ok:
         failed = [item for item in problems if item["code"] == "DEP_FAILED"]
@@ -104,7 +105,8 @@ def _deps_and_approval(pdir, task, project, tasks_by_id):
                          for item in problems)),
             lib.EXIT_USAGE, {"problems": problems})
     policy = project.get("policy") or {}
-    if (task.get("risk_level") == "high"
+    if (not allow_unapproved
+            and task.get("risk_level") == "high"
             and policy.get("require_verification", True)):
         approval = task.get("approval") or {}
         if not approval.get("approved_by"):
@@ -120,25 +122,24 @@ def _preconditions(pdir, task, project, tasks_by_id, takeover):
     task_id = task.get("task_id")
     status = task.get("status")
     if takeover:
-        if status not in ("claimed", "in_progress"):
+        if status not in ("claimed", "in_progress", "needs_approval"):
             raise lib.SwarmError(
                 "LEASE_LOST",
                 "%s is %r; there is no expired claim to take over"
                 % (task_id, status),
                 lib.EXIT_CONFLICT, {"task_id": task_id, "status": status})
     else:
-        if status == "needs_approval":
-            raise lib.SwarmError(
-                "APPROVAL_REQUIRED",
-                "%s needs approval before it can be claimed" % task_id,
-                lib.EXIT_POLICY, {"task_id": task_id})
-        if status != "ready":
+        # v1.5: approval/human-review gate tasks are atomic work packages too,
+        # so they can be claimed (the claimant becomes the only agent allowed to
+        # ask the user). The status stays needs_approval until approved.
+        if status not in lib.CLAIMABLE_TASK_STATUSES:
             raise lib.SwarmError(
                 "ILLEGAL_TRANSITION",
-                "task %s is %r; only ready tasks can be claimed"
+                "task %s is %r; only ready/needs_approval tasks can be claimed"
                 % (task_id, status),
                 lib.EXIT_USAGE, {"task_id": task_id, "status": status})
-    _deps_and_approval(pdir, task, project, tasks_by_id)
+    _deps_and_approval(pdir, task, project, tasks_by_id,
+                       allow_unapproved=(status == "needs_approval"))
 
 
 def _build_claim(task_id, project_id, claim_seq, agent, client, session_id,
@@ -342,7 +343,10 @@ def _claim_task(pdir, project, task_id, agent, client, session_id, config,
                         "another agent took over %s first" % task_id,
                         lib.EXIT_CONFLICT, {"task_id": task_id})
             merged = copy.deepcopy(current)
-            merged["status"] = "claimed"
+            # v1.5: claiming an approval gate keeps needs_approval; the claim
+            # (not a transition) records who owns the user question.
+            if current.get("status") != "needs_approval":
+                merged["status"] = "claimed"
             merged["claim"] = lib.claim_ref(claim)
             written = lib.write_json_versioned(
                 lib.task_path(pdir, task_id), merged, current.get("version"))
@@ -501,7 +505,7 @@ def cmd_release(args, ctx):
                   stale_seconds=lib.stale_lock_of(config)):
         claim = _require_live_claim(pdir, task_id, agent, token)
         current = lib.read_task(pdir, task_id)
-        if current.get("status") not in ("claimed", "in_progress"):
+        if current.get("status") not in ("claimed", "in_progress", "needs_approval"):
             raise lib.SwarmError(
                 "ILLEGAL_TRANSITION",
                 "cannot release %s while it is %r"
@@ -513,7 +517,10 @@ def cmd_release(args, ctx):
         lib.archive_claim(pdir, claim, "released")
         lib.claim_path(pdir, task_id).unlink()
         merged = copy.deepcopy(current)
-        merged["status"] = "ready"
+        # v1.5: releasing a gate task restores its pre-claim status.
+        merged["status"] = ("needs_approval"
+                            if current.get("status") == "needs_approval"
+                            else "ready")
         merged["claim"] = None
         lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
                                  current.get("version"))
@@ -525,9 +532,12 @@ def cmd_release(args, ctx):
                    details={"reason": reason,
                             "fencing_token": claim["fencing_token"]},
                    config=config)
-    data = {"task_id": task_id, "from": current.get("status"), "to": "ready",
-            "reason": reason}
-    lines = ["released %s -> ready" % task_id]
+    data = {"task_id": task_id, "from": current.get("status"),
+            "to": ("needs_approval" if current.get("status") == "needs_approval"
+                   else "ready"), "reason": reason}
+    lines = ["released %s -> %s"
+             % (task_id, "needs_approval"
+                if current.get("status") == "needs_approval" else "ready")]
     return lib.Result("claim_task.release", project["project_id"], data, lines)
 
 
@@ -549,13 +559,25 @@ def cmd_start(args, ctx):
                   stale_seconds=lib.stale_lock_of(config)):
         claim = _require_live_claim(pdir, task_id, agent, token)
         current = lib.read_task(pdir, task_id)
-        if current.get("status") != "claimed":
+        # v1.5: a gate task keeps needs_approval while claimed; once approved it
+        # becomes ready with the claim still embedded, so start accepts both.
+        if current.get("status") not in ("claimed", "ready"):
             raise lib.SwarmError(
                 "ILLEGAL_TRANSITION",
-                "claim_task.py start requires status claimed, %s is %r"
+                "claim_task.py start requires status claimed (or ready after a "
+                "gate approval), %s is %r"
                 % (task_id, current.get("status")),
                 lib.EXIT_USAGE,
                 {"task_id": task_id, "status": current.get("status")})
+        atomicity = lib.task_atomicity_problems(current)
+        if atomicity and not getattr(args, "allow_non_atomic", False):
+            raise lib.SwarmError(
+                "TASK_NOT_ATOMIC",
+                "task %s is not atomic: %s; split it before starting "
+                "(validate_task.py split --task %s --file children.json)"
+                % (task_id, "; ".join(atomicity[:3]), task_id),
+                lib.EXIT_USAGE,
+                {"task_id": task_id, "problems": atomicity})
         embedded = current.get("claim") or {}
         if embedded.get("fencing_token") != claim["fencing_token"]:
             raise lib.SwarmError(
@@ -609,7 +631,9 @@ def _claimable_tasks(pdir, project, agent_doc):
     tasks_by_id = lib.read_profile_tasks(lib.all_tasks(pdir))
     claimable = []
     for task in lib.all_tasks(pdir):
-        if task.get("status") != "ready" or task.get("claim") is not None:
+        if task.get("status") not in lib.CLAIMABLE_TASK_STATUSES:
+            continue
+        if task.get("claim") is not None:
             continue
         if lib.claim_path(pdir, task.get("task_id")).is_file():
             continue
@@ -617,7 +641,8 @@ def _claimable_tasks(pdir, project, agent_doc):
         if not ok:
             continue
         policy = project.get("policy") or {}
-        if (task.get("risk_level") == "high"
+        if (task.get("status") != "needs_approval"
+                and task.get("risk_level") == "high"
                 and policy.get("require_verification", True)
                 and not (task.get("approval") or {}).get("approved_by")):
             continue
@@ -711,6 +736,9 @@ def add_subcommands(subparsers, top):
     start.add_argument("--task", required=True)
     start.add_argument("--reason")
     start.add_argument("--fencing-token", dest="fencing_token")
+    start.add_argument("--allow-non-atomic", dest="allow_non_atomic",
+                       action="store_true",
+                       help="v1.5: start a non-atomic task (split it instead)")
     start.set_defaults(handler=cmd_start)
 
     status = lib.add_subcommand(subparsers, "status", "show the live claim")

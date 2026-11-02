@@ -31,16 +31,23 @@ DSH Web、WorkBuddy 三个客户端各自把"是否批准发布"抛给用户 →
 
 ## 3. 命令
 
+> v1.5：审批任务（`needs_approval`）本身是可 claim 的独立任务。**先 claim，再 ask**；
+> claim 者独占提问权，其他客户端只等待。没 claim 的 ask → `CLAIM_REQUIRED`；别人持有 →
+> `CLAIM_TAKEN`。这样人工审核/发布永远只有一个 owner。
+
 ```bash
-# ① 提问前先登记（项目级单点；已有人在问会失败，不要重复问用户）
+# ⓪ 先原子领取审批任务（人工审核、发布各是独立任务）
+python scripts/claim_task.py claim --project <P> --task T-007 --agent <A> --client <client> --json
+
+# ① 提问登记（同链路多个待批任务用 --also 合并；必须持有 batch 内每个任务的 claim）
 python scripts/approval.py ask --project <P> --task T-007 --also T-008 \
   --agent <A> --summary "P003 成片完成并通过独立 QC；批准后按文档用 Spreado 发布到抖音（含 AI 声明）。是否批准？" \
   --ttl 1800 --json
 
-# ② 看当前审批状态（任何 Agent 都可读；确认是否已有人在问、问到哪一步）
+# ② 看当前审批状态（任何 Agent 都可读；pending 里带 claimed_by/claim_live）
 python scripts/approval.py status --project <P> --json
 
-# ③ 用户答复后记录（幂等；批准=批量 ready，拒绝=批量 cancelled）
+# ③ 用户答复后记录（approve=批量 ready，reject=批量 cancelled；answer 要求仍是 claim holder）
 python scripts/approval.py answer --project <P> --task T-007 \
   --decision approve --agent <A> --by "user:jack" --note "同意发布" --json
 
@@ -50,11 +57,14 @@ python scripts/approval.py cancel --project <P> --task T-007 --agent <A> --reaso
 
 语义：
 
-- `ask`：主任务与 `--also` 任务都必须是 `needs_approval`；同一任务已有未过期 `asked` → **幂等**返回
-  同一记录（`deduplicated: true`，`must_prompt_user: false`）；项目已有**别的**未过期 `asked` →
-  exit 3 `APPROVAL_PENDING`（details 给 holder），**此时绝对不要再问用户**，等它被答复/过期。
-- `answer`：只有 requester 能答；用户在别的客户端答复时，必须显式 `--relay`（记录
-  `answered_by_agent` 与 `answered_by`）。重复答复 → exit 3 `APPROVAL_ALREADY_ANSWERED`。
+- `ask`：主任务与 `--also` 任务都必须是 `needs_approval`，且调用者必须持有 **每个任务** 的
+  live claim（审批任务 owner）；缺 claim → exit 3 `CLAIM_REQUIRED`，被别人持有 → exit 3
+  `CLAIM_TAKEN`。同一任务已有未过期 `asked` → **幂等**返回同一记录（`deduplicated: true`，
+  `must_prompt_user: false`）；项目已有**别的**未过期 `asked` → exit 3 `APPROVAL_PENDING`
+  （details 给 holder），**此时绝对不要再问用户**，等它被答复/过期。
+- `answer`：requester 落盘；用户在其他客户端答复时用 `--relay`（记录 `answered_by_agent` 与
+  `answered_by`）。非 `--relay` 且调用者已失去 claim（过期/释放/被接管）→ exit 3 `LEASE_LOST`，
+  先 reclaim 再答。重复答复 → exit 3 `APPROVAL_ALREADY_ANSWERED`。
   `approve` 会给 `tasks` 里每个任务写 `approval.approved_by/approved_at` 并推进 `ready`；
   `reject` 把任务置 `cancelled`。事件：`task.approved` / `task.rejected`。
 - `cancel`：仅 requester，把 `asked` 置 `cancelled`（任务仍 `needs_approval`）。

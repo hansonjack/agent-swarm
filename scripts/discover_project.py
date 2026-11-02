@@ -1062,7 +1062,11 @@ def _enter_completed(home, pdir, project_id, agent, ctx, goal_key,
     approvals_state = lib.approval_state(pdir)
     approvals = {
         "active": approvals_state["active"],
-        "pending": [{"task_id": row["task_id"], "status": row["status"]}
+        "pending": [{"task_id": row["task_id"], "status": row["status"],
+                     "claimed_by": row.get("claimed_by"),
+                     "claim_live": row.get("claim_live"),
+                     "covered": row.get("covered"),
+                     "approval_id": row.get("approval_id")}
                     for row in approvals_state["pending"]],
     }
     nudge = {
@@ -1566,7 +1570,11 @@ def cmd_enter(args, ctx):
     approvals_state = lib.approval_state(pdir)
     approvals = {
         "active": approvals_state["active"],
-        "pending": [{"task_id": row["task_id"], "status": row["status"]}
+        "pending": [{"task_id": row["task_id"], "status": row["status"],
+                     "claimed_by": row.get("claimed_by"),
+                     "claim_live": row.get("claim_live"),
+                     "covered": row.get("covered"),
+                     "approval_id": row.get("approval_id")}
                     for row in approvals_state["pending"]],
     }
     nudge = None
@@ -1582,6 +1590,24 @@ def cmd_enter(args, ctx):
                      "since_seconds": _enter_idle_seconds(pdir)}
         else:
             nudge["text"] = nudge["text"] + "\n" + approval_note
+    elif approvals["pending"]:
+        # v1.5: approval gates are atomic tasks. Claim first, then ask the user.
+        pending_rows = approvals["pending"]
+        unclaimed = [row["task_id"] for row in pending_rows
+                     if not row.get("claim_live")]
+        mine = [row["task_id"] for row in pending_rows
+                if row.get("claimed_by")]  # any owner is shown; caller compares
+        text = ("有 %d 个待审批任务（%s）：先 claim 审批任务（原子归属），"
+                "由 claim 者 approval.py ask，再问用户；同链路多个审批用 --also 合并"
+                % (len(pending_rows), "、".join(row["task_id"]
+                                                for row in pending_rows)))
+        if unclaimed:
+            text += "；其中未认领：%s" % "、".join(unclaimed)
+        if nudge is None:
+            nudge = {"kind": "approval", "text": text,
+                     "since_seconds": _enter_idle_seconds(pdir)}
+        else:
+            nudge["text"] = nudge["text"] + "\n" + text
     data = {
         "action": action,
         "home": str(home),

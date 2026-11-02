@@ -276,6 +276,36 @@ def cmd_ask(args, ctx):
         holder = lib.active_approval(pdir, now)
         if holder is not None:
             raise _approval_pending_error(holder)
+        # v1.5: only the atomic claimant of every covered task may open a user
+        # question. This is what gives human review / publish a single owner.
+        unclaimed, taken = [], []
+        for task_id in task_ids:
+            claim_file = lib.claim_path(pdir, task_id)
+            claim = lib.read_json(claim_file) if claim_file.is_file() else None
+            if claim is None or lib.claim_is_expired(claim, now):
+                unclaimed.append(task_id)
+            elif claim.get("agent_id") != agent:
+                taken.append({"task_id": task_id,
+                              "holder": claim.get("agent_id"),
+                              "lease_until": claim.get("lease_until")})
+        if unclaimed:
+            raise lib.SwarmError(
+                "CLAIM_REQUIRED",
+                "claim the approval task(s) first so one agent owns the user "
+                "question: %s" % ", ".join(unclaimed),
+                lib.EXIT_CONFLICT,
+                {"tasks": task_ids, "unclaimed": unclaimed,
+                 "hint": "claim_task.py claim --task <task> --agent %s" % agent})
+        if taken:
+            raise lib.SwarmError(
+                "CLAIM_TAKEN",
+                "another agent already owns the approval task: %s"
+                % ", ".join("%s(%s)" % (row["task_id"], row["holder"])
+                            for row in taken),
+                lib.EXIT_CONFLICT,
+                {"tasks": task_ids, "taken": taken,
+                 "hint": "do NOT ask the user; wait for the holder or take over "
+                         "the expired claim"})
         doc = {
             "approval_id": "AP-" + main_task,
             "project_id": project["project_id"],
@@ -406,6 +436,23 @@ def cmd_answer(args, ctx):
                 {"approval_id": doc.get("approval_id"), "status": status})
         if agent != doc.get("requester_agent") and not relay:
             raise _not_owner_error(doc, agent)
+        # v1.5: the claimant owns the question. A requester who lost the claim
+        # (expired/released/taken over) must reclaim before answering, unless
+        # it is explicitly relaying the user answer from another client.
+        if not relay:
+            claim_file = lib.claim_path(pdir, task_id)
+            claim = lib.read_json(claim_file) if claim_file.is_file() else None
+            if (claim is None
+                    or claim.get("agent_id") != agent
+                    or lib.claim_is_expired(claim, now)):
+                raise lib.SwarmError(
+                    "LEASE_LOST",
+                    "recording approval %s requires a live claim on %s held by "
+                    "%s; reclaim it first (or use --relay when the user answered "
+                    "in another client)"
+                    % (doc.get("approval_id"), task_id, agent),
+                    lib.EXIT_CONFLICT,
+                    {"approval_id": doc.get("approval_id"), "task_id": task_id})
         updated_tasks = []
         warnings = []
         for covered_task_id in doc.get("tasks") or []:

@@ -14,6 +14,8 @@ description: >
   会话结束硬门（swarm.py session-guard）、stalled/orphaned 检测。
   v1.3 内置「先入后出」：项目 created_by（首个入群者）必须最后退出，其他 Agent 退出后才允许收口。
   v1.4 内置「审批门单点化」：approval.py 一次一问 + 可合并审批，任何 Agent 问用户前必须先登记。
+  v1.5 内置「任务原子性 + 拆任务 + 审批任务原子归属」：非原子任务不能发布/开工，先拆；
+  人工审核/发布等 gate 任务必须被某个 Agent claim 后，才由它独占向用户提问。
   OpenViking 作为每台机器本地的经验记忆（可选）。
   不要用普通待办清单式项目管理替代它——那不会让多个 Agent 形成可验证的蜂群。
 license: Apache-2.0
@@ -173,10 +175,31 @@ python scripts/approval.py answer --project <P> --task T-007 --decision approve 
   --agent <A> --by "user:jack" --note "同意发布" --json
 ```
 
-硬规则：① 同一项目同一时刻只允许**一个**待用户答复的问题；② 先 `ask` 再问，`APPROVAL_PENDING`
-就等待，不重复提问；③ 用户答复只由 requester 落盘，用户在别的客户端答复用 `--relay` 如实记录，
-不许替用户猜；④ 批准只把任务推进到 `ready`，不替代实现/验证；⑤ 用户不答/要改方向用
-`approval.py cancel` 释放单点。详见 `protocols/approval.md`。
+硬规则：① 同一项目同一时刻只允许**一个**待用户答复的问题；② **审批任务必须先 claim 再问**
+（`needs_approval` 任务 v1.5 起可 claim，claim 者独占提问权；没 claim 的 ask 会被 `CLAIM_REQUIRED`
+拒绝，别人持有会被 `CLAIM_TAKEN` 拒绝）；③ 先 `ask` 再问，`APPROVAL_PENDING` 就等待，不重复提问；
+④ 用户答复只由 claim holder 落盘，用户在别的客户端答复用 `--relay` 如实记录，不许替用户猜；
+⑤ 批准只把任务推进到 `ready`，不替代实现/验证；⑥ 用户不答/要改方向用 `approval.py cancel`
+释放单点。详见 `protocols/approval.md`。
+
+### 0.6 任务原子性与拆分（v1.5）
+
+**发任务前先判断原子性；领到的大任务先拆再发。** 一个原子任务 = 一个可独立认领/执行/验证/交接的
+工作包：`acceptance_criteria ≤6`、`outputs ≤4`、`estimated_cost ≤8`、objective 单一动作且不含
+链式措辞。`validate_task.py create/update` 不满足会返回 `NON_ATOMIC_TASK`（退出 2）；
+只有用户明确要求时才 `--allow-non-atomic --reason "..."`（留痕）。
+
+```bash
+# 领到偏大/多独立步骤的任务：先 claim（原子归属），再拆成子任务发布
+python scripts/claim_task.py claim --project <P> --task T-010 --agent <A> --client <client> --json
+python scripts/validate_task.py split --project <P> --task T-010 --file children.json --agent <A> --json
+# 父任务 -> blocked（notes 记 split into T-0xx）并释放 claim；子任务各自 T-### 进入任务市场
+```
+
+- 任务粒度示例：**人工审核**、**发布视频**、**生成分镜**分别建独立任务，不要合并；
+  人工审核/发布这类 gate 任务也必须先 claim，由 claim 者独占处理。
+- `claim_task.py start` 发现非原子任务会返回 `TASK_NOT_ATOMIC`：先 `split`，不要硬做。
+- 不要把"自己全做完"当默认：多步骤就拆，让蜂群并行。详见 `protocols/atomicity.md`。
 
 ## 1. 为什么"同样的输入"能自动汇合
 
@@ -299,6 +322,7 @@ delivery 与 final 同为 300s、final 优先，因此**短任务实际只经历
 | 9 完成与沉淀 | 验收→交付索引→经验沉淀 | `protocols/memory.md` |
 | — | 短共享上下文（note/read/snapshot/grep/unfold） | `protocols/shared-context.md` |
 | — | 人工审批门（一次一问/合并审批/答复落盘） | `protocols/approval.md` |
+| — | 任务原子性与拆分（拆大任务/审批任务归属） | `protocols/atomicity.md` |
 | — | 信息素 / 扇出 / OpenViking | `protocols/pheromone-and-exploration.md`、`worker-fanout.md`、`openviking-swarm.md` |
 
 去重 `0.6×文本相似 + 0.4×outputs Jaccard`（strict/warn/off）；评分
@@ -317,7 +341,9 @@ discovery 70% / design 50% / implementation 25% / integration 15%。细节以协
 | 完成后项目只读 | 继续在 completed 项目里建任务/认领/提交 | `PROJECT_COMPLETED`：先 `update --status active` 显式重开（用户确认） |
 | 不许带着活认领结束会话 | 任务卡在 in_progress、其他客户端永远等 | 结束前 `swarm.py session-guard --assert` 通过；否则 submit 或 handoff+release |
 | 先入后出 | 首个入群者先退出、留下还在跑的 peer | owner 必须等 `active_peers` 退出/静默后再收口；紧急才 `session-guard --force` 并报告 |
-| 审批一次一问 | 多个客户端各自弹「是否批准」 | 问用户前先 `approval.py ask`（可 `--also` 合并）；`APPROVAL_PENDING` 就等待，不重复问 |
+| 人工审核/发布等 gate 任务是独立任务 | 做完上一个就去弹审核、多客户端各自问用户 | 独立建任务 + 先 claim（v1.5 后 `needs_approval` 可 claim），只有 claim 者能问用户 |
+| 任务必须原子 | 一个任务里混多步骤、自己全做完 | `NON_ATOMIC_TASK` / `TASK_NOT_ATOMIC`：用 `validate_task.py split` 拆成子任务再发布 |
+| 审批一次一问 | 多个客户端各自弹「是否批准」 | 问用户前先 claim 审批任务并 `approval.py ask`；`APPROVAL_PENDING` 就等待 |
 | 交付证据必须具体可查 | `TBD`/`未验证`/`应该可以` 糊过去 | `EVIDENCE_INVALID`：改路径/行锚/sha256/exit code/测试命令 |
 | 产物真实可校验 | 只写总结 | `artifacts/` + sha256 + 测试输出 |
 | 事件只追加 | 编辑 events/*.jsonl | `publish_event.py emit` |
@@ -348,6 +374,8 @@ discovery 70% / design 50% / implementation 25% / integration 15%。细节以协
 | `APPROVAL_NOT_OWNER` | 你不是提问者：让 requester 落盘，或用 `--relay` 如实声明用户在别的客户端答复 |
 | `APPROVAL_NOT_PENDING` / `APPROVAL_NOT_FOUND` | 任务不在可审批状态/没有审批记录：不要为它提问，先 `ask` 或检查任务 |
 | `APPROVAL_EXPIRED` | 提问已过 TTL：重新 `ask` 后再请用户确认 |
+| `NON_ATOMIC_TASK` / `TASK_NOT_ATOMIC` | 任务太大/多步骤/不够独立：用 `validate_task.py split` 拆成子任务；不要硬做 |
+| `CLAIM_REQUIRED` / `CLAIM_TAKEN`（审批） | 审批任务还没有 owner / 已被别人 claim：先 claim 或等待，不要没认领就问用户 |
 | `LOCK_TIMEOUT` | 退避重试一次；持续失败报告阻塞 |
 
 ## 9. 安全、预算与完成判定

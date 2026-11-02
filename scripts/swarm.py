@@ -811,15 +811,17 @@ def cmd_session_guard(args, ctx):
         else:
             next_actions.append("项目无开放任务：完成门已就绪，执行 "
                                 "update --status completed 收尾")
-    # v1.4 approval gate: one shared user question per project. Only the
-    # requester talks to the user; everybody else must wait (no duplicate ask).
+    # v1.4 approval gate: one shared user question per project. v1.5: the
+    # question is owned by the claimant of the approval task, so everybody else
+    # must wait (no duplicate ask) and unclaimed gates must be claimed first.
     if active_approval is not None:
         requester = active_approval.get("requester_agent")
         if agent and requester == agent:
             next_actions.append(
                 "你是审批 %s 的提问者（tasks %s，expires %s）：向用户要答复后运行 "
                 "approval.py answer --task %s --decision approve|reject --by "
-                "\"user:<id>\"（用户在其他客户端答复时加 --relay）"
+                "\"user:<id>\"（用户在其他客户端答复时加 --relay；若认领已过期先 "
+                "claim 回来）"
                 % (active_approval.get("approval_id"),
                    "、".join(active_approval.get("tasks") or []),
                    active_approval.get("expires_at"),
@@ -832,13 +834,27 @@ def cmd_session_guard(args, ctx):
                    "、".join(active_approval.get("tasks") or []),
                    active_approval.get("expires_at")))
     elif approval_state["pending"]:
-        pending_ids = [row["task_id"] for row in approval_state["pending"]
-                       if row.get("task_id")]
-        next_actions.append(
-            "有 %d 个 needs_approval 任务（%s）但没有待答复审批：先运行 "
-            "approval.py ask --task %s [--also T-xxx,...]（同项目只允许一个待答问题；"
-            "同链路的多个审批用 --also 合并）再问用户"
-            % (len(pending_ids), "、".join(pending_ids), pending_ids[0]))
+        mine = [row for row in approval_state["pending"]
+                if row.get("claimed_by") == agent]
+        others = [row for row in approval_state["pending"]
+                  if row.get("claimed_by") and row.get("claimed_by") != agent]
+        unclaimed = [row for row in approval_state["pending"]
+                     if not row.get("claim_live")]
+        if mine:
+            next_actions.append(
+                "你是审批任务 %s 的 claim holder：运行 approval.py ask --task %s "
+                "[--also T-xxx,...]（同链路多个审批合并成一次提问）再问用户"
+                % ("、".join(row["task_id"] for row in mine), mine[0]["task_id"]))
+        if others:
+            next_actions.append(
+                "审批任务 %s 已由 %s 领取：等它处理/问用户，不要重复问用户"
+                % ("、".join(row["task_id"] for row in others),
+                   "、".join(sorted({row["claimed_by"] for row in others}))))
+        if unclaimed:
+            next_actions.append(
+                "审批任务 %s 还没有 owner：先 claim_task.py claim（原子归属），"
+                "再由 claim 者 approval.py ask，不要没认领就去问用户"
+                % "、".join(row["task_id"] for row in unclaimed))
     if owner_blocked:
         next_actions.append(
             "你是首个入群者（owner），必须最后退出：等以下客户端退出/静默后再结束："

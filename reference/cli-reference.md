@@ -51,6 +51,10 @@ v1.4 审批门错误（`approval.py`，exit 码见括号）：
 | `APPROVAL_EXPIRED` | 3 | 审批提问已过 TTL：不要硬答，重新 `ask` 后再请用户确认 |
 | `APPROVAL_NOT_FOUND` | 4 | 该任务没有审批记录：先 `approval.py ask` 再问用户 |
 | `APPROVAL_NOT_PENDING` | 2 | 任务不在 `needs_approval`：不要为它提问 |
+| `CLAIM_REQUIRED` | 3 | 审批任务还没有 owner：先 claim 审批任务，再由 claim 者 ask |
+| `CLAIM_TAKEN`（审批） | 3 | 审批任务已被别人 claim：等待，不要重复问用户 |
+| `NON_ATOMIC_TASK` | 2 | 任务不够原子（验收>6/产物>4/成本>8/链式描述）：先 `validate_task.py split` 或 `--allow-non-atomic --reason` |
+| `TASK_NOT_ATOMIC` | 2 | 开工时发现任务非原子：先 split 再 start |
 
 ---
 
@@ -121,9 +125,10 @@ python scripts/discover_project.py join --project P-swarm-3f9a2c \
 | 子命令 | 关键参数 | 作用 |
 |---|---|---|
 | `check` | `--file` | 校验草稿（schema+语义），不写盘 |
-| `create` | `--file`，`--dedup-mode strict\|warn\|off`，`--ready`，`--force`，`--allow-delivery-task` | 校验→去重→分配 `T-###`→写入→`task.created`（`--force` 只绕过预算门；截止期 `delivery` 阶段默认拒绝新建任务，`--allow-delivery-task` 放行；`final`/`expired` 阶段直接 `BUDGET_EXHAUSTED`） |
-| `update` | `--task`，`--file` patch，`--expect-version` | CAS 更新可变字段并重新校验 |
+| `create` | `--file`，`--dedup-mode strict\|warn\|off`，`--ready`，`--force`，`--allow-delivery-task`，`--allow-non-atomic`，`--reason` | 校验→去重→分配 `T-###`→写入→`task.created`（`--force` 只绕过预算门；截止期 `delivery` 阶段默认拒绝新建任务，`--allow-delivery-task` 放行；`final`/`expired` 阶段直接 `BUDGET_EXHAUSTED`）；v1.5 起原子性不满足 → `NON_ATOMIC_TASK`（退出 2），`--allow-non-atomic --reason` 才可覆盖（写 notes+事件） |
+| `update` | `--task`，`--file` patch，`--expect-version`，`--allow-non-atomic`，`--reason` | CAS 更新可变字段并重新校验；改出非原子任务同样 `NON_ATOMIC_TASK` |
 | `transition` | `--task`，`--to STATUS`，`--reason`，`--approve`，`--approved-by` | 合法手动状态转换 |
+| `split` | `--task T`，`--file children.json`，`--reason`，`--allow-delivery-task` | **v1.5 拆任务**：要求调用者持有父任务 live claim；children.json 是任务草稿数组；原子创建子任务（`parent_task_id=T`、继承父依赖、逐个原子性校验），父任务→`blocked` 并释放 claim |
 | `list` | `--status` `--type` `--assignee` `--ready-only` | 任务摘要 |
 | `show` | `--task` | 任务 + 活认领 + 交付 + 相关事件 |
 | `lint` | `--strict` | 项目一致性检查（错误退出 2） |
@@ -150,7 +155,7 @@ v1.2：项目 `completed` 后 `create/update/transition` 返回 `PROJECT_COMPLET
 
 | 子命令 | 关键参数 | 作用 |
 |---|---|---|
-| `claim` | `--task`，`--lease`，`--takeover` | 原子认领（O_EXCL + CAS），写 `task.claimed` |
+| `claim` | `--task`，`--lease`，`--takeover` | 原子认领（O_EXCL + CAS），写 `task.claimed`；v1.5 起 `ready` 与 `needs_approval` 都可 claim（gate 任务 claim 后保持 `needs_approval`，claim 者独占审批提问权） |
 | `renew` | `--task`，`--lease` | 续租（需 fencing 匹配），更新 `last_seen` |
 | `start` | `--task`，`--reason` | 持有者把任务从 `claimed` 推到 `in_progress`，发 `task.updated` |
 | `release` | `--task`，`--reason` | 释放，任务回到 `ready`，写 `task.released` |
@@ -284,9 +289,9 @@ python scripts/swarm.py next --project P-swarm-3f9a2c --agent A-dsh-host01 --jso
 
 | 子命令 | 关键参数 | 作用 |
 |---|---|---|
-| `ask` | `--task T`，`--also T-008,...`，`--summary TEXT`，`--ttl S`（默认 1800），`--agent A` | 原子登记一次审批提问。同一任务已 asked → 幂等返回 `deduplicated=true`；项目已有别的 asked → 退出 3 `APPROVAL_PENDING`；任务不在 needs_approval → 退出 2 `APPROVAL_NOT_PENDING` |
+| `ask` | `--task T`，`--also T-008,...`，`--summary TEXT`，`--ttl S`（默认 1800），`--agent A` | 原子登记一次审批提问。**要求调用者持有 batch 内每个任务的 live claim**（缺失 → exit 3 `CLAIM_REQUIRED`；被他人持有 → exit 3 `CLAIM_TAKEN`）。同一任务已 asked → 幂等 `deduplicated=true`；项目已有别的 asked → `APPROVAL_PENDING`；任务不在 needs_approval → `APPROVAL_NOT_PENDING` |
 | `status` | `--project P`，`--task T`（可选） | 只读：全部审批记录 + `active` + `pending` 摘要 |
-| `answer` | `--task T`，`--decision approve\|reject`，`--agent A`，`--by "user:<id>"`，`--note`，`--relay` | 落盘用户答复（幂等；重复 → 退出 3 `APPROVAL_ALREADY_ANSWERED`）。approve 批量写 `approval` 并把 tasks 推进 `ready`，reject 置 `cancelled`；发 `task.approved`/`task.rejected`；非 requester 必须 `--relay` |
+| `answer` | `--task T`，`--decision approve\|reject`，`--agent A`，`--by "user:<id>"`，`--note`，`--relay` | 落盘用户答复（幂等；重复 → 退出 3 `APPROVAL_ALREADY_ANSWERED`）。approve 批量写 `approval` 并把 tasks 推进 `ready`，reject 置 `cancelled`；发 `task.approved`/`task.rejected`；非 requester 或 claim 已丢失时必须 `--relay`（跨客户端代答留痕），否则 `APPROVAL_NOT_OWNER` / `LEASE_LOST` |
 | `cancel` | `--task T`，`--agent A`，`--reason` | requester 撤回提问（→ `cancelled`），释放单点让别的任务提问 |
 
 ```bash

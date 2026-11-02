@@ -392,6 +392,27 @@ def cmd_create(args, ctx):
             "task is invalid: %s" % "; ".join(errors[:5]),
             lib.EXIT_USAGE, {"errors": errors})
 
+    # v1.5: a published task must be one atomic, independently claimable unit.
+    atomicity = lib.task_atomicity_problems(task)
+    non_atomic_override = None
+    if atomicity:
+        if not getattr(args, "allow_non_atomic", False):
+            raise lib.SwarmError(
+                "NON_ATOMIC_TASK",
+                "task is not atomic: %s (split it into child tasks, or pass "
+                "--allow-non-atomic --reason ...)" % "; ".join(atomicity[:3]),
+                lib.EXIT_USAGE,
+                {"problems": atomicity,
+                 "hint": "validate_task.py split --task <parent> --file children.json"})
+        non_atomic_override = (getattr(args, "reason", None) or "").strip()
+        if not non_atomic_override:
+            raise lib.SwarmError(
+                "USAGE",
+                "--reason is required when --allow-non-atomic is used",
+                lib.EXIT_USAGE)
+        task["notes"] = ((task.get("notes") or "").rstrip()
+                         + "\nnon-atomic override: " + non_atomic_override).strip()
+
     dedup_mode = getattr(args, "dedup_mode", None) or "strict"
     threshold = float(lib.config_get(config,
                                      "defaults.dedup_similarity_threshold", 0.6))
@@ -474,6 +495,9 @@ def cmd_create(args, ctx):
         details["dedup"] = dedup_record
     if forced:
         details["forced"] = True
+    if non_atomic_override is not None:
+        details["non_atomic_override"] = non_atomic_override
+        details["atomicity_problems"] = atomicity
     lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
                    "task.created",
                    "created %s: %s" % (written["task_id"], written.get("title")),
@@ -492,6 +516,8 @@ def cmd_create(args, ctx):
         "dedup": dedup_record,
         "warnings": warnings,
         "forced": forced,
+        "atomicity": atomicity,
+        "non_atomic_override": non_atomic_override,
     }
     lines = ["created %s [%s/%s] %s"
              % (written["task_id"], written.get("type"), written.get("status"),
@@ -551,6 +577,26 @@ def cmd_update(args, ctx):
                 else "SCHEMA_INVALID",
                 "patched task is invalid: %s" % "; ".join(errors[:5]),
                 lib.EXIT_USAGE, {"errors": errors})
+        # v1.5: edits may not sneak a non-atomic task back in either.
+        atomicity = lib.task_atomicity_problems(merged)
+        if atomicity:
+            if not getattr(args, "allow_non_atomic", False):
+                raise lib.SwarmError(
+                    "NON_ATOMIC_TASK",
+                    "patched task is not atomic: %s (split it, or pass "
+                    "--allow-non-atomic --reason ...)" % "; ".join(atomicity[:3]),
+                    lib.EXIT_USAGE,
+                    {"problems": atomicity,
+                     "hint": "validate_task.py split --task %s --file children.json"
+                             % args.task})
+            override = (getattr(args, "reason", None) or "").strip()
+            if not override:
+                raise lib.SwarmError(
+                    "USAGE",
+                    "--reason is required when --allow-non-atomic is used",
+                    lib.EXIT_USAGE)
+            merged["notes"] = ((merged.get("notes") or "").rstrip()
+                               + "\nnon-atomic override: " + override).strip()
         written = lib.write_json_versioned(lib.task_path(pdir, args.task),
                                            merged, current.get("version"))
     lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
@@ -906,6 +952,11 @@ def cmd_lint(args, ctx):
         task_id = task.get("task_id") or "?"
         for error in lib.validate_doc("task", task):
             _append(errors, "SCHEMA_INVALID", "board/tasks/%s.json" % task_id, error)
+        task_atomicity = lib.task_atomicity_problems(task)
+        if task_atomicity:
+            _append(warnings, "NON_ATOMIC_TASK",
+                    "board/tasks/%s.json" % task_id,
+                    "; ".join(task_atomicity[:3]))
         retry = task.get("retry")
         if isinstance(retry, dict):
             count = retry.get("count")
@@ -1140,6 +1191,157 @@ def cmd_lint(args, ctx):
 
 
 # --------------------------------------------------------------------------- #
+# split (v1.5): decompose one claimed task into atomic child tasks
+# --------------------------------------------------------------------------- #
+
+def cmd_split(args, ctx):
+    agent = ctx.require_agent()
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    lib.ensure_project_writable(project, pdir, "task split")
+    lib.require_deadline_allows_create(
+        project, allow_delivery=bool(getattr(args, "allow_delivery_task", False)))
+    config = ctx.config
+    children = lib.read_json(args.file)
+    if not isinstance(children, list) or not children:
+        raise lib.SwarmError(
+            "SCHEMA_INVALID",
+            "children file must contain a non-empty JSON array of task drafts",
+            lib.EXIT_USAGE, {"file": str(args.file)})
+    if len(children) > 32:
+        raise lib.SwarmError("SCHEMA_INVALID",
+                             "at most 32 child tasks per split",
+                             lib.EXIT_USAGE, {"count": len(children)})
+    claim_file = lib.claim_path(pdir, args.task)
+    claim = lib.read_json(claim_file) if claim_file.is_file() else None
+    if claim is None or claim.get("agent_id") != agent:
+        raise lib.SwarmError(
+            "LEASE_LOST",
+            "splitting %s requires the live claim held by %s; claim it first"
+            % (args.task, agent),
+            lib.EXIT_CONFLICT,
+            {"task_id": args.task,
+             "holder": (claim or {}).get("agent_id")})
+    if lib.claim_is_expired(claim):
+        raise lib.SwarmError("LEASE_EXPIRED",
+                             "the claim on %s expired at %s"
+                             % (args.task, claim.get("lease_until")),
+                             lib.EXIT_CONFLICT, {"task_id": args.task})
+    parent = lib.read_task(pdir, args.task)
+    if parent.get("status") in lib.TERMINAL_TASK_STATUSES:
+        raise lib.SwarmError(
+            "ILLEGAL_TRANSITION",
+            "cannot split %s while it is %r" % (args.task, parent.get("status")),
+            lib.EXIT_USAGE, {"task_id": args.task,
+                             "status": parent.get("status")})
+    parent_deps = list(parent.get("dependencies") or [])
+    normalized = []
+    for index, draft in enumerate(children):
+        if not isinstance(draft, dict):
+            raise lib.SwarmError("SCHEMA_INVALID",
+                                 "children[%d] must be a task draft object" % index,
+                                 lib.EXIT_USAGE, {"index": index})
+        child = _normalize_task_draft(draft, project["project_id"], agent)
+        child["parent_task_id"] = args.task
+        child["dependencies"] = sorted(set(
+            list(child.get("dependencies") or []) + parent_deps))
+        atomicity = lib.task_atomicity_problems(child)
+        if atomicity:
+            raise lib.SwarmError(
+                "NON_ATOMIC_TASK",
+                "children[%d] is not atomic: %s"
+                % (index, "; ".join(atomicity[:3])),
+                lib.EXIT_USAGE,
+                {"index": index, "problems": atomicity})
+        normalized.append(child)
+    tasks_by_id = _tasks_map(pdir)
+    for index, child in enumerate(normalized):
+        child["status"] = _derive_status(child, True, tasks_by_id, project)
+        errors = []
+        errors.extend(lib.validate_doc("task", child))
+        errors.extend(_semantic_errors(child, tasks_by_id, project))
+        if errors:
+            raise lib.SwarmError(
+                "SCHEMA_INVALID",
+                "children[%d] is invalid: %s" % (index, "; ".join(errors[:5])),
+                lib.EXIT_USAGE, {"index": index, "errors": errors})
+    written = []
+
+    def _build_for(index):
+        def build(task_id):
+            doc = copy.deepcopy(normalized[index])
+            doc["task_id"] = task_id
+            errors = lib.validate_doc("task", doc)
+            if errors:
+                raise lib.SwarmError(
+                    "SCHEMA_INVALID",
+                    "generated child task is invalid: %s" % "; ".join(errors[:5]),
+                    lib.EXIT_USAGE, {"errors": errors})
+            return doc
+        return build
+
+    with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
+                  stale_seconds=lib.stale_lock_of(config)):
+        current = lib.read_task(pdir, args.task)
+        if current.get("version") != parent.get("version"):
+            raise lib.SwarmError(
+                "VERSION_CONFLICT",
+                "version conflict on %s: expected %s, found %s"
+                % (args.task, parent.get("version"), current.get("version")),
+                lib.EXIT_CONFLICT,
+                {"task_id": args.task, "expected": parent.get("version"),
+                 "actual": current.get("version")})
+        for index in range(len(normalized)):
+            written.append(lib.allocate_numbered(pdir, "task",
+                                                 _build_for(index)))
+        child_ids = [doc["task_id"] for doc in written]
+        note = "split into %s: %s" % (", ".join(child_ids),
+                                      getattr(args, "reason", None) or "")
+        merged = copy.deepcopy(current)
+        merged["status"] = "blocked"
+        merged["claim"] = None
+        merged["notes"] = ((merged.get("notes") or "").rstrip()
+                           + "\n" + note).strip()
+        merged_task = lib.write_json_versioned(lib.task_path(pdir, args.task),
+                                               merged, current.get("version"))
+        claimed = lib.read_json(claim_file) if claim_file.is_file() else None
+        if claimed is not None:
+            lib.archive_claim(pdir, claimed, "released")
+            try:
+                claim_file.unlink()
+            except OSError:
+                pass
+    lib.update_agent_tasks(pdir, agent, remove=args.task)
+    for doc in written:
+        lib.emit_event(pdir, project["project_id"], agent, ctx.client,
+                       ctx.session_id, "task.created",
+                       "created %s (split from %s): %s"
+                       % (doc["task_id"], args.task, doc.get("title")),
+                       task_id=doc["task_id"],
+                       details={"parent_task_id": args.task,
+                                "split_from": args.task},
+                       config=config)
+    lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
+                   "task.updated",
+                   "split %s into %s" % (args.task,
+                                         ", ".join(d["task_id"] for d in written)),
+                   task_id=args.task,
+                   details={"split_into": [d["task_id"] for d in written],
+                            "status": "blocked"},
+                   config=config)
+    data = {
+        "parent_task_id": args.task,
+        "parent_status": "blocked",
+        "children": [{"task_id": d["task_id"], "title": d.get("title"),
+                      "status": d.get("status"),
+                      "dependencies": d.get("dependencies")} for d in written],
+    }
+    lines = ["split %s -> %s (parent blocked, claim released)"
+             % (args.task, ", ".join(d["task_id"] for d in written))]
+    return lib.Result("validate_task.split", project["project_id"], data, lines)
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -1158,6 +1360,11 @@ def add_subcommands(subparsers, top):
                         action="store_true",
                         help="A19: allow creating a task in the delivery "
                              "deadline tier (final/expired still refuse)")
+    create.add_argument("--allow-non-atomic", dest="allow_non_atomic",
+                        action="store_true",
+                        help="v1.5: allow a non-atomic task (needs --reason; "
+                             "recorded in notes and the created event)")
+    create.add_argument("--reason")
     create.set_defaults(handler=cmd_create)
 
     update = lib.add_subcommand(subparsers, "update", "CAS patch a task")
@@ -1165,7 +1372,20 @@ def add_subcommands(subparsers, top):
     update.add_argument("--file", required=True)
     update.add_argument("--expect-version", dest="expect_version",
                         type=int, required=True)
+    update.add_argument("--allow-non-atomic", dest="allow_non_atomic",
+                        action="store_true")
+    update.add_argument("--reason")
     update.set_defaults(handler=cmd_update)
+
+    split = lib.add_subcommand(
+        subparsers, "split",
+        "v1.5: split a claimed task into atomic child tasks")
+    split.add_argument("--task", required=True)
+    split.add_argument("--file", required=True)
+    split.add_argument("--reason")
+    split.add_argument("--allow-delivery-task", dest="allow_delivery_task",
+                       action="store_true")
+    split.set_defaults(handler=cmd_split)
 
     transition = lib.add_subcommand(subparsers, "transition",
                                     "apply a legal manual status transition")
@@ -1198,7 +1418,8 @@ def _handler(args, ctx):
     if handler is None:
         raise lib.SwarmError(
             "USAGE",
-            "a subcommand is required: check|create|update|transition|list|show|lint",
+            "a subcommand is required: "
+            "check|create|update|transition|split|list|show|lint",
             lib.EXIT_USAGE)
     return handler(args, ctx)
 

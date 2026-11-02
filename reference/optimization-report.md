@@ -11,9 +11,9 @@
 
 | 类别 | 数量 | 说明 |
 |---|---|---|
-| 采纳/改造落地 | 13 项 | 短共享上下文、证据质量门、截止期三档、空闲 nudge、原子独占写、事件限速豁免、稳定 `DEP_CYCLE`、验收条件占位词拒绝、verify 身份注册、doctor 真实校验、v1.2 完成门/结束守卫、v1.3 先入后出、v1.4 审批门单点化 |
+| 采纳/改造落地 | 14 项 | 短共享上下文、证据质量门、截止期三档、空闲 nudge、原子独占写、事件限速豁免、稳定 `DEP_CYCLE`、验收条件占位词拒绝、verify 身份注册、doctor 真实校验、v1.2 完成门/结束守卫、v1.3 先入后出、v1.4 审批门单点化、v1.5 任务原子性/拆任务/gate 任务原子归属 |
 | 明确拒绝 | 6 项 | MySQL 事件队列/dispatcher、ACP mid-turn 注入、成员表/operator、secret-service、语义去重、notes 写限流（理由见 §3） |
-| 测试 | **265 个（`Ran 265 tests / OK`）** | 基线 151；v1.1 +66（board 30 + deadline 21 + evidence 10 + hardening 5）；v1.2 +17（completion）；v1.3 +10（first-entrant）；v1.4 +21（approval） |
+| 测试 | **278 个（`Ran 278 tests / OK`）** | 基线 151；v1.1 +66（board 30 + deadline 21 + evidence 10 + hardening 5）；v1.2 +17（completion）；v1.3 +10（first-entrant）；v1.4 +21（approval）；v1.5 +13（atomicity/gate claim） |
 | 代码量 | tracked +1135/−336（v1.1）+ v1.2 增量 | 新增 `scripts/board.py` 1,527 行；v1.2 集中在 swarmlib/discover/claim/validate/swarm + `tests/test_completion.py` |
 
 ## 1. Agensh 机制 → skill 落点
@@ -235,4 +235,33 @@ DSH Web 问「视频已完成并通过独立质检（P0=0）。是否批准用 S
 - `tests/test_approval.py`（新增）：ask 幂等、跨任务 `APPROVAL_PENDING`、非 needs_approval 拒绝、
   `--also` 合并、answer 批量 approve/重复答复/非 owner 无 `--relay` 拒绝、`--relay` 放行、reject→cancelled、
   cancel 后可重新 ask、TTL 过期可重问、enter/session-guard/status/doctor 字段、旧 transition 兼容。
-- 全量：`Ran 265 tests / OK`（exit 0，约 6 分钟；v1.3 时点基线 244）。
+- 全量（v1.4 时点）：`Ran 265 tests / OK`（exit 0，约 6 分钟；v1.3 时点基线 244）。
+
+## 10. v1.5：任务原子性 + 拆任务 + 审批任务原子归属
+
+### 10.1 用户指出的根因（v1.4 方向不够）
+
+> 「每个客户端的 agents 都可以领任务/发任务，但要判断任务是否原子性；发布视频是独立任务，
+> 应该由某一个客户端某个 agent 领取；人工审核也是独立任务；领到大任务/多步骤要拆任务再发布，
+> 而不是自己全做完；多个客户端都弹人工审核是不对的。」
+
+真实证据：P-goal-7666591eb6cf 的 T-007（人工检查门）/T-008（发布审批）都是 `needs_approval`，
+但 `open_claims=0`——没有人原子拥有它们，所以 ZCode/DSH/WorkBuddy 各自把问题抛给用户。
+
+### 10.2 实现
+
+| 能力 | 行为 | 验证 |
+|---|---|---|
+| 原子性判定 | `swarmlib.task_atomicity_problems`：验收>6、产物>4、cost>8、objective>400 字、标题/目标含链式措辞（然后/并且/以及/同时/接着/再发布/and then/；/;） | `tests/test_atomicity.py` 创建/更新拒绝矩阵 |
+| 发布/开工门 | `create/update` 默认 `NON_ATOMIC_TASK`（exit 2），仅 `--allow-non-atomic --reason` 可覆盖（notes+事件留痕）；`claim_task start` 对非原子任务 `TASK_NOT_ATOMIC` | 同上 |
+| 拆任务 | `validate_task.py split --task T --file children.json`：要求父任务 live claim；原子创建子任务（`parent_task_id`、继承父依赖、逐个原子性校验）；父任务→`blocked`、释放 claim | split 成功/无 claim 拒绝/非原子子任务拒绝 |
+| gate 任务原子归属 | `needs_approval` 任务可被 claim（status 保持 needs_approval），release 回到 needs_approval；`approval.py ask` 要求持有 batch 内**每个**任务 live claim（`CLAIM_REQUIRED`/`CLAIM_TAKEN`），`answer` 要求仍是 claim holder（`LEASE_LOST`），`--relay` 仅用于跨客户端代答留痕 | test_approval 24 项（含 3 个新 claim 用例） |
+| 可见性/指引 | `enter.approvals.pending` 与 `session-guard.pending_approvals` 增加 `claimed_by/claim_live`；next_actions 区分「先 claim」「等别人」「你是 owner，ask」 | test_approval/test_atomicity |
+
+### 10.3 设计边界
+
+- 原子性阈值是**机械规则**，不是语义理解：一个拆得不好但字段合规的任务仍可能通过；协议要求
+  规划者按 `protocols/atomicity.md` 自检，lint 对存量任务给 warning。
+- 人工审核/发布能被 claim 后仍是 `needs_approval`（不是普通 in_progress），因为「获取用户答复」
+  本身就是该任务的工作；批准后 `approval.py answer` 自动置 ready，claim 保留，可继续 start 做后续交付。
+- `--allow-non-atomic` 是逃生门而非默认路径；必须给出 reason，可在 notes/事件里审计。

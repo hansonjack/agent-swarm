@@ -216,7 +216,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.4.0"
+SKILL_VERSION = "1.5.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -289,6 +289,16 @@ EVENT_RATE_EXEMPT = {
     "task.completed", "task.failed", "delivery.verified", "error.reported",
 }
 TERMINAL_TASK_STATUSES = {"completed", "cancelled", "superseded"}
+# v1.5 task atomicity bounds: a task must be one claimable/verifiable work package.
+MAX_TASK_ACCEPTANCE_CRITERIA = 6
+MAX_TASK_OUTPUTS = 4
+MAX_TASK_ESTIMATED_COST = 8
+MAX_TASK_OBJECTIVE_CHARS = 400
+TASK_CHAIN_MARKERS = (
+    "然后", "并且", "以及", "同时", "接着", "再发布",
+    "and then", "；", "; ",
+)
+CLAIMABLE_TASK_STATUSES = {"ready", "needs_approval"}
 CLAIM_BEARING_STATUSES = {"claimed", "in_progress", "review"}
 CLAIM_NULL_STATUSES = {
     "proposed", "ready", "blocked", "failed", "needs_approval", "completed",
@@ -1954,6 +1964,46 @@ def all_tasks(pdir):
     return _load_dir(pathlib.Path(pdir) / "board" / "tasks", "T-*.json")
 
 
+def task_atomicity_problems(task):
+    """v1.5: reasons why *task* is not an atomic, independently claimable unit.
+
+    Empty list means the task looks atomic. The rules are deliberately
+    mechanical so create/update can enforce them and lint can report drift.
+    """
+    problems = []
+    criteria = task.get("acceptance_criteria") or []
+    if len(criteria) > MAX_TASK_ACCEPTANCE_CRITERIA:
+        problems.append(
+            "acceptance_criteria=%d exceeds %d; split the task or keep one "
+            "verifiable outcome" % (len(criteria), MAX_TASK_ACCEPTANCE_CRITERIA))
+    outputs = task.get("outputs") or []
+    if len(outputs) > MAX_TASK_OUTPUTS:
+        problems.append(
+            "outputs=%d exceeds %d; a task should produce one small set of "
+            "artifacts" % (len(outputs), MAX_TASK_OUTPUTS))
+    try:
+        cost = int(task.get("estimated_cost") or 0)
+    except (TypeError, ValueError):
+        cost = 0
+    if cost > MAX_TASK_ESTIMATED_COST:
+        problems.append(
+            "estimated_cost=%d exceeds %d; a large task must be split before "
+            "it is published" % (cost, MAX_TASK_ESTIMATED_COST))
+    objective = str(task.get("objective") or "")
+    if len(objective) > MAX_TASK_OBJECTIVE_CHARS:
+        problems.append(
+            "objective is %d chars (> %d); describe one action and move the "
+            "rest into child tasks" % (len(objective), MAX_TASK_OBJECTIVE_CHARS))
+    text = (str(task.get("title") or "") + "\n" + objective).lower()
+    for marker in TASK_CHAIN_MARKERS:
+        if marker.lower() in text:
+            problems.append(
+                "title/objective chains multiple steps (%r); split it into "
+                "independent tasks" % marker.strip())
+            break
+    return problems
+
+
 def all_deliveries(pdir):
     return _load_dir(pathlib.Path(pdir) / "delivery", "DL-*.json")
 
@@ -2563,12 +2613,16 @@ def pending_approval_tasks(pdir, now=None):
     """
     active = active_approval(pdir, now)
     covered = set(active.get("tasks") or []) if active else set()
+    now = now or now_utc()
     rows = []
     for task in all_tasks(pdir):
         if task.get("status") != "needs_approval":
             continue
         task_id = task.get("task_id")
         is_covered = task_id in covered
+        claim_file = claim_path(pdir, task_id)
+        claim = read_json(claim_file) if claim_file.is_file() else None
+        claim_live = bool(claim and not claim_is_expired(claim, now))
         rows.append({
             "task_id": task_id,
             "status": "needs_approval",
@@ -2577,6 +2631,10 @@ def pending_approval_tasks(pdir, now=None):
             "requester_agent": (active.get("requester_agent")
                                 if is_covered else None),
             "expires_at": active.get("expires_at") if is_covered else None,
+            "claimed_by": claim.get("agent_id") if claim_live else None,
+            "claim_live": claim_live,
+            "claim_expired_holder": (claim.get("agent_id")
+                                     if claim and not claim_live else None),
         })
     rows.sort(key=lambda row: row.get("task_id") or "")
     return rows

@@ -1,4 +1,4 @@
-﻿"""v1.4 single-point human approval gate (``scripts/approval.py``).
+"""v1.4 single-point human approval gate (``scripts/approval.py``).
 
 Real accident this covers: in project ``P-goal-7666591eb6cf`` (P003 video)
 ``T-007`` (manual inspection gate) and ``T-008`` (Spreado publish approval) were
@@ -146,7 +146,17 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
             acceptance_criteria=["%s outcome was verified by a second agent" % title])
         self.assertEqual(self.read_task(task_id).get("status"), "needs_approval",
                          msg="high-risk task must be created in needs_approval")
+        # v1.5: gate tasks are claimable; the default agent owns the question.
+        self.claim_ok(task_id)
         return task_id
+
+    def claim(self, task, agent=None, client=None):
+        return self.cli("claim_task.py", "claim", "--task", task,
+                        agent=agent, client=client or self.CLIENT)
+
+    def claim_ok(self, task, agent=None, client=None):
+        return self.assert_ok(self.claim(task, agent=agent, client=client),
+                              "claim_task")
 
     # -- approval CLI helpers --------------------------------------------------------
 
@@ -398,9 +408,9 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
         first = self.create_needs_approval_task("Manual inspection gate")
         second = self.create_needs_approval_task("Publish to Douyin")
         self.ask_ok(first, also=second)
-        # Another client moves T-002 first; the merged answer must still record
-        # the decision for T-001 instead of failing the whole batch.
-        self.assert_ok(self.transition(second, "cancelled", agent="A-other-01"),
+        # The gate claimant cancels T-002 first; the merged answer must still
+        # record the decision for T-001 instead of failing the whole batch.
+        self.assert_ok(self.transition(second, "cancelled", agent=self.AGENT),
                        "validate_task")
 
         body = self.assert_ok(
@@ -496,8 +506,11 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
                          msg="enter must resolve the existing project by goal")
         self.assertEqual(data["approvals"]["active"]["approval_id"],
                          "AP-%s" % task)
-        self.assertIn({"task_id": task, "status": "needs_approval"},
-                      data["approvals"]["pending"])
+        pending_row = [row for row in data["approvals"]["pending"]
+                       if row["task_id"] == task][0]
+        self.assertEqual(pending_row["status"], "needs_approval")
+        self.assertEqual(pending_row["claimed_by"], self.AGENT,
+                         msg="v1.5: the gate task owner is visible in enter")
         self.assertIsNotNone(data.get("nudge"))
         self.assertIn("不要重复问用户", data["nudge"]["text"])
         self.assertIn("已有待用户答复的审批", data["nudge"]["text"])
@@ -574,7 +587,7 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
                                 "swarm")
         checks = {item["name"]: item for item in doctor["data"]["checks"]}
         self.assertIs(doctor["data"]["ok"], True)
-        self.assertEqual(doctor["data"]["skill_version"], "1.4.0")
+        self.assertEqual(doctor["data"]["skill_version"], "1.5.0")
         self.assertEqual(checks["schemas"]["detail"], "12 schemas loaded")
         self.assertEqual(checks["scripts_import"]["detail"],
                          "10 modules import cleanly")
@@ -607,6 +620,40 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
             self.transition(task, "ready", approve=True, approved_by="user:test"),
             "validate_task")
         self.assertEqual(self.read_task(task)["status"], "ready")
+
+    # -- v1.5: the approval question belongs to the atomic claimant -------------
+
+    def release(self, task, agent=None):
+        return self.cli("claim_task.py", "release", "--task", task,
+                        "--reason", "test release", agent=agent)
+
+    def test_ask_requires_claim_on_the_approval_task(self):
+        task = self.create_needs_approval_task("Deploy after approval")
+        self.assert_ok(self.release(task), "claim_task")
+        rejected = self.ask(task, summary="批准后部署")
+        self.assert_failure(rejected, code="CLAIM_REQUIRED", exit_codes=(3,),
+                            note="v1.5: must claim the gate task before asking")
+        self.assertIn(task, rejected.stdout_bytes.decode("utf-8", "replace"))
+
+    def test_ask_refused_when_another_agent_holds_the_claim(self):
+        task = self.create_needs_approval_task("Publish after approval")
+        rejected = self.ask(task, agent="A-other-02", summary="另一个客户端也想问")
+        self.assert_failure(rejected, code="CLAIM_TAKEN", exit_codes=(3,),
+                            note="v1.5: the claimant owns the user question")
+        self.assertEqual(self.approval_files(), [],
+                         msg="a rejected ask must not create an approval record")
+
+    def test_answer_requires_live_claim_unless_relayed(self):
+        task = self.create_needs_approval_task("Release after approval")
+        self.ask_ok(task, summary="批准后发布")
+        self.assert_ok(self.release(task), "claim_task")
+        lost = self.answer(task, "approve")
+        self.assert_failure(lost, code="LEASE_LOST", exit_codes=(3,),
+                            note="v1.5: answering needs a live claim")
+        self.assertEqual(self.read_approval(task)["status"], "asked")
+        relayed = self.answer(task, "approve", relay=True)
+        self.assert_ok(relayed, "approval")
+        self.assertEqual(self.read_approval(task)["status"], "approved")
 
 
 class ApprovalSchemaTests(helpers.SwarmTestCase):

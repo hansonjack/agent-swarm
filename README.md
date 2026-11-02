@@ -42,6 +42,17 @@ v1.4 修复「两个客户端同时弹出同一个审批问题」：
 - **入队友情提示**：`enter` 返回 `approvals.active/pending`，`session-guard` 返回
   `pending_approvals` 与「等谁答复、不要重复问」的 next_actions。
 
+v1.5 修复「任务原子性缺失 + 人工审核没有归属」（用户指出的真正根因）：
+
+- **任务原子性判定**：`validate_task.py create/update` 默认拒绝非原子任务（验收>6、产物>4、
+  成本>8、链式描述）→ `NON_ATOMIC_TASK`；只有 `--allow-non-atomic --reason` 才可覆盖；
+  `claim_task.py start` 对非原子任务返回 `TASK_NOT_ATOMIC`。
+- **拆任务**：`validate_task.py split --task T --file children.json`——领到偏大/多步骤任务时，
+  先 claim 再拆成子任务发布（父任务 `blocked`、claim 释放），而不是自己全做完。
+- **审批任务原子归属**：`needs_approval` 任务（人工审核/发布审批）现在可被 claim，**claim 者独占
+  提问权**；`approval.py ask` 要求持有 batch 内每个任务的 live claim（否则 `CLAIM_REQUIRED` /
+  `CLAIM_TAKEN`），因此同一时刻只有一个 Agent 能问用户。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）
@@ -221,7 +232,7 @@ python scripts/swarm.py duplicates --json
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
 python scripts/swarm.py doctor                       # 全绿（11 schemas / 9 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 265 个契约测试（含完成门/会话守卫/审批门/board/deadline/证据门/并发/原子写）
+python -m unittest discover -s tests -v              # 278 个契约测试（含完成门/会话守卫/审批门/原子性/board/deadline/证据门/并发）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -256,7 +267,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 11 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告** |
-| `tests/` | 265 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化） |
+| `tests/` | 278 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装
