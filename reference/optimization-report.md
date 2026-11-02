@@ -13,7 +13,7 @@
 |---|---|---|
 | 采纳/改造落地 | 14 项 | 短共享上下文、证据质量门、截止期三档、空闲 nudge、原子独占写、事件限速豁免、稳定 `DEP_CYCLE`、验收条件占位词拒绝、verify 身份注册、doctor 真实校验、v1.2 完成门/结束守卫、v1.3 先入后出、v1.4 审批门单点化、v1.5 任务原子性/拆任务/gate 任务原子归属 |
 | 明确拒绝 | 6 项 | MySQL 事件队列/dispatcher、ACP mid-turn 注入、成员表/operator、secret-service、语义去重、notes 写限流（理由见 §3） |
-| 测试 | **278 个（`Ran 278 tests / OK`）** | 基线 151；v1.1 +66（board 30 + deadline 21 + evidence 10 + hardening 5）；v1.2 +17（completion）；v1.3 +10（first-entrant）；v1.4 +21（approval）；v1.5 +13（atomicity/gate claim） |
+| 测试 | **397 个（`Ran 424 tests / OK`）** | 基线 151；v1.1 +66；v1.2 +17；v1.3 +10；v1.4 +21；v1.5 +13；v1.6–v1.10 +125（评审修复/监控/goal identity） |
 | 代码量 | tracked +1135/−336（v1.1）+ v1.2 增量 | 新增 `scripts/board.py` 1,527 行；v1.2 集中在 swarmlib/discover/claim/validate/swarm + `tests/test_completion.py` |
 
 ## 1. Agensh 机制 → skill 落点
@@ -265,3 +265,25 @@ DSH Web 问「视频已完成并通过独立质检（P0=0）。是否批准用 S
 - 人工审核/发布能被 claim 后仍是 `needs_approval`（不是普通 in_progress），因为「获取用户答复」
   本身就是该任务的工作；批准后 `approval.py answer` 自动置 ready，claim 保留，可继续 start 做后续交付。
 - `--allow-non-atomic` 是逃生门而非默认路径；必须给出 reason，可在 notes/事件里审计。
+
+
+## 11. v1.10.1：同产品不同 goal 文本的汇合（真实事故）
+
+**现象**：同一产品 `06110102` 被三个客户端用三种文本入场（`06110102折叠沙发床抖音带货视频`、
+`P005 折叠沙发床 06110102 抖音带货视频`、完整目录 prompt），生成三个 project_id
+（`P-goal-73c...` / `P-goal-e9dd...` / `P-goal-8190...`），用户看到三个“项目”。
+
+**根因**：`goal_key = sha256(normalize(全文))` 对文本变体不收敛；旧相似度阈值 0.92 对
+“短任务句 vs 长 prompt”只有 0.13–0.19，且 <20 字的文本被直接跳过相似度匹配。
+
+**修复**：`swarmlib.goal_product_codes` 提取 6–10 位数字产品号，`goal_code_match` 要求共享
+产品号 + 较短文本的字符相邻对 ≥50% 出现在较长文本中；`enter` 以 `matched_by=goal_code` 加入
+已有项目（不再新建），`swarm.py duplicates` 也按共享产品号分组并给 canonical。不同产品号 /
+泛化描述（“做个视频”）不会误合并。
+
+**现场处置**：把两个空的历史变体项目 link 到规范项目后归档（`P-goal-73c...`、
+`P-goal-e9dd...` → `P-goal-81906485d09e`），`duplicates` 从 1 组 3 个降为 0；监控大屏只剩
+规范项目。
+
+**验证**：`tests/test_goal_identity.py` 6 项（产品号提取/不同号不合并/泛化不合并/短文本 join
+同一 id/duplicates 分组）；全量 `Ran 424 tests / OK`。

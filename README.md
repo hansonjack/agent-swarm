@@ -100,7 +100,7 @@ v1.9 完成两份评审的剩余 P2/P3（共 391 个测试）：
   limit 校验、`bench` 10 万事件基线；性能冷路径未达标已如实记录。
 
 v1.10 吸收 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT，研究原型）
-的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 418 个测试）：
+的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 424 个测试）：
 
 - **dropped 报告语义**：持单者发现「无需处理」（不可复现/与已完成工作重复/已被替代）时
   `claim_task.py drop --task T --reason`：claim 归档、任务置 `dropped`、原因写进 notes 与
@@ -118,6 +118,16 @@ v1.10 吸收 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-super
   看门狗，恢复纪律由协议自带。
 - 新增 `tests/test_docs.py`：文档里出现的每个脚本/子命令/旗标对照 argparse 实测
   （运行时内省），README 的测试/Schema/模块计数对照现实——文档漂移从此进不了主干。
+
+v1.10.1 修正「同一产品用不同 goal 文本入场 → 拆成多个项目」，并升级监控为项目视图：
+
+- **goal 身份（同一产品汇合）**：两段 goal 共享 6–10 位数字产品号（如 `06110102`）且短文本的
+  字符相邻对 ≥50% 出现在长文本中 → `enter` 以 `matched_by=goal_code` 加入已有项目（短句、
+  带 `P005` 前缀、完整目录 prompt 都是同一个 `project_id`）；不同产品号或"做个视频"这类泛化
+  描述不会误合并；`swarm.py duplicates` 按共享产品号分组并给 canonical。
+- **监控项目视图**：大屏新增「项目」tab——项目列表 → 点任意项目下钻「任务列表 + 蜂群列表」；
+  时间线/CLI 时间按本地时区显示（如 `+0800`），存储与 `--json` 仍是 UTC。
+- 测试：新增 `tests/test_goal_identity.py`（6 项），全量计数见下。
 
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
@@ -298,7 +308,7 @@ python scripts/swarm.py duplicates --json
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
 python scripts/swarm.py doctor                       # 全绿（12 schemas / 10 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 418 个契约测试（含监控/归属/评估/评审回归/dsh 吸收）
+python -m unittest discover -s tests -v              # 424 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -333,7 +343,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 12 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告**、监控用法、共享 OV 配置 |
-| `tests/` | 418 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫） |
+| `tests/` | 424 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装

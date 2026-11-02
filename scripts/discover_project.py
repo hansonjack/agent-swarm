@@ -1354,13 +1354,20 @@ def _project_metrics(home, project):
 
 
 def _similar_active_projects(home, raw_goal, config):
-    """A17.2 candidates: exact normalized equality first, then similarity."""
+    """A17.2 candidates: exact text, shared product code, then similarity.
+
+    v1.10: clients often describe the same product with different text (a short
+    task line vs the full directory prompt). A shared 6-10 digit product code
+    plus >=50% bigram containment is treated as the same project, so the swarm
+    converges instead of creating a second empty project with another id.
+    """
     try:
         threshold = float(lib.config_get(
             config, "defaults.goal_similarity_threshold", 0.92))
     except (TypeError, ValueError):
         threshold = 0.92
     normalized = lib.normalize_goal(raw_goal)
+    new_codes = lib.goal_product_codes(raw_goal)
     matches = []
     for project in _iter_projects(home):
         if project.get("status") == "archived":
@@ -1368,26 +1375,46 @@ def _similar_active_projects(home, raw_goal, config):
         statement = (project.get("goal") or {}).get("statement") or ""
         candidate_normalized = lib.normalize_goal(statement)
         exact = candidate_normalized == normalized
+        similarity = 0.0
+        method = None
+        shared_codes = set()
+        containment = 0.0
         if exact:
             similarity = 1.0
+            method = "deterministic"
         else:
-            if len(normalized) < 20:
-                continue
-            similarity = lib.goal_similarity(raw_goal, statement)
-            if similarity < threshold:
-                continue
+            if new_codes:
+                shared_codes, containment = lib.goal_code_match(raw_goal,
+                                                                statement)
+                if shared_codes:
+                    similarity = lib.goal_similarity(raw_goal, statement)
+                    method = "goal_code"
+            if method is None:
+                if len(normalized) < 20:
+                    continue
+                similarity = lib.goal_similarity(raw_goal, statement)
+                if similarity < threshold:
+                    continue
+                method = "goal_similarity"
         metrics = _project_metrics(home, project)
         matches.append({
             "project": project,
             "similarity": round(float(similarity), 6),
             "exact": bool(exact),
+            "method": method,
+            "shared_codes": sorted(shared_codes),
+            "containment": round(float(containment), 6),
             "metrics": metrics,
         })
-    matches.sort(
-        key=lambda item: (item["exact"], item["similarity"],
-                          item["metrics"]["tasks"], item["metrics"]["agents"],
-                          item["metrics"]["updated_at"]),
-        reverse=True)
+    method_rank = {"deterministic": 0, "goal_code": 1, "goal_similarity": 2}
+    # Stable sorts: freshest first as the final tie-breaker, then the real rank.
+    matches.sort(key=lambda item: item["metrics"].get("updated_at") or "",
+                 reverse=True)
+    matches.sort(key=lambda item: (0 if item["exact"] else 1,
+                                   method_rank.get(item["method"], 3),
+                                   -float(item["similarity"]),
+                                   -item["metrics"]["tasks"],
+                                   -item["metrics"]["agents"]))
     return matches
 
 
@@ -1564,13 +1591,16 @@ def _resolve_entry_project(home, raw_goal, goal_key, name, goal, agent, config):
                 "matched_project_id": det_id, "goal_similarity": 1.0}
     matches = _similar_active_projects(home, raw_goal, config)
     if matches:
-        project = matches[0]["project"]
+        best = matches[0]
+        project = best["project"]
         return {"action": "joined", "project": project,
                 "pdir": lib.project_dir(home, project["project_id"]),
                 "project_id": project["project_id"],
-                "matched_by": "goal_similarity",
+                "matched_by": best.get("method") or "goal_similarity",
                 "matched_project_id": project["project_id"],
-                "goal_similarity": matches[0]["similarity"]}
+                "goal_similarity": best["similarity"],
+                "shared_codes": best.get("shared_codes") or [],
+                "goal_containment": best.get("containment") or 0.0}
     action, project, pdir = _ensure_entered_project(
         home, det_id, goal_key, name, goal, agent, config)
     return {"action": action, "project": project, "pdir": pdir,
@@ -2011,6 +2041,9 @@ def cmd_enter(args, ctx):
     if matched_by == "goal_similarity":
         lines.append("matched existing goal via similarity=%.3f"
                      % goal_similarity)
+    elif matched_by == "goal_code":
+        lines.append("matched existing goal via shared product code "
+                     "(same work, joined instead of creating a new project)")
     if claimed:
         lines.append("claimed %s (fencing %s) via pick=%s"
                      % (claimed.get("task_id"), claimed.get("fencing_token"),

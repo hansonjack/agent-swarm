@@ -694,6 +694,12 @@ def cmd_duplicates(args, ctx):
             if normalized[left] == normalized[right]:
                 union(left, right)
                 continue
+            # v1.10: the same product described with different text (short task
+            # line vs full prompt) shares a numeric product code; that is one
+            # swarm work and must surface as a duplicate group.
+            if lib.goal_product_codes(goals[left]) & lib.goal_product_codes(goals[right]):
+                union(left, right)
+                continue
             if lib.goal_similarity(goals[left], goals[right]) >= threshold:
                 union(left, right)
 

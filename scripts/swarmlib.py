@@ -225,7 +225,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.10.0"
+SKILL_VERSION = "1.10.1"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -1989,6 +1989,63 @@ def goal_similarity(left, right):
     """difflib ratio over normalized goal text (A17.2)."""
     return difflib.SequenceMatcher(None, normalize_goal(left),
                                    normalize_goal(right)).ratio()
+
+
+# A product/batch code such as ``06110102`` is a stable identity anchor: the
+# same product may be described as "06110102折叠沙发床抖音带货视频" by one client
+# and with a long paragraph by another. 6-10 consecutive digits (not embedded
+# in a larger number) avoids matching years like 2026.
+GOAL_CODE_RE = re.compile(r"(?<![0-9])([0-9]{6,10})(?![0-9])")
+
+
+def goal_product_codes(text):
+    """Numeric product/batch codes carried by a goal text (identity anchors)."""
+    return set(GOAL_CODE_RE.findall(normalize_goal(text)))
+
+
+def _goal_compact(text):
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", normalize_goal(text))
+
+
+def goal_containment(short_text, long_text):
+    """Fraction of *short_text* character bigrams present in *long_text*.
+
+    1.0 means every adjacent character pair of the short goal appears in the
+    long one. Used only together with a shared product code: pure containment
+    is too permissive for generic one-liners.
+    """
+    a = _goal_compact(short_text)
+    b = _goal_compact(long_text)
+    if len(a) < 2:
+        return 0.0
+    grams = {a[i:i + 2] for i in range(len(a) - 1)}
+    if not grams:
+        return 0.0
+    return len(grams & {b[i:i + 2] for i in range(len(b) - 1)}) / float(len(grams))
+
+
+def goal_code_match(left, right, min_containment=0.5):
+    """Whether two goal texts describe the same work via a shared product code.
+
+    Returns ``(shared_codes, containment)``; ``shared_codes`` empty means no
+    match. Requires at least one shared 6-10 digit code AND that at least half
+    of the shorter description's bigrams appear in the longer one, so two
+    unrelated goals that merely mention the same date code do not merge.
+    """
+    left_codes = goal_product_codes(left)
+    right_codes = goal_product_codes(right)
+    shared = left_codes & right_codes
+    if not shared:
+        return set(), 0.0
+    left_norm = normalize_goal(left)
+    right_norm = normalize_goal(right)
+    if len(left_norm) <= len(right_norm):
+        score = goal_containment(left, right)
+    else:
+        score = goal_containment(right, left)
+    if score < min_containment:
+        return set(), score
+    return shared, score
 
 
 def goal_key(text):

@@ -1905,7 +1905,8 @@ padding:10px;overflow:auto;max-height:480px;font-size:11px}
   <span class="muted" style="margin-left:auto" id="err"></span>
 </header>
 <nav>
-  <button data-tab="overview" class="on">总览</button>
+  <button data-tab="projects" class="on">项目</button>
+  <button data-tab="overview">总览</button>
   <button data-tab="swarms">蜂群</button>
   <button data-tab="agents">Agents</button>
   <button data-tab="tasks">任务</button>
@@ -1913,7 +1914,14 @@ padding:10px;overflow:auto;max-height:480px;font-size:11px}
   <button data-tab="eval">评估</button>
 </nav>
 <main>
-<section id="overview" class="on">
+<section id="projects" class="on">
+  <h2>项目列表（每个 /agent-swarm 目标 = 一个项目；同目标文本自动汇合）</h2>
+  <table><thead><tr><th>项目</th><th>状态</th><th>阶段</th><th>参与客户端</th><th>Agents</th>
+  <th>WIP</th><th>任务 完成/总</th><th>进度</th><th>创建</th></tr></thead>
+  <tbody id="projects-body"></tbody></table>
+  <div id="project-detail" style="display:none;margin-top:18px"></div>
+</section>
+<section id="overview">
   <div class="grid" id="kpi"></div>
   <h2>客户端</h2><div class="chips" id="clients"></div>
   <h2>蜂群</h2><table><thead><tr><th>蜂群</th><th>状态</th><th>阶段</th><th>参与客户端</th>
@@ -1930,7 +1938,7 @@ padding:10px;overflow:auto;max-height:480px;font-size:11px}
   <div class="row"><label class="muted">客户端 <input id="agent-client" placeholder="dsh"/></label>
   <label class="muted">项目 <input id="agent-project" placeholder="P-..."/></label>
   <button onclick="loadAgents()">过滤</button></div>
-  <table><thead><tr><th>Agent</th><th>客户端</th><th>角色</th><th>父 Agent</th>
+  <table><thead><tr><th>Agent</th><th>项目</th><th>客户端</th><th>角色</th><th>父 Agent</th>
   <th>状态</th><th>当前任务</th><th>已持续</th><th>租约剩余</th><th>last_seen</th></tr></thead>
   <tbody id="agents-body"></tbody></table>
 </section>
@@ -1946,7 +1954,7 @@ padding:10px;overflow:auto;max-height:480px;font-size:11px}
     <label class="muted">Agent <input id="task-agent" placeholder="A-..."/></label>
     <button onclick="loadTasks()">过滤</button>
   </div>
-  <table><thead><tr><th>任务</th><th>状态/进度</th><th>优先级</th><th>创建（派发）</th>
+  <table><thead><tr><th>项目</th><th>任务</th><th>状态/进度</th><th>优先级</th><th>创建（派发）</th>
   <th>领取</th><th>验收</th><th>租约</th><th>年龄</th><th>父任务</th></tr></thead>
   <tbody id="tasks-body"></tbody></table>
 </section>
@@ -1959,7 +1967,7 @@ padding:10px;overflow:auto;max-height:480px;font-size:11px}
     <label class="muted">任务 <input id="tl-task" placeholder="T-..."/></label>
     <button onclick="loadTimeline()">过滤</button>
   </div>
-  <table><thead><tr><th>时间</th><th>类型</th><th>客户端</th><th>Agent</th><th>任务</th><th>摘要</th></tr></thead>
+  <table><thead><tr><th>项目</th><th>时间</th><th>类型</th><th>客户端</th><th>Agent</th><th>任务</th><th>摘要</th></tr></thead>
   <tbody id="timeline-body"></tbody></table>
 </section>
 <section id="eval">
@@ -1980,10 +1988,16 @@ const CACHE = {agents: [], tasks: []};
 async function api(path){const r=await fetch(path); if(!r.ok) throw new Error(r.status+' '+path); return (await r.json()).data;}
 function fmtDur(s){ if(s==null) return '—'; s=Math.max(0,Math.floor(s)); const d=Math.floor(s/86400),
  h=Math.floor(s%86400/3600), m=Math.floor(s%3600/60); return d?`${d}d ${h}h`:h?`${h}h ${m}m`:`${m}m`; }
-function fmtTime(s){ if(!s) return '—'; return String(s).replace('T',' ').replace('Z',''); }
+function fmtTime(s){ if(!s) return '—';
+ const d=new Date(s); if(isNaN(d.getTime())) return String(s).replace('T',' ').replace('Z','');
+ const p=n=>String(n).padStart(2,'0');
+ const off=-d.getTimezoneOffset(), sign=off>=0?'+':'-', a=Math.abs(off);
+ return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())} ${sign}${p(Math.floor(a/60))}:${p(a%60)}`; }
 function badge(v){const ok=['completed','verified','active','working','idle'].includes(v)?'green':
  (['blocked','failed','rejected','stale','lease_expired','needs_approval'].includes(v)?'red':'yellow');
  return `<span class="tag ${ok}">${esc(v||'—')}</span>`;}
+function projectCell(pid){if(!pid) return '—';
+ return `<a href="#" onclick="event.preventDefault();event.stopPropagation();openProject('${esc(pid)}')">${esc(pid)}</a>`;}
 function progressBar(p){return `<div class="bar"><i style="width:${Math.max(0,Math.min(100,p||0))}%"></i></div>`;}
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('on'));
@@ -2012,12 +2026,52 @@ async function loadSwarms(){try{const d=await api('/api/swarms');$('#swarms-body
  <td>${esc(s.phase)}</td><td>${s.clients.map(esc).join(', ')}</td><td>${s.agents}</td><td>${s.wip}</td>
  <td>${s.tasks_done}/${s.tasks_total}</td><td>${progressBar(s.progress)}<span class="muted">${s.progress}%</span></td>
  <td>${fmtTime(s.created_at)}</td></tr>`).join('');}catch(e){$('#err').textContent='swarms: '+e.message;}}
+let CURRENT_PROJECT = null;
+async function loadProjects(){try{const d=await api('/api/swarms');
+ $('#projects-body').innerHTML=d.map(s=>`<tr class="click" onclick="openProject('${esc(s.project_id)}')">
+ <td>${esc(s.name)}<br><span class="muted">${esc(s.project_id)}</span></td><td>${badge(s.status)}</td>
+ <td>${esc(s.phase)}</td><td>${s.clients.map(esc).join(', ')}</td><td>${s.agents}</td><td>${s.wip}</td>
+ <td>${s.tasks_done}/${s.tasks_total}</td><td>${progressBar(s.progress)}<span class="muted">${s.progress}%</span></td>
+ <td>${fmtTime(s.created_at)}</td></tr>`).join('')||'<tr><td colspan="9" class="muted">暂无项目</td></tr>';
+ if(CURRENT_PROJECT) await openProject(CURRENT_PROJECT,true);
+}catch(e){$('#err').textContent='projects: '+e.message;}}
+async function openProject(pid,keep){CURRENT_PROJECT=pid;
+ try{
+ const sw=(await api('/api/swarms')).find(x=>x.project_id===pid)||{};
+ const tasks=await api('/api/tasks?project='+encodeURIComponent(pid)+'&limit=500');
+ const agents=await api('/api/agents?project='+encodeURIComponent(pid));
+ CACHE.projectTasks=tasks; CACHE.projectAgents=agents;
+ const box=$('#project-detail'); box.style.display='block';
+ box.innerHTML=`<div class="row" style="align-items:center"><h2 style="margin:0">${esc(sw.name||pid)}</h2>
+  <button onclick="closeProject()">关闭</button></div>
+  <div class="chips">${badge(sw.status)}<span class="chip">${esc(pid)}</span>
+  <span class="chip">阶段 ${esc(sw.phase)}</span><span class="chip">owner ${esc(sw.owner||'—')}</span>
+  <span class="chip">Agents ${sw.agents||0}</span><span class="chip">WIP ${sw.wip||0}</span>
+  <span class="chip">任务 ${sw.tasks_done||0}/${sw.tasks_total||0}</span></div>
+  <h2>任务列表（${tasks.length}）</h2>
+  <table><thead><tr><th>任务</th><th>状态</th><th>创建（派发）</th><th>领取</th><th>验收</th><th>租约剩余</th><th>年龄</th></tr></thead><tbody>
+  ${tasks.map((t,i)=>`<tr class="click" onclick="showRow('projectTasks',${i})">
+   <td>${esc(t.task_id)}<br><span class="muted">${esc(t.title)}</span></td>
+   <td>${badge(t.status)}<br>${progressBar(t.progress)}<span class="muted">${esc(t.stage_label)} ${t.progress}%</span></td>
+   <td>${esc(t.created_by_text)}</td><td>${esc(t.claimed_by_text)}</td><td>${esc(t.verified_by_text)}${t.independent_verify?' <span class="green">独立</span>':''}</td>
+   <td>${fmtDur(t.lease_left_seconds)}</td><td>${fmtDur(t.age_seconds)}</td></tr>`).join('')||'<tr><td colspan="7" class="muted">无任务</td></tr>'}
+  </tbody></table>
+  <h2>蜂群列表（${agents.length}）</h2>
+  <table><thead><tr><th>Agent</th><th>客户端</th><th>角色</th><th>状态</th><th>当前任务</th><th>租约剩余</th><th>last_seen</th></tr></thead><tbody>
+  ${agents.map((a,i)=>`<tr class="click" onclick="showRow('projectAgents',${i})">
+   <td>${esc(a.agent_id)}</td><td>${esc(a.client)}</td><td>${esc(a.role)}</td><td>${badge(a.activity)}</td>
+   <td>${a.current_task?esc(a.current_task)+'<br><span class="muted">'+esc(a.task_title||'')+'</span>':'—'}</td>
+   <td>${fmtDur(a.lease_left_seconds)}</td><td>${fmtTime(a.last_seen)}</td></tr>`).join('')||'<tr><td colspan="7" class="muted">无 Agent</td></tr>'}
+  </tbody></table>`;
+ if(!keep){box.scrollIntoView({behavior:'smooth',block:'start'});}
+ }catch(e){$('#err').textContent='project: '+e.message;}}
+function closeProject(){CURRENT_PROJECT=null;$('#project-detail').style.display='none';}
 async function loadAgents(){try{const q=new URLSearchParams();
  const c=$('#agent-client').value.trim(), p=$('#agent-project').value.trim();
  if(c)q.set('client',c); if(p)q.set('project',p);
  const d=await api('/api/agents?'+q); CACHE.agents=d; $('#agents-body').innerHTML=d.map((a,i)=>
  `<tr class="click" onclick="showRow('agents',${i})">
- <td>${esc(a.agent_id)}</td><td>${esc(a.client)}</td><td>${esc(a.role)}</td><td>${esc(a.parent_agent)}</td>
+ <td>${esc(a.agent_id)}</td><td>${projectCell(a.project_id)}</td><td>${esc(a.client)}</td><td>${esc(a.role)}</td><td>${esc(a.parent_agent)}</td>
  <td>${badge(a.activity)}</td><td>${a.current_task?esc(a.current_task)+'<br><span class="muted">'+esc(a.task_title||'')+'</span>':'—'}</td>
  <td>${fmtDur(a.elapsed_seconds)}</td><td>${fmtDur(a.lease_left_seconds)}</td><td>${fmtTime(a.last_seen)}</td></tr>`).join('');
 }catch(e){$('#err').textContent='agents: '+e.message;}}
@@ -2026,7 +2080,7 @@ async function loadTasks(){try{const q=new URLSearchParams();
   const v=$('#'+id).value.trim(); if(v)q.set(k,v); }
  const d=await api('/api/tasks?'+q); CACHE.tasks=d; $('#tasks-body').innerHTML=d.map((t,i)=>
  `<tr class="click" onclick="showRow('tasks',${i})">
- <td>${esc(t.task_id)}<br><span class="muted">${esc(t.title)}</span></td>
+ <td>${projectCell(t.project_id)}</td><td>${esc(t.task_id)}<br><span class="muted">${esc(t.title)}</span></td>
  <td>${badge(t.status)}<br>${progressBar(t.progress)}<span class="muted">${t.stage_label} ${t.progress}%</span></td>
  <td>${t.priority}/${esc(t.risk_level)}</td><td>${esc(t.created_by_text)}</td><td>${esc(t.claimed_by_text)}</td>
  <td>${esc(t.verified_by_text)}${t.independent_verify?' <span class="green">独立</span>':''}</td>
@@ -2036,7 +2090,7 @@ async function loadTimeline(){try{const q=new URLSearchParams();
  for(const [k,id] of [['project','tl-project'],['client','tl-client'],['agent','tl-agent'],['task','tl-task']]){
   const v=$('#'+id).value.trim(); if(v)q.set(k,v); }
  const d=await api('/api/timeline?'+q);$('#timeline-body').innerHTML=d.map(e=>
- `<tr><td>${fmtTime(e.ts)}</td><td>${esc(e.type)}</td><td>${esc(e.client)}</td><td>${esc(e.agent_id)}</td>
+ `<tr><td>${projectCell(e.project_id)}</td><td>${fmtTime(e.ts)}</td><td>${esc(e.type)}</td><td>${esc(e.client)}</td><td>${esc(e.agent_id)}</td>
   <td>${esc(e.task_id)}</td><td>${esc(e.summary)}</td></tr>`).join('');
 }catch(e){$('#err').textContent='timeline: '+e.message;}}
 async function loadEval(){try{const w=$('#eval-window').value; const d=await api('/api/eval?window='+encodeURIComponent(w));
@@ -2053,8 +2107,9 @@ function showRow(kind, idx){const arr=CACHE[kind]||[]; const obj=arr[idx]; if(ob
 function showJson(obj){let p=$('#detail'); if(!p){p=document.createElement('div');p.id='detail';
  p.style.cssText='position:fixed;right:16px;top:56px;bottom:16px;width:min(560px,92vw);z-index:20;overflow:auto';
  document.body.appendChild(p);} p.innerHTML='<pre>'+esc(JSON.stringify(obj,null,2))+'</pre>';}
-async function refreshAll(){await Promise.all([loadOverview(),loadSwarms(),loadAgents(),loadTasks(),loadTimeline(),loadEval()]);}
-refreshAll(); setInterval(loadOverview, REFRESH*1000); setInterval(loadAgents, REFRESH*1000);
+async function refreshAll(){await Promise.all([loadProjects(),loadOverview(),loadSwarms(),loadAgents(),loadTasks(),loadTimeline(),loadEval()]);}
+refreshAll(); setInterval(loadProjects, REFRESH*1000); setInterval(loadOverview, REFRESH*1000);
+setInterval(loadAgents, REFRESH*1000);
 </script></body></html>
 """
 
@@ -2358,7 +2413,7 @@ def cmd_agents(args) -> int:
         for r in rows:
             r["lease"] = ("%ss" % r["lease_left_seconds"]) if r["lease_left_seconds"] is not None else "—"
             r["elapsed"] = ("%ss" % r["elapsed_seconds"]) if r["elapsed_seconds"] is not None else "—"
-        _print_table(rows, ["agent_id", "client", "role", "activity", "current_task",
+        _print_table(rows, ["agent_id", "project_id", "client", "role", "activity", "current_task",
                             "task_status", "elapsed", "lease"])
     return 0
 
@@ -2373,9 +2428,25 @@ def cmd_tasks(args) -> int:
             r["creator"] = r["created_by_text"]
             r["claimer"] = r["claimed_by_text"]
             r["verifier"] = r["verified_by_text"]
-        _print_table(rows, ["task_id", "status", "priority", "creator", "claimer",
+        _print_table(rows, ["project_id", "task_id", "status", "priority", "creator", "claimer",
                             "verifier", "progress", "lease_left_seconds"])
     return 0
+
+
+def _local_ts(value):
+    """Render a stored UTC timestamp (``...Z``) in the local timezone for humans.
+
+    JSON output stays UTC (the schema contract); only human-facing CLI tables
+    convert, so a 22:11 Beijing event is not shown as 14:11.
+    """
+    if not value:
+        return value
+    try:
+        dt = _dt.datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return value
+    local = dt.replace(tzinfo=_dt.timezone.utc).astimezone()
+    return local.strftime("%Y-%m-%d %H:%M:%S %z")
 
 
 def cmd_timeline(args) -> int:
@@ -2384,7 +2455,9 @@ def cmd_timeline(args) -> int:
                         task=args.task, etype=args.type, limit=args.limit)
     _emit(args, "monitor.timeline", rows)
     if not args.json:
-        _print_table(rows, ["ts", "type", "client", "agent_id", "task_id", "summary"])
+        for row in rows:
+            row["ts"] = _local_ts(row.get("ts"))
+        _print_table(rows, ["project_id", "ts", "type", "client", "agent_id", "task_id", "summary"])
     return 0
 
 
