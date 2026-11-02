@@ -306,6 +306,25 @@ def stale_seconds(cfg: dict) -> int:
         return STALE_DEFAULT
 
 
+ACTIVITY_WINDOW_DEFAULT = 180
+
+
+def activity_window_seconds(cfg: dict) -> int:
+    """How long a non-heartbeat event keeps an agent shown as working.
+
+    A coordinator that publishes progress, verifies a delivery or opens an
+    approval is clearly working even when it holds no claim; without this
+    window the dashboard calls it ``idle`` (real user report: DSH was
+    publishing T-021 while shown as idle).
+    """
+    v = config_get(cfg, "monitor.activity_window_seconds", ACTIVITY_WINDOW_DEFAULT)
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        v = ACTIVITY_WINDOW_DEFAULT
+    return max(30, min(v, 3600))
+
+
 def db_path_for(home: pathlib.Path, override: str | None) -> pathlib.Path:
     if override:
         return pathlib.Path(override).expanduser().resolve()
@@ -1202,7 +1221,28 @@ class Monitor:
     def _agents(self, conn, project: str | None = None, client: str | None = None,
                 include_stale: bool = True) -> list[dict]:
         stale = stale_seconds(self.cfg)
+        window = activity_window_seconds(self.cfg)
         now = int(time.time())
+        # Recent non-heartbeat work: DSH can publish/verify/approve without an
+        # active claim, and calling that "idle" contradicts what the dashboard
+        # is supposed to show.
+        where = ["ts_epoch >= ?",
+                 "type NOT IN ('agent.heartbeat','agent.joined',"
+                 "'project.created','project.updated')"]
+        recent_params = [now - window]
+        if project:
+            where.append("project_id=?")
+            recent_params.append(project)
+        if client:
+            where.append("client=?")
+            recent_params.append(client)
+        recent_sql = ("SELECT agent_id, task_id, ts_epoch FROM ("
+                      "SELECT agent_id, task_id, ts_epoch, ROW_NUMBER() OVER ("
+                      "PARTITION BY agent_id ORDER BY ts_epoch DESC) AS rn "
+                      "FROM events WHERE " + " AND ".join(where) + ") "
+                      "WHERE rn=1")
+        recent = {row["agent_id"]: (row["task_id"], row["ts_epoch"])
+                  for row in self._rows(conn, recent_sql, recent_params)}
         sql = ("SELECT a.*, c.task_id, c.claimed_epoch, c.lease_epoch, c.claim_seq, "
                "t.title AS task_title, t.status AS task_status "
                "FROM agents a "
@@ -1224,23 +1264,31 @@ class Monitor:
             last = r["last_seen_epoch"]
             is_stale = bool(last and now - last > stale)
             lease_left = (r["lease_epoch"] - now) if r["lease_epoch"] else None
+            recent_task, recent_epoch = recent.get(r["agent_id"], (None, None))
             if is_stale:
-                activity = "stale"
+                activity, basis = "stale", "stale"
             elif r["task_id"]:
-                activity = "working"
+                activity, basis = "working", "claim"
+            elif recent_task:
+                activity, basis = "working", "recent_event"
             else:
-                activity = "idle"
+                activity, basis = "idle", "none"
             if r["lease_epoch"] and r["lease_epoch"] < now:
-                activity = "lease_expired"
+                activity, basis = "lease_expired", "lease_expired"
             if activity == "stale" and not include_stale:
                 continue
+            current_task = r["task_id"] or recent_task
             out.append({"project_id": r["project_id"], "agent_id": r["agent_id"],
                         "client": r["client"], "role": r["role"],
                         "parent_agent": r["parent_agent"], "status": r["status"],
                         "last_seen": r["last_seen"], "last_seen_epoch": last,
                         "stale": is_stale, "activity": activity,
-                        "current_task": r["task_id"], "task_title": r["task_title"],
+                        "activity_basis": basis,
+                        "current_task": current_task,
+                        "task_title": r["task_title"],
                         "task_status": r["task_status"],
+                        "recent_task": recent_task,
+                        "recent_activity_epoch": recent_epoch,
                         "claimed_epoch": r["claimed_epoch"],
                         "elapsed_seconds": (now - r["claimed_epoch"]) if r["claimed_epoch"] else None,
                         "lease_epoch": r["lease_epoch"], "lease_left_seconds": lease_left,
@@ -2072,7 +2120,7 @@ async function loadAgents(){try{const q=new URLSearchParams();
  const d=await api('/api/agents?'+q); CACHE.agents=d; $('#agents-body').innerHTML=d.map((a,i)=>
  `<tr class="click" onclick="showRow('agents',${i})">
  <td>${esc(a.agent_id)}</td><td>${projectCell(a.project_id)}</td><td>${esc(a.client)}</td><td>${esc(a.role)}</td><td>${esc(a.parent_agent)}</td>
- <td>${badge(a.activity)}</td><td>${a.current_task?esc(a.current_task)+'<br><span class="muted">'+esc(a.task_title||'')+'</span>':'—'}</td>
+ <td>${badge(a.activity)}<br><span class="muted">${esc(a.activity_basis||'')}</span></td><td>${a.current_task?esc(a.current_task)+'<br><span class="muted">'+esc(a.task_title||'')+'</span>':'—'}</td>
  <td>${fmtDur(a.elapsed_seconds)}</td><td>${fmtDur(a.lease_left_seconds)}</td><td>${fmtTime(a.last_seen)}</td></tr>`).join('');
 }catch(e){$('#err').textContent='agents: '+e.message;}}
 async function loadTasks(){try{const q=new URLSearchParams();
@@ -2413,7 +2461,7 @@ def cmd_agents(args) -> int:
         for r in rows:
             r["lease"] = ("%ss" % r["lease_left_seconds"]) if r["lease_left_seconds"] is not None else "—"
             r["elapsed"] = ("%ss" % r["elapsed_seconds"]) if r["elapsed_seconds"] is not None else "—"
-        _print_table(rows, ["agent_id", "project_id", "client", "role", "activity", "current_task",
+        _print_table(rows, ["agent_id", "project_id", "client", "role", "activity", "activity_basis", "current_task",
                             "task_status", "elapsed", "lease"])
     return 0
 

@@ -13,7 +13,7 @@
 |---|---|---|
 | 采纳/改造落地 | 14 项 | 短共享上下文、证据质量门、截止期三档、空闲 nudge、原子独占写、事件限速豁免、稳定 `DEP_CYCLE`、验收条件占位词拒绝、verify 身份注册、doctor 真实校验、v1.2 完成门/结束守卫、v1.3 先入后出、v1.4 审批门单点化、v1.5 任务原子性/拆任务/gate 任务原子归属 |
 | 明确拒绝 | 6 项 | MySQL 事件队列/dispatcher、ACP mid-turn 注入、成员表/operator、secret-service、语义去重、notes 写限流（理由见 §3） |
-| 测试 | **397 个（`Ran 424 tests / OK`）** | 基线 151；v1.1 +66；v1.2 +17；v1.3 +10；v1.4 +21；v1.5 +13；v1.6–v1.10 +125（评审修复/监控/goal identity） |
+| 测试 | **397 个（`Ran 427 tests / OK`）** | 基线 151；v1.1 +66；v1.2 +17；v1.3 +10；v1.4 +21；v1.5 +13；v1.6–v1.10.2 +128（评审修复/监控/goal identity/活动判定） |
 | 代码量 | tracked +1135/−336（v1.1）+ v1.2 增量 | 新增 `scripts/board.py` 1,527 行；v1.2 集中在 swarmlib/discover/claim/validate/swarm + `tests/test_completion.py` |
 
 ## 1. Agensh 机制 → skill 落点
@@ -286,4 +286,19 @@ DSH Web 问「视频已完成并通过独立质检（P0=0）。是否批准用 S
 规范项目。
 
 **验证**：`tests/test_goal_identity.py` 6 项（产品号提取/不同号不合并/泛化不合并/短文本 join
-同一 id/duplicates 分组）；全量 `Ran 424 tests / OK`。
+同一 id/duplicates 分组）；全量 `Ran 427 tests / OK`。
+
+
+## 12. v1.10.2：Agent 活动判定（真实用户报告）
+
+**现象**：DSH 正在发布 T-021、验收交付、提问审批，监控大屏把 `A-dsh-desktop-5mida13` 标成 `idle`。
+
+**根因**：`_agents` 只用“是否有活跃 claim”判定 `working`，否则 `idle`；协调者/发布者在没有 claim
+时做的实际工作完全不可见（`last_seen` 有更新但没用于活动判定）。
+
+**修复**：`monitor.activity_window_seconds`（默认 180s，可配 30–3600）内任何非心跳事件
+（排除 agent.heartbeat/agent.joined/project.created/project.updated）都算 `working`，并返回
+`activity_basis` 说明依据（claim/recent_event/stale/lease_expired）、`current_task` 回退到最近
+事件任务；纯心跳仍为 idle。大屏显示判定依据，CLI agents 增加 `activity_basis` 列。
+
+**验证**：`tests/test_monitor.py` 22 项（新增最近事件/纯心跳/窗口配置 3 项）；全量 427 tests OK。

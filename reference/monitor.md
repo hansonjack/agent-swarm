@@ -33,7 +33,10 @@ python scripts/swarm_monitor.py bench --events 100000 --json
 
 - **总览**：客户端（active/容量）、蜂群、KPI、告警（过期 claim/待审批/阻塞/重复项目）。
 - **蜂群**：参与客户端、Agents、WIP、完成/总数、进度。
-- **Agents**：客户端、角色、父 Agent、当前任务、已持续、租约剩余、last_seen。
+- **Agents**：项目、客户端、角色、父 Agent、当前任务、已持续、租约剩余、last_seen；
+  `activity` 除活跃 claim 外，最近 `activity_window_seconds`（默认 180s）内任何非心跳事件
+  （task.progress/delivery/approval 等）也算 working，`activity_basis` 显示 claim / recent_event /
+  stale / lease_expired——协调者在没有认领时也不会被误标 idle。
 - **任务**：状态/进度、**创建（派发）client/agent**、**领取 client/agent**、验收者、租约、年龄。
 - **时间线**：按项目/客户端/Agent/任务过滤的原始事件。
 - **评估**：功能闸门（pass/fail/**n/a**）+ 加权健康分；缺少数据的分类显示 `—`/`null`。
@@ -65,6 +68,7 @@ python scripts/swarm_monitor.py bench --events 100000 --json
   "db_path": "~/.agent-swarm/monitor/swarm.db",
   "stale_agent_seconds": 900,
   "http_cache_seconds": 5,
+  "activity_window_seconds": 180,
   "exclude_projects": ["P-demo-*"],
   "clients": {"aliases": {"other": "pi"}},
   "eval": {"window": "24h", "expected_clients": 2, "expected_fanout": true,

@@ -539,5 +539,45 @@ class SecurityAndLimitTests(MonitorFixtureMixin):
             self.assertGreaterEqual(data[key], 0)
 
 
+class AgentActivityTests(MonitorFixtureMixin):
+    """An agent doing non-claim work (publish/verify/approve) is not idle."""
+
+    def add_event(self, eid, etype, ts, agent_id, task_id):
+        path = self.project / "board" / "events" / "2026-11-02.jsonl"
+        event = {"event_id": eid, "type": etype, "ts": ts,
+                 "agent_id": agent_id, "project_id": "P-test",
+                 "task_id": task_id, "summary": etype, "details": {}}
+        path.write_text(path.read_text(encoding="utf-8") + json.dumps(event) + "\n",
+                        encoding="utf-8")
+
+    def agent_row(self, agent_id):
+        self.mon.sync(quiet=True)
+        return next(a for a in self.mon.agents() if a["agent_id"] == agent_id)
+
+    def test_recent_event_marks_working_without_a_claim(self):
+        # A-dsh-lead has no active claim; a recent progress event proves work.
+        self.add_event("E-9", "task.progress", iso(-5), "A-dsh-lead", "T-001")
+        row = self.agent_row("A-dsh-lead")
+        self.assertEqual(row["activity"], "working")
+        self.assertEqual(row["activity_basis"], "recent_event")
+        self.assertEqual(row["current_task"], "T-001")
+
+    def test_heartbeat_alone_does_not_count_as_work(self):
+        self.add_event("E-10", "agent.heartbeat", iso(-5), "A-dsh-lead", None)
+        row = self.agent_row("A-dsh-lead")
+        self.assertEqual(row["activity"], "idle")
+        self.assertEqual(row["activity_basis"], "none")
+
+    def test_activity_window_is_configurable(self):
+        self.add_event("E-11", "task.progress", iso(-120), "A-dsh-lead", "T-001")
+        (self.home / "monitor.config.json").write_text(
+            json.dumps({"activity_window_seconds": 30}), encoding="utf-8")
+        self.mon = mon_mod.Monitor(self.home, self.home / "monitor" / "swarm.db")
+        self.mon.init()
+        row = self.agent_row("A-dsh-lead")
+        self.assertEqual(row["activity"], "idle",
+                         msg="an event older than the configured window is idle")
+
+
 if __name__ == "__main__":
     unittest.main()
