@@ -319,7 +319,7 @@ class FirstEntrantTestCase(helpers.SwarmTestCase):
 
     def test_version_is_1_4_0(self):
         body = self.assert_ok(self.cli("swarm.py", "version"), "swarm")
-        self.assertEqual(body["data"]["skill_version"], "1.6.0")
+        self.assertEqual(body["data"]["skill_version"], "1.7.0")
 
 
 if __name__ == "__main__":

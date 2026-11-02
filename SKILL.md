@@ -422,6 +422,9 @@ needs_approval）、活认领、`submitted` 待验交付时返回 `PROJECT_NOT_C
   继续用本机模式。共享环境不能唤醒已关闭客户端。详见 `reference/cross-client-setup.md`、
   `protocols/cross-machine.md`。客户端没有 Python 时降级：仍用同一 goal 文本与原子 claim 文件，
   但必须声明 lint/hash/状态机校验未验证。
+- **监控（可选，只读）**：`swarm_monitor.py sync/serve/eval` 把文件采集到本机 SQLite，
+  大屏看客户端/蜂群/Agent/任务池/归属/进度/评分卡；SQLite 不参与 claim/verify，挂了不影响蜂群。
+  用法见 `reference/monitor.md`。
 - **每轮结束**：写产物与证据 → 更新任务/交付/交接 → emit 必要事件 → 有结论就 `board.py note`
   → 去重后登记新任务 → `renew` 或 `release` → 再 `enter --follow` 找下一项（等不到先按 §0.3
   nudge 做一轮，不要空转/退出）→ 经验写共享 OV → 协调者停止自己派出的 worker 并确认没有遗留

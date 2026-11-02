@@ -1,0 +1,2037 @@
+#!/usr/bin/env python3
+"""swarm_monitor.py — 蜂群只读观测 / SQLite 索引 / 监控大屏 / skill 评估。
+
+设计约束（见 docs/agent-swarm-monitor-plan.md）：
+- 文件是权威，SQLite 只是派生读模型；本脚本绝不写任务板/认领/交付。
+- 单写者 ingester，事件按 event_id 幂等，可 rebuild/verify。
+- 纯标准库；跨机时只在本机写 DB，不把 SQLite 放共享盘。
+
+常用：
+    python scripts/swarm_monitor.py init
+    python scripts/swarm_monitor.py sync
+    python scripts/swarm_monitor.py watch --interval 10
+    python scripts/swarm_monitor.py serve --port 19333
+    python scripts/swarm_monitor.py eval --window 1h --json
+    python scripts/swarm_monitor.py tasks --project P-xxx --status ready,claimed
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import hashlib
+import json
+import os
+import pathlib
+import re
+import sqlite3
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+_SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+import swarmlib as lib  # noqa: E402
+
+SCHEMA_VERSION = 1
+DEFAULT_DB = "monitor/swarm.db"
+STALE_DEFAULT = 900
+DEFAULT_WINDOW = 3600
+
+TASK_STAGE = {
+    "proposed": (0, "待发布"),
+    "ready": (5, "可认领"),
+    "claimed": (15, "已认领"),
+    "in_progress": (40, "执行中"),
+    "needs_approval": (60, "待审批"),
+    "review": (75, "待验收"),
+    "completed": (100, "已完成"),
+    "blocked": (0, "阻塞"),
+    "failed": (0, "失败"),
+    "cancelled": (0, "取消"),
+    "superseded": (0, "被替代"),
+}
+TERMINAL_TASK = {"completed", "cancelled", "superseded", "failed"}
+ACTIVE_CLAIM = {"active"}
+WORKING_TASK = {"claimed", "in_progress", "review", "needs_approval"}
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS projects(
+  project_id TEXT PRIMARY KEY, name TEXT, status TEXT, phase TEXT, created_by TEXT,
+  owner TEXT, created_at TEXT, created_epoch INTEGER, updated_at TEXT,
+  updated_epoch INTEGER, version INTEGER, goal_key TEXT, plan_version INTEGER,
+  goal_json TEXT, policy_json TEXT, raw_json TEXT);
+CREATE TABLE IF NOT EXISTS clients(
+  client_id TEXT PRIMARY KEY, host TEXT, first_seen TEXT, first_seen_epoch INTEGER,
+  last_seen TEXT, last_seen_epoch INTEGER, agents_count INTEGER, last_event_at TEXT);
+CREATE TABLE IF NOT EXISTS project_clients(
+  project_id TEXT, client_id TEXT, first_seen TEXT, first_seen_epoch INTEGER,
+  last_seen TEXT, last_seen_epoch INTEGER, agent_count INTEGER,
+  coordinator_count INTEGER, worker_count INTEGER,
+  PRIMARY KEY(project_id, client_id));
+CREATE TABLE IF NOT EXISTS agents(
+  project_id TEXT, agent_id TEXT, client TEXT, role TEXT, parent_agent TEXT,
+  session_id TEXT, status TEXT, capabilities_json TEXT, max_concurrency INTEGER,
+  joined_at TEXT, joined_epoch INTEGER, last_seen TEXT, last_seen_epoch INTEGER,
+  raw_json TEXT, PRIMARY KEY(project_id, agent_id));
+CREATE TABLE IF NOT EXISTS tasks(
+  project_id TEXT, task_id TEXT, parent_task_id TEXT, title TEXT, type TEXT,
+  status TEXT, priority INTEGER, risk_level TEXT, estimated_cost INTEGER,
+  created_by TEXT, created_at TEXT, created_epoch INTEGER, updated_at TEXT,
+  updated_epoch INTEGER, version INTEGER, objective TEXT, outputs_json TEXT,
+  acceptance_json TEXT, approval_json TEXT, raw_json TEXT,
+  PRIMARY KEY(project_id, task_id));
+CREATE TABLE IF NOT EXISTS claims(
+  project_id TEXT, task_id TEXT, claim_seq INTEGER, agent_id TEXT, client TEXT,
+  session_id TEXT, claimed_at TEXT, claimed_epoch INTEGER, lease_until TEXT,
+  lease_epoch INTEGER, renewed_at TEXT, renewed_epoch INTEGER, fencing_token TEXT,
+  status TEXT, takeover_of TEXT, release_reason TEXT, raw_json TEXT,
+  PRIMARY KEY(project_id, task_id, claim_seq));
+CREATE TABLE IF NOT EXISTS events(
+  event_id TEXT PRIMARY KEY, project_id TEXT, ts TEXT, ts_epoch INTEGER,
+  agent_id TEXT, client TEXT, session_id TEXT, type TEXT, task_id TEXT,
+  summary TEXT, details_json TEXT, evidence_json TEXT, source_file TEXT,
+  ingested_at TEXT);
+CREATE INDEX IF NOT EXISTS ix_events_proj_ts ON events(project_id, ts_epoch);
+CREATE INDEX IF NOT EXISTS ix_events_agent_ts ON events(agent_id, ts_epoch);
+CREATE INDEX IF NOT EXISTS ix_events_task_ts ON events(task_id, ts_epoch);
+CREATE INDEX IF NOT EXISTS ix_events_type_ts ON events(type, ts_epoch);
+CREATE TABLE IF NOT EXISTS deliveries(
+  project_id TEXT, delivery_id TEXT PRIMARY KEY, task_id TEXT, agent_id TEXT,
+  status TEXT, submitted_at TEXT, submitted_epoch INTEGER, verified_at TEXT,
+  verified_epoch INTEGER, verified_by TEXT, checks_json TEXT, tests_json TEXT,
+  artifacts_json TEXT, raw_json TEXT);
+CREATE TABLE IF NOT EXISTS approvals(
+  project_id TEXT, approval_id TEXT PRIMARY KEY, tasks_json TEXT,
+  requester_agent TEXT, client TEXT, asked_at TEXT, asked_epoch INTEGER,
+  expires_at TEXT, expires_epoch INTEGER, status TEXT, decision TEXT,
+  answered_by TEXT, answered_at TEXT, answered_epoch INTEGER, note TEXT,
+  raw_json TEXT);
+CREATE TABLE IF NOT EXISTS notes(
+  project_id TEXT, note_id TEXT, type TEXT, agent_id TEXT, client TEXT,
+  ts TEXT, ts_epoch INTEGER, content TEXT, raw_json TEXT,
+  PRIMARY KEY(project_id, note_id));
+CREATE TABLE IF NOT EXISTS decisions(
+  project_id TEXT, decision_id TEXT, title TEXT, status TEXT, agent_id TEXT,
+  ts TEXT, ts_epoch INTEGER, raw_json TEXT,
+  PRIMARY KEY(project_id, decision_id));
+CREATE TABLE IF NOT EXISTS handoffs(
+  project_id TEXT, handoff_id TEXT, task_id TEXT, agent_id TEXT, client TEXT,
+  ts TEXT, ts_epoch INTEGER, raw_json TEXT,
+  PRIMARY KEY(project_id, handoff_id));
+CREATE TABLE IF NOT EXISTS pheromone(
+  project_id TEXT, signal_id TEXT, kind TEXT, score REAL, agent_id TEXT,
+  ts TEXT, ts_epoch INTEGER, raw_json TEXT,
+  PRIMARY KEY(project_id, signal_id));
+CREATE TABLE IF NOT EXISTS plan_leases(
+  project_id TEXT PRIMARY KEY, holder_agent TEXT, client TEXT,
+  lease_until TEXT, lease_epoch INTEGER, raw_json TEXT);
+CREATE TABLE IF NOT EXISTS ingest_files(
+  path TEXT PRIMARY KEY, kind TEXT, size INTEGER, mtime REAL,
+  last_offset INTEGER, sha256 TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS eval_runs(
+  run_id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, window TEXT,
+  project_id TEXT, skill_version TEXT, git_commit TEXT, config_hash TEXT,
+  score REAL, functional_pass INTEGER, metrics_json TEXT, failures_json TEXT);
+CREATE INDEX IF NOT EXISTS ix_tasks_proj_status ON tasks(project_id, status);
+CREATE INDEX IF NOT EXISTS ix_claims_live ON claims(project_id, status, lease_epoch);
+CREATE INDEX IF NOT EXISTS ix_claims_agent ON claims(project_id, agent_id, claimed_epoch);
+CREATE INDEX IF NOT EXISTS ix_agents_client ON agents(project_id, client, last_seen_epoch);
+CREATE INDEX IF NOT EXISTS ix_deliveries_task ON deliveries(task_id, status);
+CREATE INDEX IF NOT EXISTS ix_deliveries_proj ON deliveries(project_id, status);
+"""
+
+# Views 在 ingest 后再建（表已存在）；放在单独常量便于 rebuild 时执行。
+VIEWS_SQL = """
+DROP VIEW IF EXISTS v_clients;
+CREATE VIEW v_clients AS
+SELECT c.client_id, c.host, c.agents_count, c.last_seen, c.last_seen_epoch
+FROM clients c;
+DROP VIEW IF EXISTS v_swarms;
+CREATE VIEW v_swarms AS
+SELECT p.project_id, p.name, p.status, p.phase, p.created_at, p.updated_at, p.owner,
+       p.goal_key, p.created_epoch,
+       (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.project_id) AS tasks_total,
+       (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.project_id
+          AND t.status='completed') AS tasks_done,
+       (SELECT GROUP_CONCAT(DISTINCT pc.client_id) FROM project_clients pc
+          WHERE pc.project_id=p.project_id) AS clients
+FROM projects p;
+DROP VIEW IF EXISTS v_tasks_enriched;
+CREATE VIEW v_tasks_enriched AS
+SELECT t.project_id, t.task_id, t.parent_task_id, t.title, t.type, t.status,
+       t.priority, t.risk_level, t.created_at, t.created_epoch,
+       t.updated_at, t.updated_epoch, t.created_by,
+       ca.client AS created_by_client, ca.role AS created_by_role,
+       cl.agent_id AS claimed_by, cl.client AS claimed_by_client, cl.session_id,
+       c.claim_seq, c.claimed_at, c.claimed_epoch, c.lease_until, c.lease_epoch,
+       c.fencing_token, c.status AS claim_status,
+       d.verified_by, d.verified_at, d.verified_epoch,
+       d.status AS delivery_status, d.delivery_id
+FROM tasks t
+LEFT JOIN agents ca ON ca.project_id=t.project_id AND ca.agent_id=t.created_by
+LEFT JOIN claims c ON c.project_id=t.project_id AND c.task_id=t.task_id
+     AND c.claim_seq = (SELECT MAX(c2.claim_seq) FROM claims c2
+                        WHERE c2.project_id=t.project_id AND c2.task_id=t.task_id)
+LEFT JOIN agents cl ON cl.project_id=t.project_id AND cl.agent_id=c.agent_id
+LEFT JOIN deliveries d ON d.project_id=t.project_id AND d.task_id=t.task_id
+     AND d.status='verified'
+ORDER BY t.priority DESC, t.created_epoch;
+"""
+
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+
+
+def now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def epoch_of(value) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        dt = lib.parse_ts(value)
+    except (TypeError, ValueError):
+        return None
+    return int(dt.timestamp())
+
+
+def norm_client(agent_id: str | None, raw_client: str | None, aliases: dict | None = None) -> str:
+    aliases = aliases or {}
+    raw = (raw_client or "").strip().lower()
+    if raw and raw not in {"other", "unknown", "none"}:
+        return aliases.get(raw, raw)
+    if raw in aliases:
+        return aliases[raw]
+    # agent_id 形如 A-<client>-<host>[-wN]；client 可能带连字符，取前两段无解时退回第一段。
+    aid = (agent_id or "").strip()
+    if aid.startswith("A-"):
+        rest = aid[2:]
+        parts = rest.split("-")
+        if parts:
+            guess = parts[0].lower()
+            if guess in aliases:
+                return aliases[guess]
+            return guess
+    return raw or "unknown"
+
+
+def jdump(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _median(values):
+    vals = sorted(int(v) for v in values if v is not None)
+    if not vals:
+        return None
+    n = len(vals)
+    mid = n // 2
+    if n % 2:
+        return vals[mid]
+    return (vals[mid - 1] + vals[mid]) // 2
+
+
+
+def read_json_file(path: pathlib.Path):
+    return lib.read_json(path)
+
+
+def load_monitor_config(home: pathlib.Path) -> dict:
+    cfg = {"defaults": {}, "monitor": {}}
+    try:
+        swarm_cfg = lib.load_config(home)
+        cfg["swarm"] = swarm_cfg
+        cfg["defaults"] = swarm_cfg.get("defaults") or {}
+    except Exception:
+        cfg["swarm"] = {}
+    path = home / "monitor.config.json"
+    if path.is_file():
+        try:
+            doc = read_json_file(path)
+            if isinstance(doc, dict):
+                cfg["monitor"] = doc
+        except Exception:
+            pass
+    return cfg
+
+
+def config_get(cfg: dict, dotted: str, default=None):
+    cur = cfg
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return default
+        cur = cur[part]
+    return cur
+
+
+def stale_seconds(cfg: dict) -> int:
+    v = config_get(cfg, "monitor.stale_agent_seconds")
+    if v is None:
+        v = config_get(cfg, "defaults.agent_stale_seconds", STALE_DEFAULT)
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return STALE_DEFAULT
+
+
+def db_path_for(home: pathlib.Path, override: str | None) -> pathlib.Path:
+    if override:
+        return pathlib.Path(override).expanduser().resolve()
+    cfg = load_monitor_config(home)
+    p = config_get(cfg, "monitor.db_path")
+    if p:
+        return pathlib.Path(str(p)).expanduser().resolve()
+    return home / DEFAULT_DB
+
+
+def monitor_home(args) -> pathlib.Path:
+    if getattr(args, "home", None):
+        home = pathlib.Path(args.home).expanduser().resolve()
+    else:
+        home = lib.resolve_home(None)
+    if not home.exists():
+        lib.ensure_home(home)
+    return home
+
+
+# ---------------------------------------------------------------------------
+# Monitor 类
+# ---------------------------------------------------------------------------
+
+
+class Monitor:
+    def __init__(self, home: pathlib.Path, db_path: pathlib.Path | None = None):
+        self.home = pathlib.Path(home)
+        self.cfg = load_monitor_config(self.home)
+        self.aliases = config_get(self.cfg, "monitor.clients.aliases", {}) or {}
+        self.db_path = pathlib.Path(db_path) if db_path else db_path_for(self.home, None)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.exclude_projects = config_get(self.cfg, "monitor.exclude_projects", []) or []
+
+    # -- 连接/建库 ---------------------------------------------------------
+    def connect(self, readonly: bool = False) -> sqlite3.Connection:
+        if readonly:
+            conn = sqlite3.connect("file:%s?mode=ro" % self.db_path.as_posix(), uri=True)
+        else:
+            conn = sqlite3.connect(str(self.db_path), timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def init(self) -> None:
+        conn = self.connect()
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(SCHEMA_SQL)
+            conn.executescript(VIEWS_SQL)
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
+                         (str(SCHEMA_VERSION),))
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('home',?)",
+                         (str(self.home),))
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('db_path',?)",
+                         (str(self.db_path),))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _ensure_ready(self) -> None:
+        if not self.db_path.exists():
+            self.init()
+        else:
+            conn = self.connect()
+            try:
+                conn.execute("SELECT 1 FROM meta LIMIT 1")
+            except sqlite3.Error:
+                conn.close()
+                self.init()
+                return
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    # -- 项目遍历 -----------------------------------------------------------
+    def iter_project_dirs(self):
+        base = self.home / "projects"
+        if not base.is_dir():
+            return
+        for pdir in sorted(base.glob("P-*")):
+            if not (pdir / "PROJECT.json").is_file():
+                continue
+            pid = pdir.name
+            if self._excluded(pid):
+                continue
+            try:
+                project = read_json_file(pdir / "PROJECT.json")
+            except Exception:
+                continue
+            if not isinstance(project, dict):
+                continue
+            yield pid, pdir, project
+
+    def _excluded(self, pid: str) -> bool:
+        import fnmatch
+        for pattern in self.exclude_projects:
+            if fnmatch.fnmatch(pid, str(pattern)):
+                return True
+        return False
+
+    # -- 采集 ---------------------------------------------------------------
+    def sync(self, rebuild: bool = False, quiet: bool = False) -> dict:
+        self._ensure_ready()
+        lock_timeout = 30
+        stale_lock = 120
+        with lib.lock(self.home, "monitor", timeout=lock_timeout, stale_seconds=stale_lock):
+            conn = self.connect()
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                if rebuild:
+                    self._clear(conn)
+                    conn.executescript(SCHEMA_SQL)
+                    conn.executescript(VIEWS_SQL)
+                started = time.time()
+                counts = {"projects": 0, "agents": 0, "tasks": 0, "claims": 0,
+                          "events": 0, "deliveries": 0, "approvals": 0}
+                for pid, pdir, project in self.iter_project_dirs():
+                    counts["projects"] += 1
+                    self._ingest_project(conn, pid, pdir, project, counts)
+                self._rebuild_clients(conn)
+                totals = {}
+                for table, key in (("projects", "projects"), ("agents", "agents"),
+                                   ("tasks", "tasks"), ("claims", "claims"),
+                                   ("events", "events"), ("deliveries", "deliveries"),
+                                   ("approvals", "approvals")):
+                    totals[key] = conn.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0]
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('last_sync_at',?)",
+                             (now_iso(),))
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('last_sync_epoch',?)",
+                             (str(int(time.time())),))
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('skill_version',?)",
+                             (getattr(lib, "SKILL_VERSION", ""),))
+                conn.commit()
+                elapsed = round(time.time() - started, 3)
+                result = {"home": str(self.home), "db": str(self.db_path),
+                          "rebuild": rebuild, "elapsed_seconds": elapsed,
+                          "counts": totals, "last_sync": now_iso()}
+                if not quiet:
+                    print(json.dumps({"ok": True, "command": "monitor.sync",
+                                      "data": result}, ensure_ascii=False), flush=True)
+                return result
+            finally:
+                conn.close()
+
+    def _clear(self, conn: sqlite3.Connection) -> None:
+        for table in ("events", "claims", "tasks", "agents", "project_clients",
+                      "clients", "projects", "deliveries", "approvals", "notes",
+                      "decisions", "handoffs", "pheromone", "plan_leases",
+                      "ingest_files", "meta", "eval_runs"):
+            conn.execute("DROP TABLE IF EXISTS %s" % table)
+        conn.execute("DROP VIEW IF EXISTS v_clients")
+        conn.execute("DROP VIEW IF EXISTS v_swarms")
+        conn.execute("DROP VIEW IF EXISTS v_tasks_enriched")
+
+    def _ingest_project(self, conn, pid, pdir, project, counts):
+        now = now_iso()
+        conn.execute(
+            "INSERT OR REPLACE INTO projects(project_id,name,status,phase,created_by,owner,"
+            "created_at,created_epoch,updated_at,updated_epoch,version,goal_key,plan_version,"
+            "goal_json,policy_json,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (pid, project.get("name"), project.get("status"), project.get("phase"),
+             project.get("created_by"), project.get("owner"),
+             project.get("created_at"), epoch_of(project.get("created_at")),
+             project.get("updated_at"), epoch_of(project.get("updated_at")),
+             project.get("version"), project.get("goal_key"), project.get("plan_version"),
+             jdump(project.get("goal") or {}), jdump(project.get("policy") or {}),
+             jdump(project)))
+        self._ingest_agents(conn, pid, pdir, counts)
+        tasks = self._ingest_tasks(conn, pid, pdir, counts)
+        self._ingest_claims(conn, pid, pdir, tasks, counts)
+        self._ingest_events(conn, pid, pdir, counts)
+        self._ingest_deliveries(conn, pid, pdir, counts)
+        self._ingest_approvals(conn, pid, pdir, counts)
+        self._ingest_misc(conn, pid, pdir)
+
+    def _ingest_agents(self, conn, pid, pdir, counts):
+        adir = pdir / "agents"
+        if not adir.is_dir():
+            return
+        for fp in sorted(adir.glob("*.json")):
+            try:
+                a = read_json_file(fp)
+            except Exception:
+                continue
+            if not isinstance(a, dict):
+                continue
+            meta = a.get("metadata") if isinstance(a.get("metadata"), dict) else {}
+            aid = a.get("agent_id") or fp.stem
+            client = norm_client(aid, a.get("client"), self.aliases)
+            conn.execute(
+                "INSERT OR REPLACE INTO agents(project_id,agent_id,client,role,parent_agent,"
+                "session_id,status,capabilities_json,max_concurrency,joined_at,joined_epoch,"
+                "last_seen,last_seen_epoch,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (pid, aid, client, meta.get("role"), meta.get("parent_agent"),
+                 a.get("session_id"), a.get("status"), jdump(a.get("capabilities") or []),
+                 a.get("max_concurrency"), a.get("joined_at"), epoch_of(a.get("joined_at")),
+                 a.get("last_seen"), epoch_of(a.get("last_seen")), jdump(a)))
+            counts["agents"] += 1
+
+    def _ingest_tasks(self, conn, pid, pdir, counts):
+        tdir = pdir / "board" / "tasks"
+        tasks = {}
+        if not tdir.is_dir():
+            return tasks
+        for fp in sorted(tdir.glob("*.json")):
+            try:
+                t = read_json_file(fp)
+            except Exception:
+                continue
+            if not isinstance(t, dict):
+                continue
+            tid = t.get("task_id") or fp.stem
+            tasks[tid] = t
+            conn.execute(
+                "INSERT OR REPLACE INTO tasks(project_id,task_id,parent_task_id,title,type,status,"
+                "priority,risk_level,estimated_cost,created_by,created_at,created_epoch,"
+                "updated_at,updated_epoch,version,objective,outputs_json,acceptance_json,"
+                "approval_json,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (pid, tid, t.get("parent_task_id"), t.get("title"), t.get("type"),
+                 t.get("status"), t.get("priority"), t.get("risk_level"),
+                 t.get("estimated_cost"), t.get("created_by"), t.get("created_at"),
+                 epoch_of(t.get("created_at")), t.get("updated_at"),
+                 epoch_of(t.get("updated_at")), t.get("version"), t.get("objective"),
+                 jdump(t.get("outputs") or []), jdump(t.get("acceptance_criteria") or []),
+                 jdump(t.get("approval") or {}), jdump(t)))
+            counts["tasks"] += 1
+        return tasks
+
+    def _claim_row(self, pid, task_id, seq, claim, status=None):
+        aid = claim.get("agent_id") or claim.get("claimed_by") or ""
+        client = norm_client(aid, claim.get("client"), self.aliases)
+        return (pid, task_id, int(seq), aid, client, claim.get("session_id"),
+                claim.get("claimed_at"), epoch_of(claim.get("claimed_at")),
+                claim.get("lease_until"), epoch_of(claim.get("lease_until")),
+                claim.get("renewed_at"), epoch_of(claim.get("renewed_at")),
+                claim.get("fencing_token"), status or claim.get("status") or "active",
+                claim.get("takeover_of"), claim.get("release_reason"), jdump(claim))
+
+    def _ingest_claims(self, conn, pid, pdir, tasks, counts):
+        cdir = pdir / "board" / "claims"
+        seen = set()
+        if cdir.is_dir():
+            for fp in sorted(cdir.rglob("*.json")):
+                try:
+                    c = read_json_file(fp)
+                except Exception:
+                    continue
+                if not isinstance(c, dict):
+                    continue
+                tid = c.get("task_id")
+                seq = c.get("claim_seq")
+                if not tid or seq is None:
+                    continue
+                row = self._claim_row(pid, tid, seq, c)
+                conn.execute(
+                    "INSERT OR REPLACE INTO claims(project_id,task_id,claim_seq,agent_id,client,"
+                    "session_id,claimed_at,claimed_epoch,lease_until,lease_epoch,renewed_at,"
+                    "renewed_epoch,fencing_token,status,takeover_of,release_reason,raw_json) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+                seen.add((tid, int(seq)))
+                counts["claims"] += 1
+        # task JSON 里内嵌的 live claim（claim 文件可能尚未落盘）
+        for tid, t in tasks.items():
+            claim = t.get("claim")
+            if not isinstance(claim, dict) or not claim:
+                continue
+            seq = claim.get("claim_seq") or claim.get("seq")
+            if seq is None:
+                try:
+                    seq = int(conn.execute(
+                        "SELECT COALESCE(MAX(claim_seq),0)+1 FROM claims WHERE project_id=? AND task_id=?",
+                        (pid, tid)).fetchone()[0])
+                except Exception:
+                    seq = 1
+            if (tid, int(seq)) in seen:
+                continue
+            conn.execute(
+                "INSERT OR REPLACE INTO claims(project_id,task_id,claim_seq,agent_id,client,"
+                "session_id,claimed_at,claimed_epoch,lease_until,lease_epoch,renewed_at,"
+                "renewed_epoch,fencing_token,status,takeover_of,release_reason,raw_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                self._claim_row(pid, tid, seq, claim, status=claim.get("status") or "active"))
+            counts["claims"] += 1
+
+    def _ingest_events(self, conn, pid, pdir, counts):
+        edir = pdir / "board" / "events"
+        if not edir.is_dir():
+            return
+        for fp in sorted(edir.glob("*.jsonl")):
+            rel = fp.as_posix()
+            prior = conn.execute("SELECT last_offset,size FROM ingest_files WHERE path=?",
+                                 (rel,)).fetchone()
+            offset = 0
+            if prior:
+                old_off = int(prior["last_offset"] or 0)
+                old_size = int(prior["size"] or 0)
+                try:
+                    size = fp.stat().st_size
+                except OSError:
+                    continue
+                if size >= old_off and old_size <= size:
+                    offset = old_off
+            try:
+                size = fp.stat().st_size
+                with fp.open("rb") as fh:
+                    fh.seek(offset)
+                    buf = fh.read()
+            except OSError:
+                continue
+            consumed = 0
+            # splitlines(keepends=True) 正确处理结尾换行；不完整尾行（无 \n）不推进 offset。
+            for raw_line in buf.splitlines(keepends=True):
+                if not raw_line.endswith(b"\n"):
+                    break
+                consumed += len(raw_line)
+                raw = raw_line.rstrip(b"\r\n")
+                if not raw.strip():
+                    continue
+                try:
+                    text = raw.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    text = raw.decode("utf-8", "replace")
+                try:
+                    e = json.loads(text)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict) or not e.get("event_id"):
+                    continue
+                ts = e.get("ts")
+                aid = e.get("agent_id") or ""
+                client = norm_client(aid, e.get("client"), self.aliases)
+                conn.execute(
+                    "INSERT OR IGNORE INTO events(event_id,project_id,ts,ts_epoch,agent_id,client,"
+                    "session_id,type,task_id,summary,details_json,evidence_json,source_file,"
+                    "ingested_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (e.get("event_id"), pid, ts, epoch_of(ts), aid, client,
+                     e.get("session_id"), e.get("type"), e.get("task_id"), e.get("summary"),
+                     jdump(e.get("details") or {}), jdump(e.get("evidence") or []),
+                     rel, now_iso()))
+                counts["events"] += 1
+            new_offset = offset + consumed
+            conn.execute(
+                "INSERT OR REPLACE INTO ingest_files(path,kind,size,mtime,last_offset,sha256,updated_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (rel, "events", size, fp.stat().st_mtime, new_offset, None, now_iso()))
+
+    def _ingest_deliveries(self, conn, pid, pdir, counts):
+        ddir = pdir / "delivery"
+        if not ddir.is_dir():
+            return
+        for fp in sorted(ddir.glob("*.json")):
+            try:
+                d = read_json_file(fp)
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            did = d.get("delivery_id") or fp.stem
+            conn.execute(
+                "INSERT OR REPLACE INTO deliveries(project_id,delivery_id,task_id,agent_id,status,"
+                "submitted_at,submitted_epoch,verified_at,verified_epoch,verified_by,checks_json,"
+                "tests_json,artifacts_json,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (pid, did, d.get("task_id"), d.get("agent_id"), d.get("status"),
+                 d.get("submitted_at"), epoch_of(d.get("submitted_at")),
+                 d.get("verified_at"), epoch_of(d.get("verified_at")), d.get("verified_by"),
+                 jdump(d.get("checks") or {}), jdump(d.get("tests") or []),
+                 jdump(d.get("artifacts") or []), jdump(d)))
+            counts["deliveries"] += 1
+
+    def _ingest_approvals(self, conn, pid, pdir, counts):
+        adir = pdir / "approvals"
+        if not adir.is_dir():
+            return
+        for fp in sorted(adir.glob("*.json")):
+            try:
+                a = read_json_file(fp)
+            except Exception:
+                continue
+            if not isinstance(a, dict):
+                continue
+            aid = a.get("approval_id") or fp.stem
+            conn.execute(
+                "INSERT OR REPLACE INTO approvals(project_id,approval_id,tasks_json,"
+                "requester_agent,client,asked_at,asked_epoch,expires_at,expires_epoch,status,"
+                "decision,answered_by,answered_at,answered_epoch,note,raw_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (pid, aid, jdump(a.get("tasks") or []), a.get("requester_agent"),
+                 norm_client(a.get("requester_agent"), a.get("client"), self.aliases),
+                 a.get("asked_at"), epoch_of(a.get("asked_at")), a.get("expires_at"),
+                 epoch_of(a.get("expires_at")), a.get("status"), a.get("decision"),
+                 a.get("answered_by"), a.get("answered_at"),
+                 epoch_of(a.get("answered_at")), a.get("note"), jdump(a)))
+            counts["approvals"] += 1
+
+    def _ingest_misc(self, conn, pid, pdir):
+        # notes
+        ndir = pdir / "board" / "notes"
+        if ndir.is_dir():
+            for fp in sorted(ndir.glob("N-*.json")):
+                try:
+                    n = read_json_file(fp)
+                except Exception:
+                    continue
+                if not isinstance(n, dict):
+                    continue
+                nid = n.get("note_id") or fp.stem
+                aid = n.get("agent_id") or n.get("author") or ""
+                conn.execute(
+                    "INSERT OR REPLACE INTO notes(project_id,note_id,type,agent_id,client,ts,"
+                    "ts_epoch,content,raw_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (pid, nid, n.get("type"), aid,
+                     norm_client(aid, n.get("client"), self.aliases),
+                     n.get("ts"), epoch_of(n.get("ts")),
+                     n.get("content") or n.get("summary"), jdump(n)))
+        for ddir, table, prefix, idkey in (
+                (pdir / "decisions", "decisions", "D-", "decision_id"),
+                (pdir / "handoffs", "handoffs", "H-", "handoff_id")):
+            if not ddir.is_dir():
+                continue
+            for fp in sorted(ddir.glob("*.json")):
+                try:
+                    d = read_json_file(fp)
+                except Exception:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                did = d.get(idkey) or fp.stem
+                aid = d.get("agent_id") or d.get("created_by") or ""
+                ts = d.get("ts") or d.get("created_at")
+                if table == "decisions":
+                    conn.execute(
+                        "INSERT OR REPLACE INTO decisions(project_id,decision_id,title,status,"
+                        "agent_id,ts,ts_epoch,raw_json) VALUES(?,?,?,?,?,?,?,?)",
+                        (pid, did, d.get("title"), d.get("status"), aid, ts,
+                         epoch_of(ts), jdump(d)))
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO handoffs(project_id,handoff_id,task_id,agent_id,"
+                        "client,ts,ts_epoch,raw_json) VALUES(?,?,?,?,?,?,?,?)",
+                        (pid, did, d.get("task_id"), aid,
+                         norm_client(aid, d.get("client"), self.aliases), ts,
+                         epoch_of(ts), jdump(d)))
+        pdir_p = pdir / "board" / "pheromone"
+        if pdir_p.is_dir():
+            for fp in sorted(pdir_p.glob("*.json")):
+                try:
+                    p = read_json_file(fp)
+                except Exception:
+                    continue
+                if not isinstance(p, dict):
+                    continue
+                sid = p.get("signal_id") or fp.stem
+                conn.execute(
+                    "INSERT OR REPLACE INTO pheromone(project_id,signal_id,kind,score,agent_id,"
+                    "ts,ts_epoch,raw_json) VALUES(?,?,?,?,?,?,?,?)",
+                    (pid, sid, p.get("kind"), p.get("score"), p.get("agent_id"),
+                     p.get("ts"), epoch_of(p.get("ts")), jdump(p)))
+        lease = None
+        try:
+            lease = lib.read_plan_lease(pdir)
+        except Exception:
+            lease = None
+        if isinstance(lease, dict):
+            conn.execute(
+                "INSERT OR REPLACE INTO plan_leases(project_id,holder_agent,client,lease_until,"
+                "lease_epoch,raw_json) VALUES(?,?,?,?,?,?)",
+                (pid, lease.get("agent_id") or lease.get("holder_agent"),
+                 norm_client(lease.get("agent_id"), lease.get("client"), self.aliases),
+                 lease.get("lease_until"), epoch_of(lease.get("lease_until")), jdump(lease)))
+
+    def _rebuild_clients(self, conn):
+        conn.execute("DELETE FROM clients")
+        conn.execute("DELETE FROM project_clients")
+        # agents → client counts / project_clients
+        rows = conn.execute("SELECT project_id, client, role, joined_epoch, last_seen_epoch "
+                            "FROM agents").fetchall()
+        clients = {}
+        pclients = {}
+        for r in rows:
+            cid = r["client"] or "unknown"
+            info = clients.setdefault(cid, {"first": None, "last": None, "agents": 0})
+            info["agents"] += 1
+            for k, v in (("first", r["joined_epoch"]), ("last", r["last_seen_epoch"])):
+                if v is None:
+                    continue
+                cur = info[k]
+                if cur is None or (v < cur if k == "first" else v > cur):
+                    info[k] = v
+            pc = pclients.setdefault((r["project_id"], cid),
+                                     {"first": None, "last": None, "agents": 0,
+                                      "coord": 0, "worker": 0})
+            pc["agents"] += 1
+            if r["role"] == "coordinator":
+                pc["coord"] += 1
+            elif r["role"] == "worker":
+                pc["worker"] += 1
+            for k, v in (("first", r["joined_epoch"]), ("last", r["last_seen_epoch"])):
+                if v is None:
+                    continue
+                cur = pc[k]
+                if cur is None or (v < cur if k == "first" else v > cur):
+                    pc[k] = v
+        # events/claims 也可能带 client（agent 注册前的历史）
+        for r in conn.execute("SELECT project_id, client, ts_epoch FROM events "
+                              "WHERE client IS NOT NULL AND client != ''").fetchall():
+            cid = r["client"]
+            info = clients.setdefault(cid, {"first": None, "last": None, "agents": 0})
+            for k, v in (("first", r["ts_epoch"]), ("last", r["ts_epoch"])):
+                if v is None:
+                    continue
+                cur = info[k]
+                if cur is None or (v < cur if k == "first" else v > cur):
+                    info[k] = v
+            pc = pclients.setdefault((r["project_id"], cid),
+                                     {"first": None, "last": None, "agents": 0,
+                                      "coord": 0, "worker": 0})
+            for k, v in (("first", r["ts_epoch"]), ("last", r["ts_epoch"])):
+                if v is None:
+                    continue
+                cur = pc[k]
+                if cur is None or (v < cur if k == "first" else v > cur):
+                    pc[k] = v
+        for cid, info in clients.items():
+            conn.execute("INSERT OR REPLACE INTO clients(client_id,host,first_seen,first_seen_epoch,"
+                         "last_seen,last_seen_epoch,agents_count,last_event_at) "
+                         "VALUES(?,?,?,?,?,?,?,?)",
+                         (cid, None, self._iso(info["first"]), info["first"],
+                          self._iso(info["last"]), info["last"], info["agents"],
+                          self._iso(info["last"])))
+        for (pid, cid), pc in pclients.items():
+            conn.execute("INSERT OR REPLACE INTO project_clients(project_id,client_id,first_seen,"
+                         "first_seen_epoch,last_seen,last_seen_epoch,agent_count,"
+                         "coordinator_count,worker_count) VALUES(?,?,?,?,?,?,?,?,?)",
+                         (pid, cid, self._iso(pc["first"]), pc["first"],
+                          self._iso(pc["last"]), pc["last"], pc["agents"],
+                          pc["coord"], pc["worker"]))
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('last_clients_rebuild',?)",
+                     (now_iso(),))
+
+    @staticmethod
+    def _iso(epoch):
+        if epoch is None:
+            return None
+        return _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # -- 校验 ---------------------------------------------------------------
+    def verify(self) -> dict:
+        conn = self.connect(readonly=True)
+        try:
+            problems = []
+            # event 行数 vs 文件完整行数
+            for row in conn.execute("SELECT path, last_offset FROM ingest_files WHERE kind='events'"):
+                p = self.home / row["path"]
+                if not p.is_file():
+                    problems.append({"kind": "missing_file", "path": row["path"]})
+                    continue
+                db_n = conn.execute("SELECT COUNT(*) FROM events WHERE source_file=?",
+                                    (row["path"],)).fetchone()[0]
+                raw = p.read_bytes()
+                file_n = raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0)
+                if db_n > file_n:
+                    problems.append({"kind": "event_count_exceeds_file",
+                                     "path": row["path"], "db": db_n, "file_lines": file_n})
+            # tasks / claims 文件数
+            for pid, pdir, _p in self.iter_project_dirs():
+                t_files = list((pdir / "board" / "tasks").glob("*.json")) if (pdir / "board" / "tasks").is_dir() else []
+                db_t = conn.execute("SELECT COUNT(*) FROM tasks WHERE project_id=?", (pid,)).fetchone()[0]
+                if db_t != len(t_files):
+                    problems.append({"kind": "task_count_mismatch", "project_id": pid,
+                                     "db": db_t, "files": len(t_files)})
+            integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            return {"ok": integrity == "ok" and not problems,
+                    "integrity": integrity, "problems": problems,
+                    "db": str(self.db_path)}
+        finally:
+            conn.close()
+
+    # -- 查询 ---------------------------------------------------------------
+    @staticmethod
+    def _rows(conn, sql, params=()):
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def _freshness(self, conn):
+        row = conn.execute("SELECT value FROM meta WHERE key='last_sync_epoch'").fetchone()
+        last = int(row[0]) if row and row[0] else None
+        lag = int(time.time()) - last if last else None
+        return {"last_sync_epoch": last, "lag_seconds": lag,
+                "last_sync": self._iso(last), "now": now_iso()}
+
+    def clients(self, include_archived: bool = False) -> list[dict]:
+        conn = self.connect(readonly=True)
+        try:
+            stale = stale_seconds(self.cfg)
+            now = int(time.time())
+            cap = int(config_get(self.cfg, "defaults.max_agents_per_client", 4) or 4)
+            out = []
+            for r in self._rows(conn, "SELECT * FROM clients ORDER BY client_id"):
+                active = conn.execute(
+                    "SELECT COUNT(DISTINCT agent_id) FROM agents WHERE client=? AND last_seen_epoch>=?",
+                    (r["client_id"], now - stale)).fetchone()[0]
+                total = conn.execute("SELECT COUNT(*) FROM agents WHERE client=?",
+                                     (r["client_id"],)).fetchone()[0]
+                out.append({"client": r["client_id"], "host": r["host"],
+                            "agents": total, "active_agents": active,
+                            "capacity": cap, "slots_free": max(0, cap - active),
+                            "last_seen": r["last_seen"], "last_seen_epoch": r["last_seen_epoch"]})
+            return out
+        finally:
+            conn.close()
+
+    def swarms(self, include_archived: bool = False) -> list[dict]:
+        conn = self.connect(readonly=True)
+        try:
+            swarms = self._rows(conn, "SELECT * FROM v_swarms ORDER BY status='archived', created_epoch DESC")
+            out = []
+            for s in swarms:
+                if s["status"] == "archived" and not include_archived:
+                    continue
+                pid = s["project_id"]
+                agents = conn.execute("SELECT COUNT(*) FROM agents WHERE project_id=?", (pid,)).fetchone()[0]
+                wip = conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE project_id=? AND status IN "
+                    "('claimed','in_progress','review','needs_approval')", (pid,)).fetchone()[0]
+                counts = {r["status"]: r["n"] for r in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM tasks WHERE project_id=? GROUP BY status",
+                    (pid,))}
+                done = counts.get("completed", 0)
+                total = sum(n for st, n in counts.items() if st not in ("cancelled", "superseded"))
+                clients = [c for c in (s["clients"] or "").split(",") if c]
+                out.append({"project_id": pid, "name": s["name"], "status": s["status"],
+                            "phase": s["phase"], "owner": s["owner"],
+                            "clients": clients, "agents": agents, "wip": wip,
+                            "tasks_total": total, "tasks_done": done,
+                            "progress": round(100.0 * done / total, 1) if total else 0.0,
+                            "created_at": s["created_at"], "updated_at": s["updated_at"]})
+            return out
+        finally:
+            conn.close()
+
+    def agents(self, project: str | None = None, client: str | None = None,
+               include_stale: bool = True) -> list[dict]:
+        conn = self.connect(readonly=True)
+        try:
+            stale = stale_seconds(self.cfg)
+            now = int(time.time())
+            sql = ("SELECT a.*, c.task_id, c.claimed_epoch, c.lease_epoch, c.claim_seq, "
+                   "t.title AS task_title, t.status AS task_status "
+                   "FROM agents a "
+                   "LEFT JOIN claims c ON c.project_id=a.project_id AND c.agent_id=a.agent_id "
+                   "  AND c.status='active' AND c.claim_seq=(SELECT MAX(c2.claim_seq) FROM claims c2 "
+                   "      WHERE c2.project_id=a.project_id AND c2.task_id=c.task_id AND c2.agent_id=a.agent_id) "
+                   "LEFT JOIN tasks t ON t.project_id=c.project_id AND t.task_id=c.task_id "
+                   "WHERE 1=1")
+            params = []
+            if project:
+                sql += " AND a.project_id=?"
+                params.append(project)
+            if client:
+                sql += " AND a.client=?"
+                params.append(client)
+            sql += " ORDER BY a.last_seen_epoch DESC, a.agent_id"
+            out = []
+            for r in self._rows(conn, sql, params):
+                last = r["last_seen_epoch"]
+                is_stale = bool(last and now - last > stale)
+                lease_left = (r["lease_epoch"] - now) if r["lease_epoch"] else None
+                if is_stale:
+                    activity = "stale"
+                elif r["task_id"]:
+                    activity = "working"
+                else:
+                    activity = "idle"
+                if r["lease_epoch"] and r["lease_epoch"] < now:
+                    activity = "lease_expired"
+                if activity == "stale" and not include_stale:
+                    continue
+                out.append({"project_id": r["project_id"], "agent_id": r["agent_id"],
+                            "client": r["client"], "role": r["role"],
+                            "parent_agent": r["parent_agent"], "status": r["status"],
+                            "last_seen": r["last_seen"], "last_seen_epoch": last,
+                            "stale": is_stale, "activity": activity,
+                            "current_task": r["task_id"], "task_title": r["task_title"],
+                            "task_status": r["task_status"],
+                            "claimed_epoch": r["claimed_epoch"],
+                            "elapsed_seconds": (now - r["claimed_epoch"]) if r["claimed_epoch"] else None,
+                            "lease_epoch": r["lease_epoch"], "lease_left_seconds": lease_left,
+                            "claim_seq": r["claim_seq"]})
+            return out
+        finally:
+            conn.close()
+
+    def tasks(self, project: str | None = None, status: str | None = None,
+              client: str | None = None, agent: str | None = None,
+              limit: int = 500) -> list[dict]:
+        conn = self.connect(readonly=True)
+        try:
+            sql = "SELECT * FROM v_tasks_enriched WHERE 1=1"
+            params = []
+            if project:
+                sql += " AND project_id=?"
+                params.append(project)
+            if status:
+                sts = [s.strip() for s in status.split(",") if s.strip()]
+                if sts:
+                    sql += " AND status IN (%s)" % ",".join("?" for _ in sts)
+                    params.extend(sts)
+            if client:
+                sql += " AND (created_by_client=? OR claimed_by_client=?)"
+                params.extend([client, client])
+            if agent:
+                sql += " AND (created_by=? OR claimed_by=?)"
+                params.extend([agent, agent])
+            sql += " ORDER BY priority DESC, created_epoch LIMIT ?"
+            params.append(int(limit))
+            now = int(time.time())
+            out = []
+            for r in self._rows(conn, sql, params):
+                pct, label = TASK_STAGE.get(r["status"], (0, r["status"]))
+                r["progress"] = pct
+                r["stage_label"] = label
+                r["age_seconds"] = (now - r["created_epoch"]) if r["created_epoch"] else None
+                r["lease_left_seconds"] = (None if r["status"] in TERMINAL_TASK
+                                           else ((r["lease_epoch"] - now) if r["lease_epoch"] else None))
+                r["created_by_text"] = "%s / %s" % (r["created_by_client"] or "unknown",
+                                                    r["created_by"] or "—")
+                r["claimed_by_text"] = ("%s / %s" % (r["claimed_by_client"] or "unknown",
+                                                     r["claimed_by"]) if r["claimed_by"] else "—")
+                r["verified_by_text"] = r["verified_by"] or "—"
+                r["independent_verify"] = bool(
+                    r["verified_by"] and r["claimed_by"] and r["verified_by"] != r["claimed_by"])
+                out.append(r)
+            return out
+        finally:
+            conn.close()
+
+    def timeline(self, project: str | None = None, agent: str | None = None,
+                 client: str | None = None, task: str | None = None,
+                 etype: str | None = None, limit: int = 200) -> list[dict]:
+        conn = self.connect(readonly=True)
+        try:
+            sql = "SELECT * FROM events WHERE 1=1"
+            params = []
+            if project:
+                sql += " AND project_id=?"
+                params.append(project)
+            if agent:
+                sql += " AND agent_id=?"
+                params.append(agent)
+            if client:
+                sql += " AND client=?"
+                params.append(client)
+            if task:
+                sql += " AND task_id=?"
+                params.append(task)
+            if etype:
+                types = [t.strip() for t in etype.split(",") if t.strip()]
+                sql += " AND type IN (%s)" % ",".join("?" for _ in types)
+                params.extend(types)
+            sql += " ORDER BY ts_epoch DESC, event_id DESC LIMIT ?"
+            params.append(int(limit))
+            return self._rows(conn, sql, params)
+        finally:
+            conn.close()
+
+    def task_counts(self, project: str | None = None) -> dict:
+        conn = self.connect(readonly=True)
+        try:
+            sql = "SELECT status, COUNT(*) AS n FROM tasks"
+            params = []
+            if project:
+                sql += " WHERE project_id=?"
+                params.append(project)
+            sql += " GROUP BY status"
+            return {r["status"]: r["n"] for r in self._rows(conn, sql, params)}
+        finally:
+            conn.close()
+
+    def overview(self, include_archived: bool = False) -> dict:
+        conn = self.connect(readonly=True)
+        try:
+            clients = self.clients(include_archived=include_archived)
+            swarms = self.swarms(include_archived=include_archived)
+            agents = self.agents()
+            counts = self.task_counts()
+            now = int(time.time())
+            stale = stale_seconds(self.cfg)
+            expired = conn.execute(
+                "SELECT COUNT(*) FROM claims WHERE status='active' AND lease_epoch<?",
+                (now,)).fetchone()[0]
+            pending_approvals = conn.execute(
+                "SELECT COUNT(*) FROM approvals WHERE status NOT IN "
+                "('answered','approved','rejected','cancelled','expired')").fetchone()[0]
+            dup = conn.execute(
+                "SELECT COUNT(*) FROM (SELECT goal_key FROM projects "
+                "WHERE status NOT IN ('archived') AND goal_key IS NOT NULL "
+                "GROUP BY goal_key HAVING COUNT(*)>1)").fetchone()[0]
+            active_clients = sum(1 for c in clients if c["active_agents"] > 0)
+            working = sum(1 for a in agents if a["activity"] == "working")
+            idle = sum(1 for a in agents if a["activity"] == "idle")
+            stale_agents = sum(1 for a in agents if a["activity"] == "stale")
+            eval_data = self.evaluate(window="24h", include_archived=include_archived)
+            return {
+                "freshness": self._freshness(conn),
+                "clients": clients,
+                "swarms": swarms,
+                "agents": agents,
+                "task_counts": counts,
+                "kpi": {
+                    "clients_total": len(clients),
+                    "clients_active": active_clients,
+                    "swarms_total": len(swarms),
+                    "agents_total": len(agents),
+                    "agents_working": working,
+                    "agents_idle": idle,
+                    "agents_stale": stale_agents,
+                    "wip": sum(counts.get(s, 0) for s in WORKING_TASK),
+                    "completed_24h": eval_data["metrics"].get("completed_window", 0),
+                    "health_score": eval_data["score"],
+                    "functional_pass": eval_data["functional_pass"],
+                },
+                "alerts": {
+                    "expired_claims": expired,
+                    "pending_approvals": pending_approvals,
+                    "blocked_tasks": counts.get("blocked", 0),
+                    "duplicate_projects": dup,
+                },
+                "eval": eval_data,
+            }
+        finally:
+            conn.close()
+
+    # -- 评估 ---------------------------------------------------------------
+    def _window_epochs(self, window: str):
+        now = int(time.time())
+        if not window or str(window).lower() in ("all", "0"):
+            return 0, now, None
+        m = re.fullmatch(r"(\d+)([mhd])", str(window).strip().lower())
+        if not m:
+            return now - DEFAULT_WINDOW, now, DEFAULT_WINDOW
+        n = int(m.group(1))
+        unit = m.group(2)
+        secs = n * {"m": 60, "h": 3600, "d": 86400}[unit]
+        return now - secs, now, secs
+
+    def evaluate(self, window: str = "24h", project: str | None = None,
+                 include_archived: bool = False, persist: bool = False) -> dict:
+        conn = self.connect(readonly=True)
+        try:
+            start, end, secs = self._window_epochs(window)
+            window_hours = (secs / 3600.0) if secs else None
+            scope = " AND project_id=?" if project else ""
+            sparams = (project,) if project else ()
+            # 项目范围
+            p_sql = "SELECT project_id, status, policy_json FROM projects"
+            p_params = []
+            if project:
+                p_sql += " WHERE project_id=?"
+                p_params.append(project)
+            projects = self._rows(conn, p_sql, p_params)
+            if not include_archived:
+                projects = [p for p in projects if p["status"] != "archived"]
+            pids = [p["project_id"] for p in projects]
+            placeholders = ",".join("?" for _ in pids) if pids else "NULL"
+            active_projects = [p for p in projects if p["status"] in ("active", "paused")]
+            active_pids = [p["project_id"] for p in active_projects]
+            active_placeholders = ",".join("?" for _ in active_pids) if active_pids else "NULL"
+            # 基础指标
+            total_clients = conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
+            active_clients = conn.execute(
+                "SELECT COUNT(DISTINCT client) FROM agents WHERE last_seen_epoch>=?",
+                (end - stale_seconds(self.cfg),)).fetchone()[0]
+            agents_total = conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0]
+            agents_working = conn.execute(
+                "SELECT COUNT(DISTINCT agent_id) FROM claims WHERE status='active' AND lease_epoch>=?",
+                (end,)).fetchone()[0]
+            # 任务状态
+            tcounts = {r["status"]: r["n"] for r in conn.execute(
+                "SELECT status, COUNT(*) AS n FROM tasks WHERE project_id IN (%s) GROUP BY status"
+                % placeholders, pids)}
+            total_tasks = sum(tcounts.values())
+            done_all = tcounts.get("completed", 0)
+            wip = sum(tcounts.get(s, 0) for s in WORKING_TASK)
+            # 窗口内完成
+            completed_window = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE type='task.completed' AND ts_epoch>=? "
+                "AND ts_epoch<=? AND project_id IN (%s)" % placeholders,
+                [start, end] + pids).fetchone()[0]
+            throughput = (completed_window / window_hours) if window_hours else None
+            # claim 延迟 / 周期
+            latency_rows = self._rows(conn,
+                "SELECT c.task_id, MIN(c.claimed_epoch) AS first_claim, t.created_epoch "
+                "FROM claims c JOIN tasks t ON t.project_id=c.project_id AND t.task_id=c.task_id "
+                "WHERE t.project_id IN (%s) AND c.claimed_epoch IS NOT NULL AND t.created_epoch IS NOT NULL "
+                "GROUP BY c.task_id" % placeholders, pids)
+            latencies = [r["first_claim"] - r["created_epoch"] for r in latency_rows
+                         if r["first_claim"] and r["created_epoch"]]
+            # 周期：completed 事件 - 首次 claim
+            cycle_rows = self._rows(conn,
+                "SELECT e.task_id, e.ts_epoch AS completed_epoch, "
+                "  (SELECT MIN(c.claimed_epoch) FROM claims c WHERE c.project_id=e.project_id "
+                "   AND c.task_id=e.task_id) AS first_claim "
+                "FROM events e WHERE e.type='task.completed' AND e.ts_epoch>=? AND e.ts_epoch<=? "
+                "AND e.project_id IN (%s)" % placeholders,
+                [start, end] + pids)
+            cycles = [r["completed_epoch"] - r["first_claim"] for r in cycle_rows
+                      if r["completed_epoch"] and r["first_claim"]]
+            # 验收延迟 / 一次通过
+            del_rows = self._rows(conn,
+                "SELECT * FROM deliveries WHERE project_id IN (%s)" % placeholders, pids)
+            verified = [d for d in del_rows if d["status"] == "verified"]
+            rejected = [d for d in del_rows if d["status"] == "rejected"]
+            submitted = [d for d in del_rows if d["status"] in ("verified", "rejected")]
+            verify_lat = [d["verified_epoch"] - d["submitted_epoch"] for d in verified
+                          if d["verified_epoch"] and d["submitted_epoch"]]
+            first_pass = (len(verified) / len(submitted)) if submitted else None
+            rework = (len(rejected) / len(submitted)) if submitted else None
+            # 独立性
+            independent = 0
+            cross_client_verify = 0
+            for d in verified:
+                if d["verified_by"] and d["verified_by"] != d["agent_id"]:
+                    independent += 1
+                    vc = conn.execute("SELECT client FROM agents WHERE project_id=? AND agent_id=?",
+                                      (d["project_id"], d["verified_by"])).fetchone()
+                    sc = conn.execute("SELECT client FROM agents WHERE project_id=? AND agent_id=?",
+                                      (d["project_id"], d["agent_id"])).fetchone()
+                    if vc and sc and vc[0] != sc[0]:
+                        cross_client_verify += 1
+            independence = (independent / len(verified)) if verified else None
+            # 原子性
+            conflicts = conn.execute(
+                "SELECT COUNT(*) FROM (SELECT project_id, task_id FROM claims WHERE status='active' "
+                "GROUP BY project_id, task_id HAVING COUNT(*)>1)").fetchone()[0]
+            expired_claims = conn.execute(
+                "SELECT COUNT(*) FROM claims WHERE status='active' AND lease_epoch<?",
+                (end,)).fetchone()[0]
+            active_claims = conn.execute("SELECT COUNT(*) FROM claims WHERE status='active'").fetchone()[0]
+            takeovers = conn.execute("SELECT COUNT(*) FROM claims WHERE takeover_of IS NOT NULL").fetchone()[0]
+            # 完成闭环（功能闸门只看窗口内完成的任务；历史数据不追溯判红）
+            missing_verified = 0
+            for r in conn.execute(
+                    "SELECT t.project_id, t.task_id FROM tasks t WHERE t.status='completed' "
+                    "AND t.project_id IN (%s) AND t.updated_epoch >= ?"
+                    % active_placeholders, active_pids + [start]):
+                n = conn.execute("SELECT COUNT(*) FROM deliveries WHERE project_id=? AND task_id=? "
+                                 "AND status='verified'", (r["project_id"], r["task_id"])).fetchone()[0]
+                if n == 0:
+                    missing_verified += 1
+            # 审批
+            pending_appr = conn.execute(
+                "SELECT COUNT(*) FROM approvals WHERE status NOT IN "
+                "('answered','approved','rejected','cancelled','expired')").fetchone()[0]
+            multi_active_appr = conn.execute(
+                "SELECT COUNT(*) FROM (SELECT project_id FROM approvals WHERE status NOT IN "
+                "('answered','approved','rejected','cancelled','expired') "
+                "GROUP BY project_id HAVING COUNT(*)>1)").fetchone()[0]
+            appr_rows = self._rows(conn,
+                "SELECT asked_epoch, answered_epoch FROM approvals WHERE answered_epoch IS NOT NULL")
+            appr_lat = [a["answered_epoch"] - a["asked_epoch"] for a in appr_rows
+                        if a["answered_epoch"] and a["asked_epoch"]]
+            # 重复项目
+            dup_projects = conn.execute(
+                "SELECT COUNT(*) FROM (SELECT goal_key FROM projects WHERE status!='archived' "
+                "AND goal_key IS NOT NULL GROUP BY goal_key HAVING COUNT(*)>1)").fetchone()[0]
+            # 扇出
+            worker_rows = self._rows(conn,
+                "SELECT a.agent_id, a.project_id, a.client, "
+                "(SELECT COUNT(*) FROM claims c WHERE c.project_id=a.project_id "
+                " AND c.agent_id=a.agent_id) AS n "
+                "FROM agents a WHERE a.role='worker'")
+            workers_with_claims = sum(1 for w in worker_rows if w["n"] > 0)
+            clients_with_workers = len({w["client"] for w in worker_rows})
+            fanout_ratio = (workers_with_claims / len(worker_rows)) if worker_rows else None
+            # 跨客户端领取
+            cross_claims = conn.execute(
+                "SELECT COUNT(*) FROM claims c JOIN tasks t ON t.project_id=c.project_id "
+                "AND t.task_id=c.task_id JOIN agents ca ON ca.project_id=t.project_id "
+                "AND ca.agent_id=t.created_by WHERE c.client != ca.client").fetchone()[0]
+            total_claims = conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0]
+            cross_claim_ratio = (cross_claims / total_claims) if total_claims else None
+            # 截止期 / ETA
+            deadlines = []
+            remaining = sum(tcounts.get(s, 0) for s in
+                            ("ready", "claimed", "in_progress", "review", "needs_approval", "blocked"))
+            velocity = throughput if throughput is not None else (done_all / max(1.0, window_hours or 24.0))
+            for p in projects:
+                policy = {}
+                try:
+                    policy = json.loads(p["policy_json"] or "{}")
+                except ValueError:
+                    policy = {}
+                dl = policy.get("deadline_at") if isinstance(policy, dict) else None
+                dl_epoch = epoch_of(dl)
+                eta = None
+                on_track = None
+                if dl and remaining:
+                    if velocity and velocity > 0:
+                        eta = int(end + (remaining / velocity) * 3600)
+                        on_track = eta <= dl_epoch
+                    elif remaining:
+                        on_track = False
+                deadlines.append({"project_id": p["project_id"], "deadline_at": dl,
+                                  "deadline_epoch": dl_epoch, "eta_epoch": eta,
+                                  "on_track": on_track})
+            overdue = sum(1 for d in deadlines if d["on_track"] is False)
+            # 校验
+            v = self.verify()
+            # 功能闸门
+            multi_expected = int(config_get(self.cfg, "monitor.eval.expected_clients", 2) or 2)
+            expected_fanout = bool(config_get(self.cfg, "monitor.eval.expected_fanout", True))
+            gates = []
+
+            def gate(key, name, passed, detail):
+                gates.append({"key": key, "name": name, "pass": bool(passed), "detail": detail})
+
+            gate("F1_swarm_formed", "蜂群成形",
+                 (len(active_projects) == 0) or
+                 (active_clients >= 1 and
+                  (total_clients < multi_expected or active_clients >= multi_expected)),
+                 {"active_projects": len(active_projects), "projects": len(projects),
+                  "active_clients": active_clients, "total_clients": total_clients,
+                  "expected": multi_expected,
+                  "note": ("no active projects => n/a" if not active_projects else "")})
+            gate("F2_atomic_claims", "原子认领", conflicts == 0,
+                 {"conflicts": conflicts})
+            gate("F3_verified_completion", "验证闭环", missing_verified == 0,
+                 {"completed_without_verified": missing_verified,
+                  "scope": "active_projects_completed_in_window",
+                  "active_projects": len(active_projects)})
+            gate("F4_independent_verify", "独立验收",
+                 (independence is None) or (independence >= float(
+                     config_get(self.cfg, "monitor.eval.independence_target", 0.8) or 0.8)),
+                 {"ratio": independence, "target": config_get(
+                     self.cfg, "monitor.eval.independence_target", 0.8)})
+            gate("F5_no_duplicates", "去重", dup_projects == 0,
+                 {"duplicate_projects": dup_projects})
+            gate("F6_single_approval", "审批单点", multi_active_appr == 0,
+                 {"projects_with_multiple_active": multi_active_appr})
+            gate("F7_event_consistency", "事件一致性", bool(v["ok"]), v["problems"][:3])
+            gate("F8_fanout", "扇出有效",
+                 (not expected_fanout) or (workers_with_claims > 0),
+                 {"workers": len(worker_rows), "workers_with_claims": workers_with_claims,
+                  "clients_with_workers": clients_with_workers})
+            functional_pass = all(g["pass"] for g in gates)
+            functional_score = 100.0 * sum(1 for g in gates if g["pass"]) / len(gates)
+            # 分类分数（启发式，目标可配置；保留分子/分母）
+            queue_score = 100.0
+            if latencies:
+                med = _median(latencies)
+                queue_score = max(0.0, min(100.0, 100.0 - med / 6.0))  # 600s -> 0
+            cycle_score = 100.0
+            if cycles:
+                med = _median(cycles)
+                cycle_score = max(0.0, min(100.0, 100.0 - med / 72.0))  # 2h -> ~0
+            flow_score = (queue_score + cycle_score) / 2.0
+            quality_score = 100.0 * (first_pass if first_pass is not None else 0.5)
+            collaboration_score = 100.0 * (
+                (independence or 0.5) * 0.4 + (cross_claim_ratio or 0.0) * 0.3 +
+                (fanout_ratio or (0.5 if not expected_fanout else 0.0)) * 0.3)
+            time_score = 100.0 if not deadlines else (
+                100.0 * (sum(1 for d in deadlines if d["on_track"] is not False) / len(deadlines)))
+            score = round(
+                0.30 * functional_score + 0.25 * flow_score + 0.20 * quality_score +
+                0.15 * collaboration_score + 0.10 * time_score, 1)
+            metrics = {
+                "window": window, "window_seconds": secs,
+                "clients_total": total_clients, "clients_active": active_clients,
+                "agents_total": agents_total, "agents_working": agents_working,
+                "tasks_total": total_tasks, "completed_total": done_all,
+                "completed_window": completed_window,
+                "throughput_per_hour": throughput,
+                "wip": wip, "remaining": remaining,
+                "claim_latency_p50": _median(latencies),
+                "cycle_time_p50": _median(cycles),
+                "verify_latency_p50": _median(verify_lat),
+                "submitted": len(submitted), "verified": len(verified),
+                "rejected": len(rejected), "first_pass_ratio": first_pass,
+                "rework_ratio": rework,
+                "independent_verify_ratio": independence,
+                "cross_client_verify": cross_client_verify,
+                "conflicting_active_claims": conflicts,
+                "expired_active_claims": expired_claims,
+                "active_claims": active_claims, "takeovers": takeovers,
+                "completed_without_verified": missing_verified,
+                "duplicate_projects": dup_projects,
+                "pending_approvals": pending_appr,
+                "approval_latency_p50": _median(appr_lat),
+                "workers": len(worker_rows), "workers_with_claims": workers_with_claims,
+                "clients_with_workers": clients_with_workers,
+                "fanout_utilization": fanout_ratio,
+                "cross_client_claim_ratio": cross_claim_ratio,
+                "deadlines": deadlines, "overdue_projects": overdue,
+                "eta_hours": round(remaining / velocity, 2) if velocity and remaining else None,
+            }
+            result = {
+                "ok": True, "generated_at": now_iso(), "score": score,
+                "functional_pass": functional_pass,
+                "categories": {
+                    "functional": round(functional_score, 1),
+                    "flow": round(flow_score, 1),
+                    "quality": round(quality_score, 1),
+                    "collaboration": round(collaboration_score, 1),
+                    "timeliness": round(time_score, 1),
+                },
+                "gates": gates,
+                "failures": [g for g in gates if not g["pass"]],
+                "metrics": metrics,
+                "verify": v,
+            }
+            if persist:
+                conn.close()
+                wconn = self.connect()
+                try:
+                    wconn.execute(
+                        "INSERT INTO eval_runs(ts,window,project_id,skill_version,git_commit,"
+                        "config_hash,score,functional_pass,metrics_json,failures_json) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (now_iso(), window, project, getattr(lib, "SKILL_VERSION", ""),
+                         None, self._config_hash(), score, 1 if functional_pass else 0,
+                         jdump(metrics), jdump(result["failures"])))
+                    wconn.commit()
+                finally:
+                    wconn.close()
+                conn = None
+            return result
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _config_hash(self) -> str:
+        try:
+            raw = (self.home / "swarm.config.json").read_bytes()
+        except OSError:
+            raw = b""
+        return hashlib.sha256(raw).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------------------
+# 大屏（纯标准库、内联 HTML/JS，无 CDN）
+# ---------------------------------------------------------------------------
+
+DASHBOARD_HTML = r"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Agent-Swarm Monitor</title>
+<style>
+:root{--bg:#0e1117;--panel:#161b22;--line:#30363d;--fg:#e6edf3;--muted:#8b949e;
+--green:#3fb950;--yellow:#d29922;--red:#f85149;--blue:#58a6ff;--purple:#bc8cff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
+font:13px/1.45 -apple-system,"Segoe UI",Roboto,"Microsoft YaHei",sans-serif}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:10px 16px;
+border-bottom:1px solid var(--line);background:#0d1117;position:sticky;top:0;z-index:5}
+h1{font-size:15px;margin:0 8px 0 0}.muted{color:var(--muted)}.pill{padding:2px 8px;border:1px solid var(--line);
+border-radius:20px;color:var(--muted);font-size:12px}.pill b{color:var(--fg)}
+nav{display:flex;gap:6px;padding:8px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+nav button{background:transparent;color:var(--muted);border:1px solid transparent;padding:5px 12px;
+border-radius:6px;cursor:pointer}nav button.on{background:#1f6feb33;color:var(--blue);border-color:#1f6feb66}
+main{padding:14px 16px 40px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px}
+.card .k{color:var(--muted);font-size:12px}.card .v{font-size:22px;font-weight:600;margin-top:2px}
+.card .s{font-size:11px;color:var(--muted)}section{display:none}section.on{display:block}
+h2{font-size:14px;margin:16px 0 8px;color:#c9d1d9}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);
+border-radius:8px;overflow:hidden;margin-bottom:14px}
+th,td{padding:6px 8px;border-bottom:1px solid #21262d;text-align:left;vertical-align:top;font-size:12px}
+th{background:#1c2128;color:var(--muted);font-weight:500;position:sticky;top:0}
+tr:hover td{background:#1c2128}tr.click{cursor:pointer}
+.tag{display:inline-block;padding:1px 6px;border-radius:10px;font-size:11px;border:1px solid var(--line)}
+.green{color:var(--green)}.yellow{color:var(--yellow)}.red{color:var(--red)}
+.blue{color:var(--blue)}.purple{color:var(--purple)}
+.bar{height:6px;background:#21262d;border-radius:4px;overflow:hidden;min-width:70px}
+.bar>i{display:block;height:100%;background:var(--blue)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:8px 0}
+input,select,button{background:#0d1117;color:var(--fg);border:1px solid var(--line);
+border-radius:6px;padding:5px 8px;font-size:12px}button{cursor:pointer}
+button:hover{border-color:#58a6ff66}pre{background:#0d1117;border:1px solid var(--line);border-radius:8px;
+padding:10px;overflow:auto;max-height:480px;font-size:11px}
+.warn{color:var(--yellow)}.err{color:var(--red)}.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{border:1px solid var(--line);border-radius:14px;padding:2px 9px;font-size:12px}
+.chip b{color:var(--green)}.score{font-size:30px;font-weight:700}
+.gate{padding:6px 8px;border:1px solid var(--line);border-radius:6px;margin:4px 0}
+</style></head><body>
+<header>
+  <h1>Agent-Swarm Monitor</h1>
+  <span class="pill">sync <b id="sync">—</b></span>
+  <span class="pill">lag <b id="lag">—</b></span>
+  <span class="pill">health <b id="health">—</b></span>
+  <span class="muted" style="margin-left:auto" id="err"></span>
+</header>
+<nav>
+  <button data-tab="overview" class="on">总览</button>
+  <button data-tab="swarms">蜂群</button>
+  <button data-tab="agents">Agents</button>
+  <button data-tab="tasks">任务</button>
+  <button data-tab="timeline">时间线</button>
+  <button data-tab="eval">评估</button>
+</nav>
+<main>
+<section id="overview" class="on">
+  <div class="grid" id="kpi"></div>
+  <h2>客户端</h2><div class="chips" id="clients"></div>
+  <h2>蜂群</h2><table><thead><tr><th>蜂群</th><th>状态</th><th>阶段</th><th>参与客户端</th>
+  <th>Agents</th><th>完成/总</th><th>进度</th></tr></thead><tbody id="swarms-overview"></tbody></table>
+  <h2>告警</h2><div class="chips" id="alerts"></div>
+</section>
+<section id="swarms">
+  <h2>蜂群</h2><table><thead><tr><th>蜂群</th><th>状态</th><th>阶段</th><th>参与客户端</th>
+  <th>Agents</th><th>WIP</th><th>完成/总</th><th>进度</th><th>创建</th></tr></thead>
+  <tbody id="swarms-body"></tbody></table>
+</section>
+<section id="agents">
+  <h2>Agents（当前在干嘛）</h2>
+  <div class="row"><label class="muted">客户端 <input id="agent-client" placeholder="dsh"/></label>
+  <label class="muted">项目 <input id="agent-project" placeholder="P-..."/></label>
+  <button onclick="loadAgents()">过滤</button></div>
+  <table><thead><tr><th>Agent</th><th>客户端</th><th>角色</th><th>父 Agent</th>
+  <th>状态</th><th>当前任务</th><th>已持续</th><th>租约剩余</th><th>last_seen</th></tr></thead>
+  <tbody id="agents-body"></tbody></table>
+</section>
+<section id="tasks">
+  <h2>任务池</h2>
+  <div class="row">
+    <label class="muted">项目 <input id="task-project" placeholder="P-..."/></label>
+    <label class="muted">状态 <select id="task-status">
+      <option value="">全部</option><option>ready</option><option>claimed</option>
+      <option>in_progress</option><option>review</option><option>needs_approval</option>
+      <option>blocked</option><option>completed</option><option>failed</option></select></label>
+    <label class="muted">客户端 <input id="task-client" placeholder="dsh"/></label>
+    <label class="muted">Agent <input id="task-agent" placeholder="A-..."/></label>
+    <button onclick="loadTasks()">过滤</button>
+  </div>
+  <table><thead><tr><th>任务</th><th>状态/进度</th><th>优先级</th><th>创建（派发）</th>
+  <th>领取</th><th>验收</th><th>租约</th><th>年龄</th><th>父任务</th></tr></thead>
+  <tbody id="tasks-body"></tbody></table>
+</section>
+<section id="timeline">
+  <h2>时间线</h2>
+  <div class="row">
+    <label class="muted">项目 <input id="tl-project" placeholder="P-..."/></label>
+    <label class="muted">客户端 <input id="tl-client" placeholder="dsh"/></label>
+    <label class="muted">Agent <input id="tl-agent" placeholder="A-..."/></label>
+    <label class="muted">任务 <input id="tl-task" placeholder="T-..."/></label>
+    <button onclick="loadTimeline()">过滤</button>
+  </div>
+  <table><thead><tr><th>时间</th><th>类型</th><th>客户端</th><th>Agent</th><th>任务</th><th>摘要</th></tr></thead>
+  <tbody id="timeline-body"></tbody></table>
+</section>
+<section id="eval">
+  <h2>Skill 评估</h2>
+  <div class="row"><span class="muted">窗口</span>
+    <select id="eval-window"><option>15m</option><option>1h</option><option selected>24h</option><option>7d</option></select>
+    <button onclick="loadEval()">刷新</button><span id="eval-score" class="score">—</span></div>
+  <div class="grid" id="eval-cats"></div>
+  <h2>功能闸门（任一失败 = skill 异常）</h2><div id="eval-gates"></div>
+  <h2>指标</h2><pre id="eval-metrics"></pre>
+</section>
+</main>
+<script>
+const REFRESH = __REFRESH__;
+const $ = s => document.querySelector(s);
+const esc = v => String(v==null?'':v).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function api(path){const r=await fetch(path); if(!r.ok) throw new Error(r.status+' '+path); return (await r.json()).data;}
+function fmtDur(s){ if(s==null) return '—'; s=Math.max(0,Math.floor(s)); const d=Math.floor(s/86400),
+ h=Math.floor(s%86400/3600), m=Math.floor(s%3600/60); return d?`${d}d ${h}h`:h?`${h}h ${m}m`:`${m}m`; }
+function fmtTime(s){ if(!s) return '—'; return String(s).replace('T',' ').replace('Z',''); }
+function badge(v){const ok=['completed','verified','active','working','idle'].includes(v)?'green':
+ (['blocked','failed','rejected','stale','lease_expired','needs_approval'].includes(v)?'red':'yellow');
+ return `<span class="tag ${ok}">${esc(v||'—')}</span>`;}
+function progressBar(p){return `<div class="bar"><i style="width:${Math.max(0,Math.min(100,p||0))}%"></i></div>`;}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('nav button').forEach(x=>x.classList.remove('on'));
+ b.classList.add('on'); document.querySelectorAll('main section').forEach(s=>s.classList.remove('on'));
+ $('#'+b.dataset.tab).classList.add('on');
+});
+async function loadOverview(){try{const d=await api('/api/overview');
+ $('#sync').textContent=fmtTime(d.freshness.last_sync); $('#lag').textContent=d.freshness.lag_seconds==null?'—':d.freshness.lag_seconds+'s';
+ $('#health').textContent=d.kpi.health_score;
+ $('#kpi').innerHTML=[['客户端',d.kpi.clients_active+'/'+d.kpi.clients_total],['蜂群',d.kpi.swarms_total],
+  ['Agent 工作/空闲/过期',d.kpi.agents_working+'/'+d.kpi.agents_idle+'/'+d.kpi.agents_stale],
+  ['WIP',d.kpi.wip],['24h 完成',d.kpi.completed_24h],['健康分',d.kpi.health_score]]
+  .map(([k,v])=>`<div class="card"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+ $('#clients').innerHTML=d.clients.map(c=>`<span class="chip">${esc(c.client)} <b>${c.active_agents}</b>/${c.agents} <span class="muted">cap ${c.capacity}</span></span>`).join('')||'<span class="muted">暂无客户端</span>';
+ $('#swarms-overview').innerHTML=d.swarms.map(s=>`<tr><td>${esc(s.name)}<br><span class="muted">${esc(s.project_id)}</span></td>
+  <td>${badge(s.status)}</td><td>${esc(s.phase)}</td><td>${s.clients.map(esc).join(', ')}</td>
+  <td>${s.agents}</td><td>${s.tasks_done}/${s.tasks_total}</td>
+  <td>${progressBar(s.progress)}<span class="muted">${s.progress}%</span></td></tr>`).join('');
+ const a=d.alerts; $('#alerts').innerHTML=[['过期 claim',a.expired_claims],['待审批',a.pending_approvals],
+  ['阻塞任务',a.blocked_tasks],['重复项目',a.duplicate_projects]].map(([k,v])=>
+  `<span class="chip">${k} <b class="${v?'red':'green'}">${v}</b></span>`).join('');
+}catch(e){$('#err').textContent='overview: '+e.message;}}
+async function loadSwarms(){try{const d=await api('/api/swarms');$('#swarms-body').innerHTML=d.map(s=>
+ `<tr><td>${esc(s.name)}<br><span class="muted">${esc(s.project_id)}</span></td><td>${badge(s.status)}</td>
+ <td>${esc(s.phase)}</td><td>${s.clients.map(esc).join(', ')}</td><td>${s.agents}</td><td>${s.wip}</td>
+ <td>${s.tasks_done}/${s.tasks_total}</td><td>${progressBar(s.progress)}<span class="muted">${s.progress}%</span></td>
+ <td>${fmtTime(s.created_at)}</td></tr>`).join('');}catch(e){$('#err').textContent='swarms: '+e.message;}}
+async function loadAgents(){try{const q=new URLSearchParams();
+ const c=$('#agent-client').value.trim(), p=$('#agent-project').value.trim();
+ if(c)q.set('client',c); if(p)q.set('project',p);
+ const d=await api('/api/agents?'+q);$('#agents-body').innerHTML=d.map(a=>
+ `<tr class="click" onclick="showJson(${JSON.stringify(a).replace(/"/g,'&quot;')})">
+ <td>${esc(a.agent_id)}</td><td>${esc(a.client)}</td><td>${esc(a.role)}</td><td>${esc(a.parent_agent)}</td>
+ <td>${badge(a.activity)}</td><td>${a.current_task?esc(a.current_task)+'<br><span class="muted">'+esc(a.task_title||'')+'</span>':'—'}</td>
+ <td>${fmtDur(a.elapsed_seconds)}</td><td>${fmtDur(a.lease_left_seconds)}</td><td>${fmtTime(a.last_seen)}</td></tr>`).join('');
+}catch(e){$('#err').textContent='agents: '+e.message;}}
+async function loadTasks(){try{const q=new URLSearchParams();
+ for(const [k,id] of [['project','task-project'],['status','task-status'],['client','task-client'],['agent','task-agent']]){
+  const v=$('#'+id).value.trim(); if(v)q.set(k,v); }
+ const d=await api('/api/tasks?'+q);$('#tasks-body').innerHTML=d.map(t=>
+ `<tr class="click" onclick="showJson(${JSON.stringify(t).replace(/"/g,'&quot;')})">
+ <td>${esc(t.task_id)}<br><span class="muted">${esc(t.title)}</span></td>
+ <td>${badge(t.status)}<br>${progressBar(t.progress)}<span class="muted">${t.stage_label} ${t.progress}%</span></td>
+ <td>${t.priority}/${esc(t.risk_level)}</td><td>${esc(t.created_by_text)}</td><td>${esc(t.claimed_by_text)}</td>
+ <td>${esc(t.verified_by_text)}${t.independent_verify?' <span class="green">独立</span>':''}</td>
+ <td>${fmtDur(t.lease_left_seconds)}</td><td>${fmtDur(t.age_seconds)}</td><td>${esc(t.parent_task_id)}</td></tr>`).join('');
+}catch(e){$('#err').textContent='tasks: '+e.message;}}
+async function loadTimeline(){try{const q=new URLSearchParams();
+ for(const [k,id] of [['project','tl-project'],['client','tl-client'],['agent','tl-agent'],['task','tl-task']]){
+  const v=$('#'+id).value.trim(); if(v)q.set(k,v); }
+ const d=await api('/api/timeline?'+q);$('#timeline-body').innerHTML=d.map(e=>
+ `<tr><td>${fmtTime(e.ts)}</td><td>${esc(e.type)}</td><td>${esc(e.client)}</td><td>${esc(e.agent_id)}</td>
+  <td>${esc(e.task_id)}</td><td>${esc(e.summary)}</td></tr>`).join('');
+}catch(e){$('#err').textContent='timeline: '+e.message;}}
+async function loadEval(){try{const w=$('#eval-window').value; const d=await api('/api/eval?window='+encodeURIComponent(w));
+ $('#eval-score').textContent=d.score+' / 100'; $('#eval-score').className='score '+(d.score>=85?'green':d.score>=60?'yellow':'red');
+ $('#eval-cats').innerHTML=Object.entries(d.categories).map(([k,v])=>
+  `<div class="card"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+ $('#eval-gates').innerHTML=d.gates.map(g=>`<div class="gate"><b class="${g.pass?'green':'red'}">${g.pass?'PASS':'FAIL'}</b>
+  ${esc(g.name)} <span class="muted">${esc(g.key)}</span><pre>${esc(JSON.stringify(g.detail))}</pre></div>`).join('');
+ $('#eval-metrics').textContent=JSON.stringify(d.metrics,null,2);
+}catch(e){$('#err').textContent='eval: '+e.message;}}
+function showJson(obj){let p=$('#detail'); if(!p){p=document.createElement('div');p.id='detail';
+ p.style.cssText='position:fixed;right:16px;top:56px;bottom:16px;width:min(560px,92vw);z-index:20;overflow:auto';
+ document.body.appendChild(p);} p.innerHTML='<pre>'+esc(JSON.stringify(obj,null,2))+'</pre>';}
+async function refreshAll(){await Promise.all([loadOverview(),loadSwarms(),loadAgents(),loadTasks(),loadTimeline(),loadEval()]);}
+refreshAll(); setInterval(loadOverview, REFRESH*1000); setInterval(loadAgents, REFRESH*1000);
+</script></body></html>
+"""
+
+
+class MonitorHTTPHandler(BaseHTTPRequestHandler):
+    server_version = "AgentSwarmMonitor/1.0"
+
+    def log_message(self, fmt, *args):  # noqa: A003
+        return
+
+    def _json(self, payload, status=200):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _html(self, text, status=200):
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        q = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+        mon: Monitor = self.server.monitor  # type: ignore[attr-defined]
+        token = getattr(self.server, "token", None)  # type: ignore[attr-defined]
+        if token:
+            auth = self.headers.get("Authorization", "")
+            if q.get("token") != token and auth != "Bearer " + token:
+                self._json({"ok": False, "error": "unauthorized"}, 401)
+                return
+        try:
+            if parsed.path in ("/", "/index.html"):
+                refresh = getattr(self.server, "refresh", 5)  # type: ignore[attr-defined]
+                self._html(DASHBOARD_HTML.replace("__REFRESH__", str(refresh)))
+            elif parsed.path == "/health":
+                self._json({"ok": True, "service": "agent-swarm-monitor"})
+            elif parsed.path == "/api/overview":
+                self._json({"ok": True, "data": mon.overview()})
+            elif parsed.path == "/api/clients":
+                self._json({"ok": True, "data": mon.clients()})
+            elif parsed.path == "/api/swarms":
+                self._json({"ok": True, "data": mon.swarms(q.get("include_archived") == "1")})
+            elif parsed.path == "/api/agents":
+                self._json({"ok": True, "data": mon.agents(
+                    project=q.get("project") or None, client=q.get("client") or None,
+                    include_stale=q.get("include_stale", "1") != "0")})
+            elif parsed.path == "/api/tasks":
+                self._json({"ok": True, "data": mon.tasks(
+                    project=q.get("project") or None, status=q.get("status") or None,
+                    client=q.get("client") or None, agent=q.get("agent") or None,
+                    limit=int(q.get("limit") or 500))})
+            elif parsed.path == "/api/timeline":
+                self._json({"ok": True, "data": mon.timeline(
+                    project=q.get("project") or None, agent=q.get("agent") or None,
+                    client=q.get("client") or None, task=q.get("task") or None,
+                    etype=q.get("type") or None, limit=int(q.get("limit") or 200))})
+            elif parsed.path == "/api/eval":
+                self._json({"ok": True, "data": mon.evaluate(
+                    window=q.get("window") or "24h", project=q.get("project") or None)})
+            elif parsed.path == "/api/export":
+                self._json({"ok": True, "data": {
+                    "overview": mon.overview(), "agents": mon.agents(),
+                    "tasks": mon.tasks(limit=2000), "timeline": mon.timeline(limit=1000),
+                    "eval": mon.evaluate(window="24h")}})
+            else:
+                self._json({"ok": False, "error": "not_found", "path": parsed.path}, 404)
+        except Exception as exc:  # noqa: BLE001
+            self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}, 500)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _print_table(rows: list[dict], columns: list[str]):
+    if not rows:
+        print("(empty)")
+        return
+    widths = {}
+    for c in columns:
+        widths[c] = max(len(str(c)), max(len(str(r.get(c, ""))) for r in rows))
+    print("  ".join(str(c).ljust(widths[c]) for c in columns))
+    print("  ".join("-" * widths[c] for c in columns))
+    for r in rows:
+        print("  ".join(str(r.get(c, "")).ljust(widths[c]) for c in columns))
+
+
+def build_monitor(args) -> Monitor:
+    home = monitor_home(args)
+    db = None
+    if getattr(args, "db", None):
+        db = pathlib.Path(args.db).expanduser().resolve()
+    mon = Monitor(home, db)
+    return mon
+
+
+def _emit(args, command: str, data):
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "command": command, "data": data}, ensure_ascii=False))
+    return data
+
+
+def cmd_init(args) -> int:
+    mon = build_monitor(args)
+    mon.init()
+    _emit(args, "monitor.init", {"home": str(mon.home), "db": str(mon.db_path)})
+    if not args.json:
+        print("initialized %s" % mon.db_path)
+    return 0
+
+
+def cmd_sync(args) -> int:
+    mon = build_monitor(args)
+    result = mon.sync(rebuild=args.rebuild, quiet=True)
+    _emit(args, "monitor.sync", result)
+    if not args.json:
+        print("synced %(counts)s in %(elapsed_seconds)ss -> %(db)s" % result)
+    return 0
+
+
+def cmd_rebuild(args) -> int:
+    args.rebuild = True
+    return cmd_sync(args)
+
+
+def cmd_verify(args) -> int:
+    mon = build_monitor(args)
+    result = mon.verify()
+    print(json.dumps({"ok": result["ok"], "command": "monitor.verify", "data": result},
+                     ensure_ascii=False))
+    return 0 if result["ok"] else 2
+
+
+def cmd_watch(args) -> int:
+    mon = build_monitor(args)
+    mon.sync(rebuild=False, quiet=True)
+    print("watching %s every %ss (Ctrl-C to stop)" % (mon.home, args.interval), flush=True)
+    try:
+        while True:
+            time.sleep(max(1, int(args.interval)))
+            try:
+                mon.sync(quiet=True)
+                print(json.dumps({"ts": now_iso(), "ok": True, "event": "sync"}), flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print(json.dumps({"ts": now_iso(), "ok": False, "error": str(exc)}), flush=True)
+    except KeyboardInterrupt:
+        print("stopped", flush=True)
+    return 0
+
+
+def cmd_serve(args) -> int:
+    mon = build_monitor(args)
+    if not args.no_sync:
+        mon.sync(quiet=True)
+    server = ThreadingHTTPServer((args.bind, int(args.port)), MonitorHTTPHandler)
+    server.monitor = mon  # type: ignore[attr-defined]
+    server.refresh = int(args.refresh)  # type: ignore[attr-defined]
+    server.token = args.token  # type: ignore[attr-defined]
+    if args.watch:
+        interval = max(2, int(args.interval))
+
+        def loop():
+            while True:
+                time.sleep(interval)
+                try:
+                    mon.sync(quiet=True)
+                except Exception:
+                    pass
+
+        threading.Thread(target=loop, daemon=True).start()
+    url = "http://%s:%s/" % (args.bind, args.port)
+    print("Agent-Swarm Monitor: %s" % url, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("stopped", flush=True)
+    finally:
+        server.server_close()
+    return 0
+
+
+def cmd_eval(args) -> int:
+    mon = build_monitor(args)
+    result = mon.evaluate(window=args.window, project=args.project,
+                          include_archived=args.include_archived,
+                          persist=args.persist)
+    _emit(args, "monitor.eval", result)
+    if not args.json:
+        print("score=%s functional_pass=%s" % (result["score"], result["functional_pass"]))
+        for g in result["gates"]:
+            print("  %s %s %s" % ("PASS" if g["pass"] else "FAIL", g["key"], g["name"]))
+        print("  categories:", json.dumps(result["categories"], ensure_ascii=False))
+        print("  metrics:", json.dumps({k: v for k, v in result["metrics"].items()
+                                        if k not in ("deadlines",)}, ensure_ascii=False))
+    return 0
+
+
+def cmd_clients(args) -> int:
+    mon = build_monitor(args)
+    rows = mon.clients()
+    _emit(args, "monitor.clients", rows)
+    if not args.json:
+        _print_table(rows, ["client", "active_agents", "agents", "capacity",
+                            "slots_free", "last_seen"])
+    return 0
+
+
+def cmd_swarms(args) -> int:
+    mon = build_monitor(args)
+    rows = mon.swarms(include_archived=args.include_archived)
+    _emit(args, "monitor.swarms", rows)
+    if not args.json:
+        for r in rows:
+            r["clients"] = ",".join(r["clients"])
+        _print_table(rows, ["project_id", "name", "status", "phase", "clients", "agents",
+                            "wip", "tasks_done", "tasks_total", "progress"])
+    return 0
+
+
+def cmd_agents(args) -> int:
+    mon = build_monitor(args)
+    rows = mon.agents(project=args.project, client=args.client)
+    _emit(args, "monitor.agents", rows)
+    if not args.json:
+        for r in rows:
+            r["lease"] = ("%ss" % r["lease_left_seconds"]) if r["lease_left_seconds"] is not None else "—"
+            r["elapsed"] = ("%ss" % r["elapsed_seconds"]) if r["elapsed_seconds"] is not None else "—"
+        _print_table(rows, ["agent_id", "client", "role", "activity", "current_task",
+                            "task_status", "elapsed", "lease"])
+    return 0
+
+
+def cmd_tasks(args) -> int:
+    mon = build_monitor(args)
+    rows = mon.tasks(project=args.project, status=args.status, client=args.client,
+                     agent=args.agent, limit=args.limit)
+    _emit(args, "monitor.tasks", rows)
+    if not args.json:
+        for r in rows:
+            r["creator"] = r["created_by_text"]
+            r["claimer"] = r["claimed_by_text"]
+            r["verifier"] = r["verified_by_text"]
+        _print_table(rows, ["task_id", "status", "priority", "creator", "claimer",
+                            "verifier", "progress", "lease_left_seconds"])
+    return 0
+
+
+def cmd_timeline(args) -> int:
+    mon = build_monitor(args)
+    rows = mon.timeline(project=args.project, agent=args.agent, client=args.client,
+                        task=args.task, etype=args.type, limit=args.limit)
+    _emit(args, "monitor.timeline", rows)
+    if not args.json:
+        _print_table(rows, ["ts", "type", "client", "agent_id", "task_id", "summary"])
+    return 0
+
+
+def cmd_query(args) -> int:
+    mon = build_monitor(args)
+    sql = args.sql.strip()
+    if not re.match(r"(?is)^(select|with|pragma)\b", sql):
+        print(json.dumps({"ok": False, "error": {"code": "READ_ONLY",
+                          "message": "only SELECT/WITH/PRAGMA allowed"}}, ensure_ascii=False))
+        return 2
+    conn = mon.connect(readonly=True)
+    try:
+        cur = conn.execute(sql)
+        rows = [dict(r) for r in cur.fetchmany(int(args.limit))]
+        _emit(args, "monitor.query", {"rows": rows, "count": len(rows)})
+        if not args.json:
+            _print_table(rows, list(rows[0].keys()) if rows else [])
+    except sqlite3.Error as exc:
+        print(json.dumps({"ok": False, "error": {"code": "SQL_ERROR", "message": str(exc)}},
+                         ensure_ascii=False))
+        return 2
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_snapshot(args) -> int:
+    import html as _html
+    mon = build_monitor(args)
+    data = {"overview": mon.overview(), "agents": mon.agents(), "tasks": mon.tasks(limit=500),
+            "eval": mon.evaluate(window="24h")}
+    out = pathlib.Path(args.out).expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    parts = ["<!doctype html><meta charset='utf-8'><title>Agent-Swarm snapshot</title>",
+             "<style>body{background:#0e1117;color:#e6edf3;font:13px system-ui;padding:16px}"
+             "table{border-collapse:collapse;width:100%;margin:8px 0 20px}"
+             "th,td{border:1px solid #30363d;padding:4px 6px;text-align:left}"
+             "th{background:#1c2128}.muted{color:#8b949e}</style>",
+             "<h1>Agent-Swarm snapshot</h1><p class='muted'>%s</p>" % now_iso()]
+    ov = data["overview"]
+    parts.append("<p>clients=%s swarms=%s agents=%s wip=%s score=%s</p>" % (
+        ov["kpi"]["clients_active"], ov["kpi"]["swarms_total"], ov["kpi"]["agents_total"],
+        ov["kpi"]["wip"], ov["kpi"]["health_score"]))
+    parts.append("<h2>Agents</h2><table><tr><th>Agent</th><th>client</th><th>role</th>"
+                 "<th>activity</th><th>task</th><th>last_seen</th></tr>")
+    for a in data["agents"]:
+        parts.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % tuple(
+            _html.escape(str(x)) for x in (a["agent_id"], a["client"], a["role"],
+                                           a["activity"], a["current_task"] or "", a["last_seen"] or "")))
+    parts.append("</table><h2>Tasks</h2><table><tr><th>Task</th><th>status</th><th>creator</th>"
+                 "<th>claimer</th><th>verifier</th><th>progress</th></tr>")
+    for t in data["tasks"]:
+        parts.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % tuple(
+            _html.escape(str(x)) for x in (t["task_id"], t["status"], t["created_by_text"],
+                                           t["claimed_by_text"], t["verified_by_text"], t["progress"])))
+    parts.append("</table><h2>Eval</h2><pre>%s</pre>" % _html.escape(
+        json.dumps(data["eval"], ensure_ascii=False, indent=2)))
+    out.write_text("\n".join(parts), encoding="utf-8")
+    print(json.dumps({"ok": True, "command": "monitor.snapshot", "data": {"out": str(out)}},
+                     ensure_ascii=False))
+    return 0
+
+
+def _add_common(p):
+    p.add_argument("--home", help="swarm home (default: resolved ~/.agent-swarm)")
+    p.add_argument("--db", help="monitor SQLite path (default: <home>/monitor/swarm.db)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Agent-Swarm read-only monitor / dashboard / eval")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("init", help="create monitor DB")
+    _add_common(sp); sp.set_defaults(func=cmd_init)
+
+    sp = sub.add_parser("sync", help="incremental ingest")
+    _add_common(sp); sp.add_argument("--rebuild", action="store_true")
+    sp.set_defaults(func=cmd_sync)
+
+    sp = sub.add_parser("rebuild", help="drop and re-ingest")
+    _add_common(sp); sp.set_defaults(func=cmd_rebuild)
+
+    sp = sub.add_parser("verify", help="DB vs files consistency")
+    _add_common(sp); sp.set_defaults(func=cmd_verify)
+
+    sp = sub.add_parser("watch", help="poll and sync")
+    _add_common(sp); sp.add_argument("--interval", type=int, default=10)
+    sp.set_defaults(func=cmd_watch)
+
+    sp = sub.add_parser("serve", help="start dashboard")
+    _add_common(sp); sp.add_argument("--bind", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=19333); sp.add_argument("--refresh", type=int, default=5)
+    sp.add_argument("--interval", type=int, default=10); sp.add_argument("--watch", action="store_true")
+    sp.add_argument("--no-sync", action="store_true"); sp.add_argument("--token")
+    sp.set_defaults(func=cmd_serve)
+
+    sp = sub.add_parser("eval", help="skill scorecard")
+    _add_common(sp); sp.add_argument("--window", default="24h")
+    sp.add_argument("--project"); sp.add_argument("--include-archived", action="store_true")
+    sp.add_argument("--persist", action="store_true")
+    sp.set_defaults(func=cmd_eval)
+
+    sp = sub.add_parser("clients", help="client roster")
+    _add_common(sp); sp.set_defaults(func=cmd_clients)
+
+    sp = sub.add_parser("swarms", help="projects/swarms")
+    _add_common(sp); sp.add_argument("--include-archived", action="store_true")
+    sp.set_defaults(func=cmd_swarms)
+
+    sp = sub.add_parser("agents", help="agent activity")
+    _add_common(sp); sp.add_argument("--project"); sp.add_argument("--client")
+    sp.set_defaults(func=cmd_agents)
+
+    sp = sub.add_parser("tasks", help="task pool")
+    _add_common(sp); sp.add_argument("--project"); sp.add_argument("--status")
+    sp.add_argument("--client"); sp.add_argument("--agent"); sp.add_argument("--limit", type=int, default=500)
+    sp.set_defaults(func=cmd_tasks)
+
+    sp = sub.add_parser("timeline", help="event timeline")
+    _add_common(sp); sp.add_argument("--project"); sp.add_argument("--client")
+    sp.add_argument("--agent"); sp.add_argument("--task"); sp.add_argument("--type")
+    sp.add_argument("--limit", type=int, default=200)
+    sp.set_defaults(func=cmd_timeline)
+
+    sp = sub.add_parser("query", help="read-only SQL")
+    _add_common(sp); sp.add_argument("sql"); sp.add_argument("--limit", type=int, default=500)
+    sp.set_defaults(func=cmd_query)
+
+    sp = sub.add_parser("snapshot", help="static HTML summary")
+    _add_common(sp); sp.add_argument("--out", required=True)
+    sp.set_defaults(func=cmd_snapshot)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "error": {"code": "MONITOR_ERROR",
+                          "message": "%s: %s" % (type(exc).__name__, exc)}},
+                         ensure_ascii=False))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+

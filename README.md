@@ -63,6 +63,15 @@ v1.6 修正 OpenViking 部署模型（用户要求共享一个 OV）：
 - 新增 `scripts/ov_check.py`（只读诊断）与
   [reference/openviking-shared-setup.md](reference/openviking-shared-setup.md)（逐客户端配置/验证）。
 
+v1.7 新增**只读监控与 skill 评估**：
+
+- `scripts/swarm_monitor.py`：从共享文件增量采集到本机 SQLite（派生索引，不参与任务板），
+  提供客户端/蜂群/Agent/任务池/归属/进度/时间线查询；
+- `monitor serve`：纯标准库单页大屏（默认 `127.0.0.1:19333`），无 CDN/外部依赖；
+- `monitor eval`：功能闸门（原子认领、验证闭环、独立验收、去重、审批单点、事件一致、扇出）
+  + 加权健康分 + deadline/ETA，可 `--persist` 落历史评分；
+- 用法见 [reference/monitor.md](reference/monitor.md)，方案见 `docs/agent-swarm-monitor-plan.md`。
+
 
 
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
@@ -244,7 +253,7 @@ python scripts/swarm.py duplicates --json
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
 python scripts/swarm.py doctor                       # 全绿（11 schemas / 9 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 278 个契约测试（含完成门/会话守卫/审批门/原子性/board/deadline/证据门/并发）
+python -m unittest discover -s tests -v              # 282 个契约测试（含监控/归属/评估）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -275,11 +284,11 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 |---|---|
 | `SKILL.md` | 入口：`/agent-swarm` 响应流程、一键入场、循环与 nudge、九阶段路由、硬约束、截止期、上下文纪律 |
 | `protocols/` | 可执行协议：目标分解、调研、任务市场、去重、实现、验收、恢复、信息素/探索、记忆、**共享 OV 记忆**、**短共享上下文**、worker 扇出、（预留）跨机器 |
-| `scripts/` | 引擎：`enter --follow/--pick`、`board.py`（共享上下文）、`verify-share`、任务校验、原子认领、事件、交付验收（证据门）、评分、`swarm.py deadline`（纯标准库） |
-| `schemas/` | 11 份严格 JSON Schema（机器校验的唯一格式来源） |
+| `scripts/` | 引擎：`enter --follow/--pick`、`board.py`（共享上下文）、`verify-share`、任务校验、原子认领、事件、交付验收（证据门）、评分、`swarm.py deadline`、`swarm_monitor.py`（只读监控/大屏/评估）（纯标准库） |
+| `schemas/` | 12 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
-| `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告** |
-| `tests/` | 278 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化） |
+| `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告**、监控用法、共享 OV 配置 |
+| `tests/` | 282 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装
@@ -302,6 +311,18 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 并每台机器跑一次 `swarm.py verify-share`。完整步骤、UNC 示例、调参与故障排除见
 [reference/cross-client-setup.md](reference/cross-client-setup.md)；协议见
 [protocols/cross-machine.md](protocols/cross-machine.md)。跨机器不影响本机模式的任何行为。
+
+## 监控与评估（只读）
+
+```bash
+python scripts/swarm_monitor.py sync                  # 采集到 <home>/monitor/swarm.db
+python scripts/swarm_monitor.py serve --port 19333 --watch
+# 打开 http://127.0.0.1:19333/ ：客户端/蜂群/Agent/任务池/归属/进度/时间线/评分卡
+python scripts/swarm_monitor.py eval --window 24h --json
+```
+
+SQLite 只是派生索引，任务板仍是文件权威；监控不参与 claim/verify，挂了也不影响蜂群。
+详见 [reference/monitor.md](reference/monitor.md)。
 
 ## 依赖
 
