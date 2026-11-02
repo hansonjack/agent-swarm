@@ -216,7 +216,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.7.1"
+SKILL_VERSION = "1.8.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -306,6 +306,14 @@ CLAIM_NULL_STATUSES = {
 }
 LOCK_TIMEOUT_SECONDS = 30.0
 STALE_LOCK_SECONDS = 120.0
+# Review SW-1: ``write_json_versioned`` serializes its read-compare-write under a
+# lock scoped to the target *file* (``<parent>/.lock/.version-<name>.lock``).
+# That lock is a leaf: callers may hold a project/task lock while taking it, but
+# nothing ever takes a project/task lock while holding it, so the ordering can
+# never deadlock. The critical section is a few milliseconds; the stale budget is
+# deliberately much shorter than the project lock's 120s.
+VERSION_LOCK_TIMEOUT_SECONDS = 15.0
+VERSION_LOCK_STALE_SECONDS = 60.0
 
 DEFAULT_CONFIG = {
     "version": 1,
@@ -797,24 +805,49 @@ def write_json(path, doc):
     return doc
 
 
-def write_json_versioned(path, doc, expected_version):
-    """CAS write. See module docstring; returns the written document."""
+def _version_lock(path):
+    """Per-target-file lock serializing a versioned CAS read-compare-write.
+
+    Review SW-1: without this lock two processes can both read version=N, both
+    pass the CAS check and both write N+1 — the later write silently discards the
+    earlier one (lost ``current_tasks`` when a heartbeat and a claim interleave).
+    The lock lives next to the file (``<parent>/.lock/.version-<name>.lock``) so
+    unrelated projects/files never contend, and it is always taken *inside* the
+    caller's project/task lock (leaf lock) — see the ordering note on
+    ``VERSION_LOCK_TIMEOUT_SECONDS``.
+    """
     path = pathlib.Path(path)
-    current = read_json(path)
-    actual = current.get("version")
-    if actual != expected_version:
-        raise SwarmError(
-            "VERSION_CONFLICT",
-            "version conflict on %s: expected %s, found %s"
-            % (path.name, expected_version, actual),
-            EXIT_CONFLICT,
-            {"path": str(path), "expected": expected_version, "actual": actual})
-    new_doc = copy.deepcopy(doc)
-    new_doc["version"] = int(expected_version) + 1
-    if "updated_at" in new_doc:
-        new_doc["updated_at"] = ts_str()
-    write_json(path, new_doc)
-    return new_doc
+    return lock(path.parent, ".version-%s" % path.name,
+                timeout=VERSION_LOCK_TIMEOUT_SECONDS,
+                stale_seconds=VERSION_LOCK_STALE_SECONDS)
+
+
+def write_json_versioned(path, doc, expected_version):
+    """CAS write, atomic across processes; returns the written document.
+
+    The ``read_json`` -> compare -> ``write_json`` sequence runs under a
+    per-target-file lock, so the compare-and-set is genuinely atomic: a
+    concurrent writer either observes the new version (``VERSION_CONFLICT``) or
+    waits and applies its update to the fresh document. Readers do not need the
+    lock because ``write_json`` publishes with an atomic replace.
+    """
+    path = pathlib.Path(path)
+    with _version_lock(path):
+        current = read_json(path)
+        actual = current.get("version")
+        if actual != expected_version:
+            raise SwarmError(
+                "VERSION_CONFLICT",
+                "version conflict on %s: expected %s, found %s"
+                % (path.name, expected_version, actual),
+                EXIT_CONFLICT,
+                {"path": str(path), "expected": expected_version, "actual": actual})
+        new_doc = copy.deepcopy(doc)
+        new_doc["version"] = int(expected_version) + 1
+        if "updated_at" in new_doc:
+            new_doc["updated_at"] = ts_str()
+        write_json(path, new_doc)
+        return new_doc
 
 
 def create_json_exclusive(path, doc):
@@ -1142,8 +1175,28 @@ def stale_lock_of(config):
 # Project paths
 # --------------------------------------------------------------------------- #
 
+def require_id(value, pattern, kind):
+    """Validate an identifier before it is concatenated into a path (SW-2).
+
+    ``Path(home)/"projects"/id`` silently discards the base when *id* is
+    absolute (``C:/evil``, ``/evil``) and keeps ``..``, so an unvalidated id lets
+    a caller read or write JSON outside the swarm home. Every path builder below
+    runs the contract regex first and raises ``SEMANTIC_INVALID`` (exit 2)
+    without touching the filesystem.
+    """
+    text = "" if value is None else str(value)
+    if not pattern.match(text):
+        raise SwarmError(
+            "SEMANTIC_INVALID",
+            "invalid %s id %r (expected %s)" % (kind, value, pattern.pattern),
+            EXIT_USAGE,
+            {"kind": kind, "id": value, "pattern": pattern.pattern})
+    return text
+
+
 def project_dir(home, project_id):
-    return pathlib.Path(home) / "projects" / project_id
+    return pathlib.Path(home) / "projects" / require_id(
+        project_id, PROJECT_ID_RE, "project")
 
 
 def project_json_path(pdir):
@@ -1155,16 +1208,19 @@ def board_dir(pdir):
 
 
 def task_path(pdir, task_id):
-    return pathlib.Path(pdir) / "board" / "tasks" / (task_id + ".json")
+    return (pathlib.Path(pdir) / "board" / "tasks"
+            / (require_id(task_id, TASK_ID_RE, "task") + ".json"))
 
 
 def claim_path(pdir, task_id):
-    return pathlib.Path(pdir) / "board" / "claims" / (task_id + ".json")
+    return (pathlib.Path(pdir) / "board" / "claims"
+            / (require_id(task_id, TASK_ID_RE, "task") + ".json"))
 
 
 def claim_history_path(pdir, task_id, claim_seq):
     return pathlib.Path(pdir) / "board" / "claims" / "history" / (
-        "%s.%d.json" % (task_id, int(claim_seq)))
+        "%s.%d.json" % (require_id(task_id, TASK_ID_RE, "task"),
+                        int(claim_seq)))
 
 
 def events_day_path(pdir, ts=None):
@@ -1177,23 +1233,28 @@ def pheromone_dir(pdir):
 
 
 def pheromone_path(pdir, signal_id):
-    return pheromone_dir(pdir) / (signal_id + ".json")
+    return pheromone_dir(pdir) / (require_id(
+        signal_id, SIGNAL_ID_RE, "pheromone signal") + ".json")
 
 
 def agent_path(pdir, agent_id):
-    return pathlib.Path(pdir) / "agents" / (agent_id + ".json")
+    return (pathlib.Path(pdir) / "agents"
+            / (require_id(agent_id, AGENT_ID_RE, "agent") + ".json"))
 
 
 def decision_path(pdir, decision_id):
-    return pathlib.Path(pdir) / "decisions" / (decision_id + ".json")
+    return (pathlib.Path(pdir) / "decisions"
+            / (require_id(decision_id, DECISION_ID_RE, "decision") + ".json"))
 
 
 def delivery_path(pdir, delivery_id):
-    return pathlib.Path(pdir) / "delivery" / (delivery_id + ".json")
+    return (pathlib.Path(pdir) / "delivery"
+            / (require_id(delivery_id, DELIVERY_ID_RE, "delivery") + ".json"))
 
 
 def handoff_path(pdir, task_id, seq):
-    return pathlib.Path(pdir) / "handoffs" / ("%s.%03d.json" % (task_id, int(seq)))
+    return pathlib.Path(pdir) / "handoffs" / ("%s.%03d.json" % (
+        require_id(task_id, TASK_ID_RE, "task"), int(seq)))
 
 
 def artifacts_dir(pdir):
@@ -1207,7 +1268,8 @@ def approvals_dir(pdir):
 
 def approval_path(pdir, task_id):
     """v1.4: ``approvals/<main task_id>.json`` (approval_id is ``AP-<task_id>``)."""
-    return approvals_dir(pdir) / (str(task_id) + ".json")
+    return approvals_dir(pdir) / (require_id(task_id, TASK_ID_RE, "task")
+                                  + ".json")
 
 
 def ensure_project_dirs(pdir):
@@ -1225,8 +1287,28 @@ def ensure_project_dirs(pdir):
 # --------------------------------------------------------------------------- #
 
 def slugify(name, fallback="project"):
-    value = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
-    return value[:40] or fallback
+    """ASCII slug for a project name; non-ASCII names get a stable hash suffix.
+
+    Review F-01: the old transform collapsed every non-ASCII name (Chinese,
+    Cyrillic, ...) to the same literal ``"project"``, so two unrelated Chinese
+    project names produced indistinguishable slugs. Callers that compared slugs
+    to decide "same name" then silently merged unrelated projects. Now:
+
+    * a name with ASCII alphanumerics keeps the historical ASCII slug;
+    * a name with no ASCII but real (non-ASCII) alphanumerics gets
+      ``<fallback>-<12 hex of sha256(normalized name)>`` — stable for the same
+      name and different for different names;
+    * a name with no alphanumerics at all still falls back to ``"project"``
+      (kept for backward compatibility with the documented transform).
+    """
+    raw = unicodedata.normalize("NFKC", name or "").strip()
+    value = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")[:40]
+    if value:
+        return value
+    if raw and any(char.isalnum() for char in raw):
+        digest = hashlib.sha256(raw.lower().encode("utf-8")).hexdigest()[:12]
+        return ("%s-%s" % (fallback, digest))[:40]
+    return fallback
 
 
 def new_project_id(name):
@@ -1652,12 +1734,25 @@ def normalize_text(value):
 # --------------------------------------------------------------------------- #
 
 def normalize_goal(text):
-    """A17.1: wrapper/prefix and path-separator tolerant goal normalization."""
+    """A17.1: wrapper/prefix and path-separator tolerant goal normalization.
+
+    Review F-02: the invocation-prefix strip ran *before* ``\\`` -> ``/``, so
+    ``\\agent-swarm: X`` became ``/agent-swarm: x`` (never stripped) while
+    ``/agent-swarm: X`` normalized to ``x`` — one goal, two identities, two
+    projects. Separators are now unified first, and the wrapper prefix accepts
+    an optional leading slash and the ``用/应用 … 执行：`` forms, so every
+    documented invocation wrapper collapses to the bare goal.
+    """
     normalized = unicodedata.normalize("NFKC", text or "").strip().lower()
-    normalized = re.sub(r"^/agent-swarm\b\s*[:：]?\s*", "", normalized)
-    normalized = re.sub(r"^用\s*agent-swarm\s*执行\s*[:：]\s*", "", normalized)
     normalized = normalized.replace("\\", "/")
     normalized = re.sub(r"/+", "/", normalized)
+    for _ in range(2):  # tolerate a nested wrapper ("用 … 执行：/agent-swarm X")
+        # "/agent-swarm X", "\agent-swarm: X", "agent-swarm X" -> "x"
+        normalized = re.sub(r"^\s*/?\s*agent-swarm\b\s*[:：]?\s*", "", normalized)
+        # "用 agent-swarm 执行：X" / "应用agent-swarm 执行：X" -> "x"
+        normalized = re.sub(
+            r"^\s*(?:请\s*)?(?:用|应用)\s*agent-swarm\s*执行\s*[:：]?\s*",
+            "", normalized)
     normalized = re.sub(r"\s+", " ", normalized)
     return normalized.strip(TRAILING_GOAL_PUNCT)
 
@@ -3202,7 +3297,7 @@ class Ctx(object):
                 "--project is required (or set AGENT_SWARM_PROJECT, or run from "
                 "a project directory)",
                 EXIT_USAGE)
-        return self.project_id
+        return require_id(self.project_id, PROJECT_ID_RE, "project")
 
     def require_agent(self):
         if not self.agent_id:

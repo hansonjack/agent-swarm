@@ -39,7 +39,7 @@ Related transcripts: [one-command-entry.md](one-command-entry.md) (two clients, 
 | `artifacts/` | the three real deliverables with hashes recorded in `delivery/` |
 | `delivery/DL-00*.json` | submissions plus verification evidence |
 | `decisions/D-001.json` | "consensus is not evidence" decision with dissent |
-| `handoffs/H-001.json` | handoff record left by the verification agent |
+| `handoffs/T-003.001.json` | handoff record left by the verification agent |
 | `board/pheromone/PH-001.json` | evidence-backed success signal (decays over time) |
 
 Reproduce:

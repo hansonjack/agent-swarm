@@ -258,6 +258,6 @@ python scripts/validate_delivery.py submit --task T-101 --file /tmp/DL-T-101.jso
 - [ ] 代码任务有分支/独立工作树与基线记录；关键检查点 emit `task.progress`，阻塞 emit `task.blocked`。
 - [ ] 有交接时按 9 个必含字段写 `handoff.created`，fencing 匹配。
 - [ ] `validate_delivery.py check` 全部 `checks` 为 true 后才 `submit`；交付 JSON 的 `sha256`/`bytes` 为重算值。
-- [ ] 验证通过后按 [openviking-swarm.md](openviking-swarm.md) 写本机 experience（仅本机，不当作跨机共享）。
+- [ ] 验证通过后按 [openviking-swarm.md](openviking-swarm.md) 写共享 OV experience（跨客户端可见；仍以共享盘证据为准）。
 - [ ] 未手改任务状态为 `completed`；外部副作用有审批与幂等键。
 - [ ] Worker 身份（`metadata.role=worker/parent_agent`）未被冒用；交付后已向 coordinator 报告，未自验、未规划。

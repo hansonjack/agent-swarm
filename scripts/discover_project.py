@@ -509,11 +509,24 @@ def _build_project_doc(project_id, name, goal, phase, agent_id, config,
 
 
 def _find_reusable_project(home, name, goal, goal_text, deliverables):
-    """Amendment A4: name equal OR goal-statement similarity >= 0.9, aged <=120s,
-    and not archived."""
+    """Amendment A4 (review F-01 hardened): reuse only on a *proven* identity.
+
+    The old condition was ``name_equal OR similarity >= 0.9`` and compared
+    ``slugify(name)``; because every non-ASCII name slugified to ``"project"``,
+    two unrelated Chinese projects looked "name-equal" and were silently merged
+    within the 120s window. The condition is now:
+
+    * ``name_equal``: exact equality of the normalized project names, or
+    * ``goal_equal``: exact equality of the normalized goal statements.
+
+    Plain textual similarity no longer reuses a project — a fuzzy match is
+    reported by ``search``/``duplicates``, never silently joined. Archived
+    projects are still never reused.
+    """
     best = None
     now = lib.now_utc()
-    normalized_name = lib.slugify(name)
+    normalized_name = lib.normalize_text(name)
+    normalized_goal = lib.normalize_goal(goal_text)
     for project in _iter_projects(home):
         if project.get("status") == "archived":
             continue
@@ -525,12 +538,16 @@ def _find_reusable_project(home, name, goal, goal_text, deliverables):
         if age < 0 or age > REUSE_WINDOW_SECONDS:
             continue
         goal_statement = (project.get("goal") or {}).get("statement") or ""
-        name_equal = lib.slugify(project.get("name")) == normalized_name
+        name_equal = (bool(normalized_name)
+                      and lib.normalize_text(project.get("name")) == normalized_name)
+        goal_equal = (bool(normalized_goal)
+                      and lib.normalize_goal(goal_statement) == normalized_goal)
         similarity = lib.text_similarity(goal_text, goal_statement)
-        if not (name_equal or similarity >= 0.9):
+        if not (name_equal or goal_equal):
             continue
         match = lib.goal_match_score(goal_text, deliverables, project)
         match["name_equal"] = bool(name_equal)
+        match["goal_equal"] = bool(goal_equal)
         match["statement_similarity"] = round(similarity, 6)
         match["reused_because"] = "name" if name_equal else "goal"
         rank = (1 if name_equal else 0, similarity, match["score"])

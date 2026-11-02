@@ -20,7 +20,7 @@
    `research/<task_id>-<slug>.md`）、`acceptance_criteria`、`dependencies`。
 2. `research/` 目录下所有既有报告：优先复用；只有"证据过时/范围不同/结论有缺口"才新建。
 3. 共享 OpenViking `<goal_key>/research-index.md` 与 `experience/`（A16.4：shared，只提示
-   "本机以前研究过"，不是跨机共享）：命中按 [openviking-swarm.md](openviking-swarm.md) 步骤 2 处理；
+   "其他客户端以前研究过"；权威证据仍以共享盘为准）：命中按 [openviking-swarm.md](openviking-swarm.md) 步骤 2 处理；
    跨机证据仍以共享盘 `research/`、`decisions/`、`delivery/` 为准。
 4. `decisions/*.json`：已经拍板的结论不要重复调研；若证据冲突，按 [recovery.md](recovery.md) 提复核。
 5. `board/pheromone/*.json`：`knowledge_reuse`（可复用）与 `failure_path`（已证不可行）信号。

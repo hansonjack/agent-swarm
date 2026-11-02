@@ -31,6 +31,7 @@
 ```bash
 cd {{SKILL_ROOT}}
 python scripts/discover_project.py enter \
+  --goal-text "{{GOAL_TEXT}}" \
   --agent {{AGENT_ID}} --role worker --parent-agent {{PARENT_AGENT}} \
   --client {{CLIENT}} --session {{SESSION}} \
   --capabilities <协调者指定的真实能力，如 implementation,testing> \

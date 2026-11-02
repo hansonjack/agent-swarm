@@ -287,6 +287,47 @@ def _find_delivery(pdir, delivery_id):
     return lib.read_json(path)
 
 
+# Review F-03: the project read-only / completion gate is pre-checked outside
+# the lock, so every mutating write re-reads PROJECT.json under the lock it
+# writes with (`update --status completed` writes under that same lock).
+def _ensure_project_writable_locked(pdir, action):
+    return lib.ensure_project_writable(
+        lib.read_json(lib.project_json_path(pdir)), pdir, action)
+
+
+def _conflict(code, message, details):
+    return lib.SwarmError(code, message, lib.EXIT_CONFLICT, details)
+
+
+def _discard_unreferenced_delivery(pdir, task_id, delivery):
+    """Roll back a just-written delivery record (review F1-D).
+
+    A concurrent verifier may have verified the freshly allocated delivery and
+    completed the task already; deleting the record then would leave
+    ``task.result.delivery_id`` dangling. Only remove a record that is still
+    ``submitted`` and is not referenced by the completed task.
+    """
+    delivery_id = delivery.get("delivery_id")
+    if not delivery_id:
+        return
+    path = lib.delivery_path(pdir, delivery_id)
+    try:
+        if not path.is_file():
+            return
+        on_disk = lib.read_json(path)
+        if on_disk.get("status") != "submitted":
+            return
+        try:
+            task = lib.read_task(pdir, task_id)
+        except lib.SwarmError:
+            task = {}
+        if (task.get("result") or {}).get("delivery_id") == delivery_id:
+            return
+        path.unlink()
+    except (OSError, lib.SwarmError):
+        pass
+
+
 # --------------------------------------------------------------------------- #
 # check
 # --------------------------------------------------------------------------- #
@@ -402,6 +443,7 @@ def cmd_submit(args, ctx):
 
     with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
                   stale_seconds=lib.stale_lock_of(config)):
+        _ensure_project_writable_locked(pdir, "delivery submit")
         written = lib.allocate_numbered(pdir, "delivery", build)
     try:
         with lib.lock(pdir, "task-{}".format(task_id),
@@ -420,10 +462,9 @@ def cmd_submit(args, ctx):
             lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
                                      current.get("version"))
     except Exception:
-        try:
-            lib.delivery_path(pdir, written["delivery_id"]).unlink()
-        except OSError:
-            pass
+        # F1-D: rollback must not delete a delivery another verifier already
+        # verified (and that the completed task now references).
+        _discard_unreferenced_delivery(pdir, task_id, written)
         raise
     lib.update_agent_tasks(pdir, agent)
     lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
@@ -542,28 +583,52 @@ def cmd_verify(args, ctx):
                 "verification would fail: %s" % "; ".join(errors[:5]),
                 lib.EXIT_USAGE, data)
         # Fail path: delivery rejected, task back to in_progress.
+        # F1-D: the checks above run outside the locks. Re-read task + delivery
+        # state under the locks before writing: a delivery another verifier
+        # already turned `verified` must never be flipped back to `rejected`, and
+        # a completed/terminal task must never be flipped back to in_progress.
+        # Lock order stays project -> task, exactly like the pass path.
         with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
                       stale_seconds=lib.stale_lock_of(config)):
+            _ensure_project_writable_locked(pdir, "delivery verify")
             current_delivery = _find_delivery(pdir,
                                               delivery.get("delivery_id"))
-            rejected = copy.deepcopy(current_delivery)
-            rejected["status"] = "rejected"
-            rejected["checks"] = checks
-            rejected["verified_at"] = lib.ts_str()
-            rejected["verified_by"] = verifier
-            lib.write_json_versioned(
-                lib.delivery_path(pdir, delivery.get("delivery_id")), rejected,
-                current_delivery.get("version"))
-        task_status = task.get("status")
-        if task_status == "review":
+            if current_delivery.get("status") != "submitted":
+                raise _conflict(
+                    "DELIVERY_STATE_CONFLICT",
+                    "delivery %s is %r, expected submitted; refusing to "
+                    "overwrite it" % (delivery.get("delivery_id"),
+                                      current_delivery.get("status")),
+                    {"delivery_id": delivery.get("delivery_id"),
+                     "delivery_status": current_delivery.get("status")})
             with lib.lock(pdir, "task-{}".format(task["task_id"]),
                           timeout=lib.lock_timeout_of(config),
                           stale_seconds=lib.stale_lock_of(config)):
-                current = lib.read_task(pdir, task["task_id"])
-                merged = copy.deepcopy(current)
-                merged["status"] = "in_progress"
-                lib.write_json_versioned(lib.task_path(pdir, task["task_id"]),
-                                         merged, current.get("version"))
+                current_task = lib.read_task(pdir, task["task_id"])
+                if current_task.get("status") not in ("review", "in_progress"):
+                    raise _conflict(
+                        "DELIVERY_STATE_CONFLICT",
+                        "cannot reject %s: task %s is %r, expected "
+                        "review/in_progress"
+                        % (delivery.get("delivery_id"), task["task_id"],
+                           current_task.get("status")),
+                        {"delivery_id": delivery.get("delivery_id"),
+                         "task_id": task["task_id"],
+                         "task_status": current_task.get("status")})
+                rejected = copy.deepcopy(current_delivery)
+                rejected["status"] = "rejected"
+                rejected["checks"] = checks
+                rejected["verified_at"] = lib.ts_str()
+                rejected["verified_by"] = verifier
+                lib.write_json_versioned(
+                    lib.delivery_path(pdir, delivery.get("delivery_id")),
+                    rejected, current_delivery.get("version"))
+                if current_task.get("status") == "review":
+                    merged = copy.deepcopy(current_task)
+                    merged["status"] = "in_progress"
+                    lib.write_json_versioned(
+                        lib.task_path(pdir, task["task_id"]), merged,
+                        current_task.get("version"))
         lib.emit_event(pdir, project["project_id"], actor, ctx.client,
                        ctx.session_id, "delivery.rejected",
                        "rejected %s for %s: %s"
@@ -589,7 +654,18 @@ def cmd_verify(args, ctx):
     now = lib.ts_str()
     with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
                   stale_seconds=lib.stale_lock_of(config)):
+        _ensure_project_writable_locked(pdir, "delivery verify")
         current_delivery = _find_delivery(pdir, delivery.get("delivery_id"))
+        if current_delivery.get("status") != "submitted":
+            # F1-D: only a submitted delivery may be verified. This also keeps a
+            # second concurrent verifier from rewriting a verified/rejected record.
+            raise _conflict(
+                "DELIVERY_STATE_CONFLICT",
+                "delivery %s is %r, expected submitted; it cannot be verified "
+                "again" % (delivery.get("delivery_id"),
+                           current_delivery.get("status")),
+                {"delivery_id": delivery.get("delivery_id"),
+                 "delivery_status": current_delivery.get("status")})
         verified = copy.deepcopy(current_delivery)
         verified["status"] = "verified"
         verified["checks"] = checks
@@ -603,6 +679,16 @@ def cmd_verify(args, ctx):
                       timeout=lib.lock_timeout_of(config),
                       stale_seconds=lib.stale_lock_of(config)):
             current = lib.read_task(pdir, task["task_id"])
+            # F1-D: completed/terminal is final; never rewrite it back to
+            # completed from a stale verification snapshot.
+            if current.get("status") not in ("review", "in_progress"):
+                raise _conflict(
+                    "DELIVERY_STATE_CONFLICT",
+                    "cannot complete %s: task is %r, expected review/in_progress"
+                    % (task["task_id"], current.get("status")),
+                    {"task_id": task["task_id"],
+                     "task_status": current.get("status"),
+                     "delivery_id": written_delivery.get("delivery_id")})
             evidence = []
             for entry in (written_delivery.get("acceptance") or []):
                 value = entry.get("evidence")
@@ -635,19 +721,28 @@ def cmd_verify(args, ctx):
             lib.write_json_versioned(lib.task_path(pdir, task["task_id"]),
                                      merged, current.get("version"))
     except Exception:
-        # Roll the delivery back so a retry is possible.
+        # Roll the delivery back so a retry is possible, unless the completed task
+        # already references it (F1-D: never erase referenced evidence).
         try:
             with lib.lock(pdir, "project",
                           timeout=lib.lock_timeout_of(config),
                           stale_seconds=lib.stale_lock_of(config)):
                 rollback = lib.read_json(
                     lib.delivery_path(pdir, written_delivery["delivery_id"]))
-                rollback["status"] = "submitted"
-                rollback["verified_at"] = None
-                rollback["verified_by"] = None
-                lib.write_json_versioned(
-                    lib.delivery_path(pdir, written_delivery["delivery_id"]),
-                    rollback, rollback.get("version"))
+                try:
+                    task_now = lib.read_task(pdir, task["task_id"])
+                except lib.SwarmError:
+                    task_now = {}
+                referenced = ((task_now.get("result") or {}).get("delivery_id")
+                              == written_delivery["delivery_id"])
+                if rollback.get("status") == "verified" and not referenced:
+                    rollback["status"] = "submitted"
+                    rollback["verified_at"] = None
+                    rollback["verified_by"] = None
+                    lib.write_json_versioned(
+                        lib.delivery_path(pdir,
+                                          written_delivery["delivery_id"]),
+                        rollback, rollback.get("version"))
         except Exception:
             pass
         raise
@@ -703,9 +798,32 @@ def cmd_reject(args, ctx):
                              "no submitted delivery for task %s" % task_id,
                              lib.EXIT_NOT_FOUND, {"task_id": task_id})
     now = lib.ts_str()
+    # F1-D: never flip a completed/terminal task back to in_progress. State is
+    # re-read under the locks (the checks above run outside them).
+    was_review = False
+    with lib.lock(pdir, "task-{}".format(task_id),
+                  timeout=lib.lock_timeout_of(config),
+                  stale_seconds=lib.stale_lock_of(config)):
+        current_task = lib.read_task(pdir, task_id)
+        if current_task.get("status") not in ("review", "in_progress"):
+            raise _conflict(
+                "DELIVERY_STATE_CONFLICT",
+                "cannot reject a delivery for %s while the task is %r, expected "
+                "review/in_progress" % (task_id, current_task.get("status")),
+                {"task_id": task_id,
+                 "task_status": current_task.get("status")})
+        was_review = current_task.get("status") == "review"
     with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
                   stale_seconds=lib.stale_lock_of(config)):
+        _ensure_project_writable_locked(pdir, "delivery reject")
         current = _find_delivery(pdir, delivery["delivery_id"])
+        if current.get("status") != "submitted":
+            raise _conflict(
+                "DELIVERY_STATE_CONFLICT",
+                "delivery %s is %r, expected submitted; refusing to reject it"
+                % (delivery["delivery_id"], current.get("status")),
+                {"delivery_id": delivery["delivery_id"],
+                 "delivery_status": current.get("status")})
         rejected = copy.deepcopy(current)
         rejected["status"] = "rejected"
         rejected["verified_at"] = now
@@ -713,15 +831,16 @@ def cmd_reject(args, ctx):
         written = lib.write_json_versioned(
             lib.delivery_path(pdir, delivery["delivery_id"]), rejected,
             current.get("version"))
-    if task.get("status") == "review":
+    if was_review:
         with lib.lock(pdir, "task-{}".format(task_id),
                       timeout=lib.lock_timeout_of(config),
                       stale_seconds=lib.stale_lock_of(config)):
             current_task = lib.read_task(pdir, task_id)
-            merged = copy.deepcopy(current_task)
-            merged["status"] = "in_progress"
-            lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
-                                     current_task.get("version"))
+            if current_task.get("status") == "review":
+                merged = copy.deepcopy(current_task)
+                merged["status"] = "in_progress"
+                lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
+                                         current_task.get("version"))
     lib.emit_event(pdir, project["project_id"], actor, ctx.client, ctx.session_id,
                    "delivery.rejected",
                    "rejected %s for %s: %s"

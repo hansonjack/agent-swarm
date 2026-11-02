@@ -255,6 +255,14 @@ def _claim_task(pdir, project, task_id, agent, client, session_id, config,
         claim_seq = None
         with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
                       stale_seconds=lib.stale_lock_of(config)):
+            # F-03: the writability/deadline pre-checks above run outside the
+            # lock. Re-read PROJECT.json under it so `update --status
+            # completed|archived` (same project lock) cannot commit between the
+            # pre-check and the claim publication.
+            fresh_project = lib.read_json(lib.project_json_path(pdir))
+            lib.ensure_project_writable(
+                fresh_project, pdir, "takeover" if takeover else "claim")
+            lib.require_deadline_allows_claim(fresh_project)
             claim_seq = lib.next_claim_seq(pdir, task_id)
             if takeover:
                 live = _read_live_claim(pdir, task_id)

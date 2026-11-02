@@ -317,9 +317,11 @@ class FirstEntrantTestCase(helpers.SwarmTestCase):
         self.assertEqual(completed["first_entrant"], self.FIRST)
         self.assertIs(completed["is_first_entrant"], True)
 
-    def test_version_is_1_4_0(self):
+    def test_version_matches_library(self):
         body = self.assert_ok(self.cli("swarm.py", "version"), "swarm")
-        self.assertEqual(body["data"]["skill_version"], "1.7.1")
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        import swarmlib as lib
+        self.assertEqual(body["data"]["skill_version"], lib.SKILL_VERSION)
 
 
 if __name__ == "__main__":

@@ -391,6 +391,39 @@ def cmd_status(args, ctx):
 # answer
 # --------------------------------------------------------------------------- #
 
+def _release_gate_claim(pdir, task_id, approval_doc, decision, now):
+    """Archive + delete the gate claim once the user has answered (review F10).
+
+    The claim only existed so one agent owned the pending user question. Keeping
+    it after ``approve`` left ``ready`` + claim (lint CLAIM_INCONSISTENT /
+    ORPHAN_CLAIM) and after ``reject`` leaked a capacity slot on a cancelled
+    task that nobody could release any more.
+    """
+    claim_file = lib.claim_path(pdir, task_id)
+    if not claim_file.is_file():
+        return None
+    try:
+        live = lib.read_json(claim_file)
+    except lib.SwarmError:
+        return None
+    if not isinstance(live, dict) or not live.get("task_id"):
+        return None
+    if lib.claim_is_expired(live, now):
+        status = "expired"
+    else:
+        status = "completed" if decision == "approve" else "released"
+    record = copy.deepcopy(live)
+    record["release_reason"] = "approval %s %s" % (
+        approval_doc.get("approval_id"), decision)
+    lib.archive_claim(pdir, record, status)
+    try:
+        claim_file.unlink()
+    except OSError:
+        pass
+    return {"task_id": task_id, "agent_id": live.get("agent_id"),
+            "fencing_token": live.get("fencing_token"), "status": status}
+
+
 def cmd_answer(args, ctx):
     agent = ctx.require_agent()
     _validate_agent(agent)
@@ -402,6 +435,17 @@ def cmd_answer(args, ctx):
     if not by:
         raise lib.SwarmError("USAGE", "--by is required (e.g. --by \"user:jack\")",
                              lib.EXIT_USAGE)
+    # F9: --by names the human, not a swarm participant. An agent id in --by was
+    # how one agent could record "another agent approved" as if it were a user;
+    # the answering agent is always recorded separately in answered_by_agent.
+    if lib.AGENT_ID_RE.match(by):
+        raise lib.SwarmError(
+            "PERMISSION_DENIED",
+            "--by must name the user whose decision this is, not a swarm agent "
+            "id (%r); the answering agent is recorded in answered_by_agent" % by,
+            lib.EXIT_POLICY,
+            {"by": by, "agent_id": agent,
+             "hint": "pass the human identity, e.g. --by \"user:<id>\""})
     note = getattr(args, "note", None)
     relay = bool(getattr(args, "relay", False))
     lib.ensure_project_active(project, pdir)
@@ -453,8 +497,34 @@ def cmd_answer(args, ctx):
                     % (doc.get("approval_id"), task_id, agent),
                     lib.EXIT_CONFLICT,
                     {"approval_id": doc.get("approval_id"), "task_id": task_id})
+        relay_claims = []
+        if relay:
+            # F9: a relayed answer is recorded as the relay *source*, never as a
+            # bare "user:" assertion. When the gate still has a live claim, the
+            # holder is verified and recorded on the event so a fabricated relay
+            # is auditable. A relay after the claim was released stays legal (the
+            # user may answer in another client) but is reported as unanchored.
+            for covered_task_id in doc.get("tasks") or []:
+                claim_file = lib.claim_path(pdir, covered_task_id)
+                if not claim_file.is_file():
+                    continue
+                live_claim = lib.read_json(claim_file)
+                if lib.claim_is_expired(live_claim, now):
+                    continue
+                relay_claims.append({
+                    "task_id": covered_task_id,
+                    "agent_id": live_claim.get("agent_id"),
+                    "fencing_token": live_claim.get("fencing_token")})
+        relay_anchored = bool(relay_claims) if relay else None
         updated_tasks = []
+        released_claims = []
         warnings = []
+        if relay and not relay_anchored:
+            warnings.append({
+                "reason": "relayed answer has no live gate claim to anchor to; "
+                          "recorded as relay source only",
+                "relay_anchored": False,
+                "tasks": list(doc.get("tasks") or [])})
         for covered_task_id in doc.get("tasks") or []:
             path = lib.task_path(pdir, covered_task_id)
             if not path.is_file():
@@ -479,6 +549,13 @@ def cmd_answer(args, ctx):
                     "approved_at": stamp,
                     "note": note or None,
                 }
+            # F10: the gate claim ends with the user's answer; both ready and
+            # cancelled require claim = null.
+            released = _release_gate_claim(pdir, covered_task_id, doc, decision,
+                                           now)
+            if released is not None:
+                merged["claim"] = None
+                released_claims.append(released)
             errors = lib.validate_doc("task", merged)
             if errors:
                 raise lib.SwarmError(
@@ -519,6 +596,11 @@ def cmd_answer(args, ctx):
         })
         written = lib.write_json_versioned(approval_file, approval_updated,
                                            doc.get("version"))
+    # F10: drop the released gate claims from the holders' current_tasks (the
+    # capacity slot must not leak after the gate is answered).
+    for row in released_claims:
+        lib.update_agent_tasks(pdir, row.get("agent_id"),
+                               remove=row.get("task_id"))
     event_type = "task.approved" if decision == "approve" else "task.rejected"
     for row in updated_tasks:
         lib.emit_event(
@@ -530,13 +612,23 @@ def cmd_answer(args, ctx):
             task_id=row["task_id"],
             details={"approval_id": doc.get("approval_id"),
                      "decision": decision, "by": by,
+                     # F9: --by is the recorded *source* of the decision; a
+                     # relayed answer also carries the verified claim holder.
+                     "by_source": "relay" if relay else "requester",
                      "answered_by_agent": agent, "relayed": relay,
+                     "relay_anchored": relay_anchored,
+                     "relay_claims": relay_claims,
+                     "released_claims": released_claims,
                      "note": note,
                      "tasks": list(doc.get("tasks") or []),
                      "from": "needs_approval", "to": target_status},
             config=config)
     data = {"approval": written, "tasks": updated_tasks,
             "warnings": warnings, "relayed": relay,
+            "by_source": "relay" if relay else "requester",
+            "relay_anchored": relay_anchored,
+            "relay_claims": relay_claims,
+            "released_claims": released_claims,
             "decision": decision}
     lines = ["approval %s: %s by %s (answered_by_agent=%s%s)"
              % (written.get("approval_id"), decision, by, agent,
@@ -544,7 +636,11 @@ def cmd_answer(args, ctx):
     for row in updated_tasks:
         lines.append("  %s needs_approval -> %s" % (row["task_id"], target_status))
     for warning in warnings:
-        lines.append("  warning: %s %s" % (warning["task_id"], warning["reason"]))
+        if warning.get("task_id"):
+            lines.append("  warning: %s %s"
+                         % (warning["task_id"], warning["reason"]))
+        else:
+            lines.append("  warning: %s" % warning["reason"])
     return lib.Result("approval.answer", project["project_id"], data, lines)
 
 

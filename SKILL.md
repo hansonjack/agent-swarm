@@ -18,6 +18,10 @@ description: >
   人工审核/发布等 gate 任务必须被某个 Agent claim 后，才由它独占向用户提问。
   v1.6 起 OpenViking 改为**共享记忆层**：一个蜂群一个 OV 服务/租户，各客户端共享经验/研究索引/
   轻量 presence；仍禁止用 OV 当任务板/锁（last-write-wins）。
+  v1.7 内置**只读监控**：`swarm_monitor.py sync/serve/eval` 采集到本机 SQLite，提供大屏
+  （客户端/蜂群/Agent/任务池/归属/进度）与功能闸门评分卡；监控不参与 claim/verify。
+  v1.8 按评审修复：goal 身份/路径校验/原子版本写、完成门与交付状态锁内复查、split 继承 risk、
+  gate-claim lint 对齐、`--relay` 留痕；监控 schema 迁移/XSS/token 修复。
   不要用普通待办清单式项目管理替代它——那不会让多个 Agent 形成可验证的蜂群。
 license: Apache-2.0
 ---

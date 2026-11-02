@@ -56,6 +56,15 @@ v1.4 审批门错误（`approval.py`，exit 码见括号）：
 | `NON_ATOMIC_TASK` | 2 | 任务不够原子（验收>6/产物>4/成本>8/链式描述）：先 `validate_task.py split` 或 `--allow-non-atomic --reason` |
 | `TASK_NOT_ATOMIC` | 2 | 开工时发现任务非原子：先 split 再 start |
 
+v1.8 评审修复（状态机/交付/审批不变量）：
+
+| 错误码 | 退出码 | 含义 / 动作 |
+|---|---|---|
+| `DELIVERY_STATE_CONFLICT` | 3 | verify/reject 时交付已不是 `submitted`（已被验证/拒绝）：读当前状态，不要重复验证或翻转 |
+| `RISK_DOWNGRADE_FORBIDDEN` | 5 | 非终态任务禁止降低 `risk_level` 绕过高危审批：保持原风险或走审批 |
+| `PERMISSION_DENIED` | 5 | 非 claim 持有者修改任务，或用 Agent id 冒充用户答复/审批：改用真实用户或 claim 者 |
+| `APPROVAL_RELAY_UNANCHORED` | 3 | `approval.py answer --relay` 没有 live claim 锚定：记录为未锚定转发并提示，不据此声称用户已确认 |
+
 ---
 
 ## 1. `init_swarm.py`

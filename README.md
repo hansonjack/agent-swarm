@@ -74,6 +74,18 @@ v1.7 新增**只读监控与 skill 评估**：
 
 
 
+v1.8 根据两份独立评审报告修复 P1（共 325 个测试）：
+
+- goal 身份：非 ASCII 项目名稳定哈希、复用条件改为精确 name/goal；归一化先统一 `\`→`/` 再剥前缀。
+- 原子版本写：`write_json_versioned` 增加 path 级锁，心跳/认领并发不再丢 `current_tasks`。
+- 路径边界：project/agent/task/claim/approval id 全部正则校验，拒绝 `../`/`C:/evil`。
+- 状态机：create/claim/split/delivery 在锁内重读 PROJECT 复查完成门/只读；verify/reject 锁内复查状态，
+  防止 `verified→rejected`、`completed→in_progress` 翻转；split 继承高危风险；update 禁降 risk；
+  gate-claim 与 lint 对齐；reject/approve 释放 gate claim；`--relay` 留痕并禁止 Agent 冒充用户。
+- 监控：v1 库自动迁移（保留 eval_runs）；双项目同名交付不互相覆盖；HTTP token/limit 校验；
+  大屏去掉内联 JSON（修存储型 XSS）。
+- 文档：worker 模板补 `--goal-text`、README 计数、OV 共享表述、示例路径/字段、监控方案并入 skill docs。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）
@@ -251,9 +263,9 @@ python scripts/swarm.py duplicates --json
 
 ```bash
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
-python scripts/swarm.py doctor                       # 全绿（11 schemas / 9 modules）
+python scripts/swarm.py doctor                       # 全绿（12 schemas / 10 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 282 个契约测试（含监控/归属/评估）
+python -m unittest discover -s tests -v              # 325 个契约测试（含监控/归属/评估/评审回归）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -288,7 +300,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 12 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告**、监控用法、共享 OV 配置 |
-| `tests/` | 282 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估） |
+| `tests/` | 325 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、评审 P1 回归） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装

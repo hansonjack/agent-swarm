@@ -20,11 +20,13 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import hashlib
+import hmac
 import json
 import os
 import pathlib
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -316,6 +318,7 @@ class Monitor:
         self.db_path = pathlib.Path(db_path) if db_path else db_path_for(self.home, None)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.exclude_projects = config_get(self.cfg, "monitor.exclude_projects", []) or []
+        self.migration = None
 
     # -- 连接/建库 ---------------------------------------------------------
     def connect(self, readonly: bool = False) -> sqlite3.Connection:
@@ -331,34 +334,68 @@ class Monitor:
         conn = self.connect()
         try:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA_SQL)
-            conn.executescript(VIEWS_SQL)
-            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
-                         (str(SCHEMA_VERSION),))
-            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('home',?)",
-                         (str(self.home),))
-            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('db_path',?)",
-                         (str(self.db_path),))
+            old = self._schema_version(conn)
+            if old is not None and old != SCHEMA_VERSION:
+                self._migrate(conn, old)
+            else:
+                conn.executescript(SCHEMA_SQL)
+                conn.executescript(VIEWS_SQL)
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
+                             (str(SCHEMA_VERSION),))
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('home',?)",
+                             (str(self.home),))
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('db_path',?)",
+                             (str(self.db_path),))
             conn.commit()
         finally:
             conn.close()
 
+    @staticmethod
+    def _schema_version(conn: sqlite3.Connection) -> int | None:
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        except sqlite3.Error:
+            return None
+        if not row or row[0] in (None, ""):
+            return None
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            return -1
+
+    def _migrate(self, conn: sqlite3.Connection, old: int) -> None:
+        """派生库升级：保留 eval_runs（评分历史），其余重建（数据可重采）。"""
+        conn.execute("PRAGMA journal_mode=WAL")
+        self._clear(conn, preserve_eval=True)
+        conn.executescript(SCHEMA_SQL)
+        conn.executescript(VIEWS_SQL)
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
+                     (str(SCHEMA_VERSION),))
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('home',?)",
+                     (str(self.home),))
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('db_path',?)",
+                     (str(self.db_path),))
+        conn.commit()
+        self.migration = {"from": old, "to": SCHEMA_VERSION}
+
     def _ensure_ready(self) -> None:
         if not self.db_path.exists():
             self.init()
-        else:
-            conn = self.connect()
-            try:
-                conn.execute("SELECT 1 FROM meta LIMIT 1")
-            except sqlite3.Error:
+            return
+        conn = self.connect()
+        try:
+            old = self._schema_version(conn)
+            if old is None:
                 conn.close()
                 self.init()
                 return
-            finally:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            if old != SCHEMA_VERSION:
+                self._migrate(conn, old)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     # -- 项目遍历 -----------------------------------------------------------
     def iter_project_dirs(self):
@@ -420,9 +457,12 @@ class Monitor:
                              (getattr(lib, "SKILL_VERSION", ""),))
                 conn.commit()
                 elapsed = round(time.time() - started, 3)
+                migrated = self.migration
+                self.migration = None
                 result = {"home": str(self.home), "db": str(self.db_path),
                           "rebuild": rebuild, "elapsed_seconds": elapsed,
-                          "counts": totals, "last_sync": now_iso()}
+                          "counts": totals, "last_sync": now_iso(),
+                          "migrated": migrated}
                 if not quiet:
                     print(json.dumps({"ok": True, "command": "monitor.sync",
                                       "data": result}, ensure_ascii=False), flush=True)
@@ -430,11 +470,14 @@ class Monitor:
             finally:
                 conn.close()
 
-    def _clear(self, conn: sqlite3.Connection) -> None:
-        for table in ("events", "claims", "tasks", "agents", "project_clients",
-                      "clients", "projects", "deliveries", "approvals", "notes",
-                      "decisions", "handoffs", "pheromone", "plan_leases",
-                      "ingest_files", "meta", "eval_runs"):
+    def _clear(self, conn: sqlite3.Connection, preserve_eval: bool = True) -> None:
+        tables = ["events", "claims", "tasks", "agents", "project_clients",
+                  "clients", "projects", "deliveries", "approvals", "notes",
+                  "decisions", "handoffs", "pheromone", "plan_leases",
+                  "ingest_files", "meta"]
+        if not preserve_eval:
+            tables.append("eval_runs")
+        for table in tables:
             conn.execute("DROP TABLE IF EXISTS %s" % table)
         conn.execute("DROP VIEW IF EXISTS v_clients")
         conn.execute("DROP VIEW IF EXISTS v_swarms")
@@ -1302,13 +1345,13 @@ class Monitor:
                 gates.append({"key": key, "name": name, "pass": bool(passed), "detail": detail})
 
             gate("F1_swarm_formed", "蜂群成形",
-                 (len(active_projects) == 0) or
-                 (active_clients >= 1 and
+                 (len(active_projects) >= 1 and active_clients >= 1 and
                   (total_clients < multi_expected or active_clients >= multi_expected)),
                  {"active_projects": len(active_projects), "projects": len(projects),
                   "active_clients": active_clients, "total_clients": total_clients,
                   "expected": multi_expected,
-                  "note": ("no active projects => n/a" if not active_projects else "")})
+                  "note": ("no active projects/agents => not working" if not active_projects
+                           or active_clients == 0 else "")})
             gate("F2_atomic_claims", "原子认领", conflicts == 0,
                  {"conflicts": conflicts})
             gate("F3_verified_completion", "验证闭环", missing_verified == 0,
@@ -1404,7 +1447,8 @@ class Monitor:
                         "config_hash,score,functional_pass,metrics_json,failures_json) "
                         "VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (now_iso(), window, project, getattr(lib, "SKILL_VERSION", ""),
-                         None, self._config_hash(), score, 1 if functional_pass else 0,
+                         self._git_commit(), self._config_hash(), score,
+                         1 if functional_pass else 0,
                          jdump(metrics), jdump(result["failures"])))
                     wconn.commit()
                 finally:
@@ -1421,6 +1465,16 @@ class Monitor:
         except OSError:
             raw = b""
         return hashlib.sha256(raw).hexdigest()[:16]
+
+    def _git_commit(self) -> str | None:
+        try:
+            out = subprocess.run(
+                ["git", "-C", str(_SCRIPT_DIR.parent), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=3, check=False)
+            value = (out.stdout or "").strip()
+            return value if out.returncode == 0 and value else None
+        except (OSError, subprocess.SubprocessError):
+            return None
 
 
 # ---------------------------------------------------------------------------
@@ -1546,7 +1600,8 @@ padding:10px;overflow:auto;max-height:480px;font-size:11px}
 <script>
 const REFRESH = __REFRESH__;
 const $ = s => document.querySelector(s);
-const esc = v => String(v==null?'':v).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = v => String(v==null?'':v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const CACHE = {agents: [], tasks: []};
 async function api(path){const r=await fetch(path); if(!r.ok) throw new Error(r.status+' '+path); return (await r.json()).data;}
 function fmtDur(s){ if(s==null) return '—'; s=Math.max(0,Math.floor(s)); const d=Math.floor(s/86400),
  h=Math.floor(s%86400/3600), m=Math.floor(s%3600/60); return d?`${d}d ${h}h`:h?`${h}h ${m}m`:`${m}m`; }
@@ -1584,8 +1639,8 @@ async function loadSwarms(){try{const d=await api('/api/swarms');$('#swarms-body
 async function loadAgents(){try{const q=new URLSearchParams();
  const c=$('#agent-client').value.trim(), p=$('#agent-project').value.trim();
  if(c)q.set('client',c); if(p)q.set('project',p);
- const d=await api('/api/agents?'+q);$('#agents-body').innerHTML=d.map(a=>
- `<tr class="click" onclick="showJson(${JSON.stringify(a).replace(/"/g,'&quot;')})">
+ const d=await api('/api/agents?'+q); CACHE.agents=d; $('#agents-body').innerHTML=d.map((a,i)=>
+ `<tr class="click" onclick="showRow('agents',${i})">
  <td>${esc(a.agent_id)}</td><td>${esc(a.client)}</td><td>${esc(a.role)}</td><td>${esc(a.parent_agent)}</td>
  <td>${badge(a.activity)}</td><td>${a.current_task?esc(a.current_task)+'<br><span class="muted">'+esc(a.task_title||'')+'</span>':'—'}</td>
  <td>${fmtDur(a.elapsed_seconds)}</td><td>${fmtDur(a.lease_left_seconds)}</td><td>${fmtTime(a.last_seen)}</td></tr>`).join('');
@@ -1593,8 +1648,8 @@ async function loadAgents(){try{const q=new URLSearchParams();
 async function loadTasks(){try{const q=new URLSearchParams();
  for(const [k,id] of [['project','task-project'],['status','task-status'],['client','task-client'],['agent','task-agent']]){
   const v=$('#'+id).value.trim(); if(v)q.set(k,v); }
- const d=await api('/api/tasks?'+q);$('#tasks-body').innerHTML=d.map(t=>
- `<tr class="click" onclick="showJson(${JSON.stringify(t).replace(/"/g,'&quot;')})">
+ const d=await api('/api/tasks?'+q); CACHE.tasks=d; $('#tasks-body').innerHTML=d.map((t,i)=>
+ `<tr class="click" onclick="showRow('tasks',${i})">
  <td>${esc(t.task_id)}<br><span class="muted">${esc(t.title)}</span></td>
  <td>${badge(t.status)}<br>${progressBar(t.progress)}<span class="muted">${t.stage_label} ${t.progress}%</span></td>
  <td>${t.priority}/${esc(t.risk_level)}</td><td>${esc(t.created_by_text)}</td><td>${esc(t.claimed_by_text)}</td>
@@ -1616,6 +1671,7 @@ async function loadEval(){try{const w=$('#eval-window').value; const d=await api
   ${esc(g.name)} <span class="muted">${esc(g.key)}</span><pre>${esc(JSON.stringify(g.detail))}</pre></div>`).join('');
  $('#eval-metrics').textContent=JSON.stringify(d.metrics,null,2);
 }catch(e){$('#err').textContent='eval: '+e.message;}}
+function showRow(kind, idx){const arr=CACHE[kind]||[]; const obj=arr[idx]; if(obj) showJson(obj);}
 function showJson(obj){let p=$('#detail'); if(!p){p=document.createElement('div');p.id='detail';
  p.style.cssText='position:fixed;right:16px;top:56px;bottom:16px;width:min(560px,92vw);z-index:20;overflow:auto';
  document.body.appendChild(p);} p.innerHTML='<pre>'+esc(JSON.stringify(obj,null,2))+'</pre>';}
@@ -1656,9 +1712,20 @@ class MonitorHTTPHandler(BaseHTTPRequestHandler):
         token = getattr(self.server, "token", None)  # type: ignore[attr-defined]
         if token:
             auth = self.headers.get("Authorization", "")
-            if q.get("token") != token and auth != "Bearer " + token:
+            supplied = auth[7:] if auth.lower().startswith("bearer ") else q.get("token", "")
+            if not hmac.compare_digest(str(supplied), str(token)):
                 self._json({"ok": False, "error": "unauthorized"}, 401)
                 return
+
+        def _limit(default, maximum=2000):
+            raw = q.get("limit")
+            if raw in (None, ""):
+                return default
+            value = int(raw)
+            if value < 1 or value > maximum:
+                raise ValueError("limit must be 1..%d" % maximum)
+            return value
+
         try:
             if parsed.path in ("/", "/index.html"):
                 refresh = getattr(self.server, "refresh", 5)  # type: ignore[attr-defined]
@@ -1679,12 +1746,12 @@ class MonitorHTTPHandler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "data": mon.tasks(
                     project=q.get("project") or None, status=q.get("status") or None,
                     client=q.get("client") or None, agent=q.get("agent") or None,
-                    limit=int(q.get("limit") or 500))})
+                    limit=_limit(500))})
             elif parsed.path == "/api/timeline":
                 self._json({"ok": True, "data": mon.timeline(
                     project=q.get("project") or None, agent=q.get("agent") or None,
                     client=q.get("client") or None, task=q.get("task") or None,
-                    etype=q.get("type") or None, limit=int(q.get("limit") or 200))})
+                    etype=q.get("type") or None, limit=_limit(200))})
             elif parsed.path == "/api/eval":
                 self._json({"ok": True, "data": mon.evaluate(
                     window=q.get("window") or "24h", project=q.get("project") or None)})
@@ -1695,8 +1762,10 @@ class MonitorHTTPHandler(BaseHTTPRequestHandler):
                     "eval": mon.evaluate(window="24h")}})
             else:
                 self._json({"ok": False, "error": "not_found", "path": parsed.path}, 404)
+        except ValueError as exc:  # bad request params
+            self._json({"ok": False, "error": "bad_request", "message": str(exc)}, 400)
         except Exception as exc:  # noqa: BLE001
-            self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}, 500)
+            self._json({"ok": False, "error": "internal_error"}, 500)
 
 
 # ---------------------------------------------------------------------------
@@ -1782,6 +1851,9 @@ def cmd_watch(args) -> int:
 
 def cmd_serve(args) -> int:
     mon = build_monitor(args)
+    if args.bind not in ("127.0.0.1", "localhost", "::1") and not args.token:
+        print("WARNING: binding %s without --token; swarm activity is visible to the LAN. "
+              "Use --token or keep the default 127.0.0.1." % args.bind, flush=True)
     if not args.no_sync:
         mon.sync(quiet=True)
     server = ThreadingHTTPServer((args.bind, int(args.port)), MonitorHTTPHandler)
@@ -1894,8 +1966,15 @@ def cmd_query(args) -> int:
         print(json.dumps({"ok": False, "error": {"code": "READ_ONLY",
                           "message": "only SELECT/WITH/PRAGMA allowed"}}, ensure_ascii=False))
         return 2
+    if re.match(r"(?is)^pragma\b", sql) and not re.match(
+            r"(?is)^pragma\s+(table_info|index_list|index_info|foreign_key_list|"
+            r"database_list|compile_options|user_version)\b", sql):
+        print(json.dumps({"ok": False, "error": {"code": "READ_ONLY",
+                          "message": "only read-only PRAGMAs are allowed"}}, ensure_ascii=False))
+        return 2
     conn = mon.connect(readonly=True)
     try:
+        conn.execute("PRAGMA query_only=1")
         cur = conn.execute(sql)
         rows = [dict(r) for r in cur.fetchmany(int(args.limit))]
         _emit(args, "monitor.query", {"rows": rows, "count": len(rows)})

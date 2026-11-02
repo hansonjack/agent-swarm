@@ -36,7 +36,7 @@
     "chosen_task_id": null,
     "alternatives": []
   },
-  "candidate_task_ids": []
+  "candidates": []
 }
 ```
 
@@ -60,7 +60,7 @@
     "chosen_task_id": null,
     "alternatives": []
   },
-  "candidate_task_ids": []
+  "candidates": []
 }
 ```
 
@@ -84,7 +84,7 @@ B 入场时没有可领任务，等 2 秒后超时（不是错误）：
     "chosen_task_id": null,
     "alternatives": []
   },
-  "candidate_task_ids": []
+  "candidates": []
 }
 ```
 
@@ -113,7 +113,7 @@ B 领取 `T-002`（随机策略、可复现 seed）：
     "chosen_task_id": "T-002",
     "alternatives": []
   },
-  "candidate_task_ids": []
+  "candidates": []
 }
 ```
 
@@ -137,7 +137,7 @@ A 回来时已无任务可领：
     "chosen_task_id": null,
     "alternatives": []
   },
-  "candidate_task_ids": []
+  "candidates": []
 }
 ```
 

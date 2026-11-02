@@ -1,8 +1,12 @@
 import json
 import pathlib
+import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -139,6 +143,120 @@ class MonitorFixture(unittest.TestCase):
         self.assertFalse([g for g in result["gates"] if not g["pass"]],
                          msg=[g for g in result["gates"] if not g["pass"]])
         self.assertTrue(result["functional_pass"])
+
+    def test_cross_project_same_delivery_id_not_overwritten(self):
+        self.mon.sync(quiet=True)
+        second = self.home / "projects" / "P-test2"
+        (second / "board" / "tasks").mkdir(parents=True)
+        (second / "agents").mkdir(parents=True)
+        (second / "delivery").mkdir(parents=True)
+        (second / "PROJECT.json").write_text(json.dumps({
+            "project_id": "P-test2", "name": "second", "status": "active",
+            "phase": "implementation", "created_at": iso(-3600), "created_by": "A-dsh-lead",
+            "updated_at": iso(-60), "version": 1, "goal_key": "test-goal-2",
+            "goal": {"statement": "second"}, "policy": {},
+        }), encoding="utf-8")
+        self.write_delivery("DL-001", "T-001", "A-zcode-w1", "ZL", "verified", "A-dsh-lead")
+        # 把同一个 DL-001 写到第二个项目
+        (second / "delivery" / "DL-001.json").write_text(
+            (self.project / "delivery" / "DL-001.json").read_text(encoding="utf-8"),
+            encoding="utf-8")
+        self.mon.sync(quiet=True)
+        conn = sqlite3.connect(str(self.home / "monitor" / "swarm.db"))
+        try:
+            n = conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0]
+            self.assertEqual(n, 2)
+        finally:
+            conn.close()
+
+    def test_migration_from_v1_rebuilds_primary_key(self):
+        db = self.home / "monitor" / "legacy.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO meta VALUES('schema_version','1')")
+            conn.execute("CREATE TABLE deliveries(project_id TEXT, delivery_id TEXT PRIMARY KEY, task_id TEXT)")
+            conn.commit()
+        finally:
+            conn.close()
+        m = mon_mod.Monitor(self.home, db)
+        m.init()
+        conn = sqlite3.connect(str(db))
+        try:
+            cols = conn.execute("PRAGMA table_info(deliveries)").fetchall()
+            pk = {row[1] for row in cols if row[5]}
+            self.assertEqual(pk, {"project_id", "delivery_id"})
+            version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
+            self.assertEqual(version, "2")
+        finally:
+            conn.close()
+        self.assertEqual(m.migration, {"from": 1, "to": 2})
+
+    def test_verify_detects_deleted_task(self):
+        self.mon.sync(quiet=True)
+        (self.project / "board" / "tasks" / "T-001.json").unlink()
+        result = self.mon.verify()
+        self.assertFalse(result["ok"])
+        self.assertTrue(any(p["kind"] == "task_count_mismatch" for p in result["problems"]))
+
+    def test_rebuild_preserves_eval_runs(self):
+        self.mon.sync(quiet=True)
+        conn = sqlite3.connect(str(self.home / "monitor" / "swarm.db"))
+        try:
+            conn.execute("INSERT INTO eval_runs(ts,window,score,functional_pass) VALUES(?,?,?,?)",
+                         ("2026-11-02T00:00:00Z", "1h", 42.0, 0))
+            conn.commit()
+        finally:
+            conn.close()
+        self.mon.sync(rebuild=True, quiet=True)
+        conn = sqlite3.connect(str(self.home / "monitor" / "swarm.db"))
+        try:
+            n = conn.execute("SELECT COUNT(*) FROM eval_runs").fetchone()[0]
+            self.assertEqual(n, 1)
+        finally:
+            conn.close()
+
+    def test_http_health_token_and_bad_limit(self):
+        self.mon.sync(quiet=True)
+        server = mon_mod.ThreadingHTTPServer(("127.0.0.1", 0), mon_mod.MonitorHTTPHandler)
+        server.monitor = self.mon
+        server.refresh = 5
+        server.token = None
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        try:
+            with urllib.request.urlopen(base + "/health", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+            with urllib.request.urlopen(base + "/api/overview", timeout=10) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+            server.token = "secret"
+            try:
+                urllib.request.urlopen(base + "/health", timeout=5)
+                self.fail("expected 401")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 401)
+            req = urllib.request.Request(base + "/health",
+                                         headers={"Authorization": "Bearer secret"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+            try:
+                urllib.request.urlopen(base + "/api/tasks?limit=abc", timeout=5)
+                self.fail("expected 400")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 401)
+            bad = urllib.request.Request(base + "/api/tasks?limit=abc",
+                                         headers={"Authorization": "Bearer secret"})
+            try:
+                urllib.request.urlopen(bad, timeout=5)
+                self.fail("expected 400")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 400)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

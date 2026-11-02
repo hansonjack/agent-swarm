@@ -587,7 +587,9 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
                                 "swarm")
         checks = {item["name"]: item for item in doctor["data"]["checks"]}
         self.assertIs(doctor["data"]["ok"], True)
-        self.assertEqual(doctor["data"]["skill_version"], "1.7.1")
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        import swarmlib as lib
+        self.assertEqual(doctor["data"]["skill_version"], lib.SKILL_VERSION)
         self.assertEqual(checks["schemas"]["detail"], "12 schemas loaded")
         self.assertEqual(checks["scripts_import"]["detail"],
                          "10 modules import cleanly")

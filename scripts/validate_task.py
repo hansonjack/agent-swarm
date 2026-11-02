@@ -45,6 +45,16 @@ MANUAL_TRANSITIONS = {
 DEFAULT_RETRY = {"count": 0, "max": 3}
 TERMINAL = lib.TERMINAL_TASK_STATUSES
 CLAIM_NULL = lib.CLAIM_NULL_STATUSES
+# v1.5 gate claims (review F2-D): a ``needs_approval`` task is claimable so that
+# exactly one agent owns the pending user question, and claim_task.py keeps the
+# status at ``needs_approval`` on purpose. That combination is therefore legal —
+# it is not part of the lint's "claim must be null" set, and a live claim file is
+# expected while the gate is claimed. Every other CLAIM_NULL status still must
+# have ``claim = null``.
+GATE_CLAIM_STATUSES = {"needs_approval"}
+CLAIM_NULL_LINT = CLAIM_NULL - GATE_CLAIM_STATUSES
+CLAIM_LIVE_STATUSES = set(lib.CLAIM_BEARING_STATUSES) | GATE_CLAIM_STATUSES
+_RISK_RANK = {"low": 0, "medium": 1, "high": 2}
 
 # Acceptance criteria must describe an outcome, not a promise. These are the
 # placeholder forms that used to slip through and make "completed" forgeable
@@ -134,6 +144,18 @@ def _normalize_task_draft(draft, project_id, agent_id):
                 "SEMANTIC_INVALID",
                 "risk_level 'high' requires approval.required = true",
                 lib.EXIT_USAGE)
+        elif approval.get("approved_by") or approval.get("approved_at"):
+            # F9: an approval is a recorded user decision. A task draft that
+            # asserts approved_by would let the author self-approve the gate, so
+            # it is rejected: record the decision with approval.py answer (or the
+            # legacy transition --approve path) instead.
+            raise lib.SwarmError(
+                "PERMISSION_DENIED",
+                "a task draft cannot assert approval.approved_by; record the "
+                "user decision with approval.py answer --task ... --by user:<id>",
+                lib.EXIT_POLICY,
+                {"approved_by": approval.get("approved_by"),
+                 "approved_at": approval.get("approved_at")})
     else:
         task.setdefault("approval", None)
     # status is derived later; a draft value is ignored.
@@ -212,7 +234,7 @@ def _semantic_errors(task, tasks_by_id, project, self_id=None):
         if not isinstance(approval, dict) or approval.get("required") is not True:
             errors.append("approval: risk_level high requires approval.required = true")
     # status/claim invariant for unclaimed statuses (drafts are unclaimed)
-    if task.get("claim") is not None and task.get("status") in CLAIM_NULL:
+    if task.get("claim") is not None and task.get("status") in CLAIM_NULL_LINT:
         errors.append("claim: status %r must have claim = null"
                       % task.get("status"))
     return errors
@@ -479,6 +501,15 @@ def cmd_create(args, ctx):
 
     with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
                   stale_seconds=lib.stale_lock_of(config)):
+        # F-03: the writability/deadline pre-checks above run before the lock.
+        # Re-read PROJECT.json once the lock is held so `update --status
+        # completed|archived` (which writes under this same lock) cannot commit
+        # between the pre-check and the task write.
+        fresh_project = lib.read_json(lib.project_json_path(pdir))
+        lib.ensure_project_writable(fresh_project, pdir, "task create")
+        lib.require_deadline_allows_create(
+            fresh_project,
+            allow_delivery=bool(getattr(args, "allow_delivery_task", False)))
         # A17.3: the first task of an empty project belongs to the planner.
         if len(lib.all_tasks(pdir)) == 0:
             lib.check_planning_lease(pdir, agent)
@@ -560,6 +591,44 @@ def cmd_update(args, ctx):
                 lib.EXIT_CONFLICT,
                 {"task_id": args.task, "expected": expect,
                  "actual": current.get("version")})
+        # F6: update must not be used to dissolve the high-risk approval gate.
+        # Lowering risk_level would let a needs_approval task be moved to ready
+        # without any human approval, so the downgrade is refused for any
+        # non-terminal task (cancel/supersede the task instead).
+        if ("risk_level" in patch
+                and patch.get("risk_level") != current.get("risk_level")
+                and current.get("status") not in TERMINAL):
+            old_rank = _RISK_RANK.get(current.get("risk_level"), 0)
+            new_rank = _RISK_RANK.get(patch.get("risk_level"), 0)
+            if new_rank < old_rank:
+                raise lib.SwarmError(
+                    "RISK_DOWNGRADE_FORBIDDEN",
+                    "cannot lower %s risk_level %r -> %r through update: a "
+                    "high-risk task must be approved or cancelled/superseded, "
+                    "never downgraded around the approval gate"
+                    % (args.task, current.get("risk_level"),
+                       patch.get("risk_level")),
+                    lib.EXIT_POLICY,
+                    {"task_id": args.task,
+                     "from": current.get("risk_level"),
+                     "to": patch.get("risk_level"),
+                     "status": current.get("status")})
+        # F6: a claimed/active task is owned by its claimant; another agent must
+        # not rewrite its acceptance criteria or scope underneath it.
+        if current.get("status") in CLAIM_LIVE_STATUSES:
+            claim_file = lib.claim_path(pdir, args.task)
+            live = lib.read_json(claim_file) if claim_file.is_file() else None
+            if (isinstance(live, dict) and not lib.claim_is_expired(live)
+                    and live.get("agent_id") != agent):
+                raise lib.SwarmError(
+                    "PERMISSION_DENIED",
+                    "%s is held by %s; only the live claim holder may update it "
+                    "(release or take over the claim first)"
+                    % (args.task, live.get("agent_id")),
+                    lib.EXIT_POLICY,
+                    {"task_id": args.task, "holder": live.get("agent_id"),
+                     "agent_id": agent,
+                     "fencing_token": live.get("fencing_token")})
         merged = copy.deepcopy(current)
         for key, value in patch.items():
             merged[key] = value
@@ -740,6 +809,17 @@ def cmd_transition(args, ctx):
                              "--by \"user:<id>\"" % args.task})
         # high-risk approval gate
         approved_by = getattr(args, "approved_by", None)
+        # F9: --approved-by records the human who approved, never a swarm agent.
+        # Without this check an agent could fabricate "another agent approved"
+        # and the legacy transition path would accept it as a user decision.
+        if approved_by and lib.AGENT_ID_RE.match(str(approved_by)):
+            raise lib.SwarmError(
+                "PERMISSION_DENIED",
+                "--approved-by must name the user who approved, not a swarm "
+                "agent id (%r)" % (approved_by,),
+                lib.EXIT_POLICY,
+                {"task_id": args.task, "approved_by": approved_by,
+                 "agent_id": agent})
         if target == "ready" and is_high and require_verification:
             approval = merged.get("approval") or {}
             if not approval.get("approved_by"):
@@ -997,7 +1077,27 @@ def cmd_lint(args, ctx):
                         _append(errors, "CLAIM_FENCING_MISMATCH",
                                 "board/tasks/%s.json" % task_id,
                                 "task claim fencing_token != live claim")
-        elif status in CLAIM_NULL and claim is not None:
+        elif status in GATE_CLAIM_STATUSES and claim is not None:
+            # F2-D: a claimed approval gate keeps status needs_approval and
+            # embeds the claim of the agent that owns the user question; validate
+            # that live claim exactly like a claimed task.
+            if not isinstance(claim, dict):
+                _append(errors, "CLAIM_INCONSISTENT",
+                        "board/tasks/%s.json" % task_id,
+                        "claim on an approval gate must be an object or null")
+            else:
+                claim_file = lib.claim_path(pdir, task_id)
+                if not claim_file.is_file():
+                    _append(errors, "CLAIM_INCONSISTENT",
+                            "board/tasks/%s.json" % task_id,
+                            "no live claim file for a claimed approval gate")
+                else:
+                    live = lib.read_json(claim_file)
+                    if live.get("fencing_token") != claim.get("fencing_token"):
+                        _append(errors, "CLAIM_FENCING_MISMATCH",
+                                "board/tasks/%s.json" % task_id,
+                                "task claim fencing_token != live claim")
+        elif status in CLAIM_NULL_LINT and claim is not None:
             _append(errors, "CLAIM_INCONSISTENT",
                     "board/tasks/%s.json" % task_id,
                     "status %s must have claim = null" % status)
@@ -1060,7 +1160,7 @@ def cmd_lint(args, ctx):
                     "claim references missing task %r" % (claim.get("task_id"),))
         else:
             task_status = tasks_by_id[claim["task_id"]].get("status")
-            if task_status not in ("claimed", "in_progress", "review"):
+            if task_status not in CLAIM_LIVE_STATUSES:
                 _append(errors, "ORPHAN_CLAIM", "board/claims/%s" % path.name,
                         "task status is %r but a live claim exists" % task_status)
         try:
@@ -1235,12 +1335,28 @@ def cmd_split(args, ctx):
             lib.EXIT_USAGE, {"task_id": args.task,
                              "status": parent.get("status")})
     parent_deps = list(parent.get("dependencies") or [])
+    # F5: children inherit the parent's risk level. Without this, the claimant of
+    # a high-risk (needs_approval) task could split it into low-risk children that
+    # skip the approval gate entirely. Children are re-gated with a fresh
+    # approval.required = true (they must not inherit approved_by).
+    parent_risk = parent.get("risk_level") or "low"
     normalized = []
     for index, draft in enumerate(children):
         if not isinstance(draft, dict):
             raise lib.SwarmError("SCHEMA_INVALID",
                                  "children[%d] must be a task draft object" % index,
                                  lib.EXIT_USAGE, {"index": index})
+        child_risk = draft.get("risk_level") or "low"
+        if _RISK_RANK.get(child_risk, 0) < _RISK_RANK.get(parent_risk, 0):
+            draft = dict(draft)
+            child_risk = parent_risk
+            draft["risk_level"] = parent_risk
+        if child_risk == "high":
+            # A split must not smuggle an authored "approved_by" into a new
+            # high-risk child: the approval gate is re-established from scratch.
+            draft = dict(draft)
+            draft["approval"] = {"required": True, "approved_by": None,
+                                 "approved_at": None, "note": None}
         child = _normalize_task_draft(draft, project["project_id"], agent)
         child["parent_task_id"] = args.task
         child["dependencies"] = sorted(set(
@@ -1282,6 +1398,13 @@ def cmd_split(args, ctx):
 
     with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
                   stale_seconds=lib.stale_lock_of(config)):
+        # F-03: re-read PROJECT.json under the same lock the completion gate
+        # writes with; split publishes new tasks, so it obeys the same rule.
+        fresh_project = lib.read_json(lib.project_json_path(pdir))
+        lib.ensure_project_writable(fresh_project, pdir, "task split")
+        lib.require_deadline_allows_create(
+            fresh_project,
+            allow_delivery=bool(getattr(args, "allow_delivery_task", False)))
         current = lib.read_task(pdir, args.task)
         if current.get("version") != parent.get("version"):
             raise lib.SwarmError(

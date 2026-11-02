@@ -3,7 +3,8 @@
 > 适用对象：所有加入蜂群的 Agent。上层入口见 `../SKILL.md`；本文件只写操作细节。
 > 所有命令在 skill 根目录执行，`--home` / `--project` / `--agent` 可用环境变量替代。
 > **部署前提（A16）**：客户端在**不同机器**上，共享 board 是同一台网络盘（SMB/NFS/NAS），各机把
-> 同一个共享目录挂成相同的 `AGENT_SWARM_HOME`；OpenViking 是**本机本地**记忆，跨客户端共享。
+> 同一个共享目录挂成相同的 `AGENT_SWARM_HOME`；OpenViking 是**共享记忆层**（一个蜂群一个 OV
+> 服务/租户，跨客户端可见，A16.4），不是每台机器各自的私有记忆。
 > 共享盘部署、`verify-share`、UNC 路径与延迟注意见 [cross-machine.md](cross-machine.md)；OV 的
 > 本地用法见 [openviking-swarm.md](openviking-swarm.md)。
 
@@ -184,7 +185,7 @@ python scripts/init_swarm.py check --json   # 可选：enter 已解析并初始�
   只把候选放进 `candidates` 返回。可稍后再次 `enter --follow`。
 - 过期租约只在 `takeover_ready` 中**报告**，是否接管由 Agent 按 [recovery.md](recovery.md) 决定；
   `enter` 绝不自动 takeover。
-- `--claim` 需要 `--agent` 且 `--capabilities` 非空（否则 exit 2）；默认 `--max-concurrency 1`。
+- `--claim` 需要 `--agent` 且 `--capabilities` 非空（否则 exit 2）；默认 coordinator `--max-concurrency 2`、worker `1`。
 - OV 是共享经验层（A16.4）：有工具时可在进入后索引目标/报告、检索跨客户端经验；没有就静默跳过，
   **不得伪造写入**；OV 的 presence 只是 advisory，不是执行权依据（见 [openviking-swarm.md](openviking-swarm.md)）。
 
