@@ -2,7 +2,7 @@
 
 > 适用对象：领取 `type` 为 `implementation|integration|documentation|operations|testing` 任务的执行者。
 > 认领规则见 [task-market.md](task-market.md)；验收见 [verification.md](verification.md)；
-> 中断恢复见 [recovery.md](recovery.md)；本机 OV 经验见 [openviking-swarm.md](openviking-swarm.md)；
+> 中断恢复见 [recovery.md](recovery.md)；共享 OV 经验见 [openviking-swarm.md](openviking-swarm.md)；
 > 共享盘/跨机见 [cross-machine.md](cross-machine.md)。
 
 ## 1. 何时触发
@@ -25,8 +25,8 @@
 3. `decisions/*.json`：与本次实现相关的已定方案；冲突时先看决策，不要自行改变架构。
 4. `research/` 中任务 `inputs` 指定的报告：方案与 `[ASSUME]` 清单。
 5. `handoffs/` 中该任务的历史交接记录（若有）：已完成、未完成、风险、下一步。
-6. 本机 OpenViking `<goal_key>/experience/` 与 `research-index.md`（A16.4 local-only）：同类任务的
-   本机经验；复用前核对版本/环境（见 [openviking-swarm.md](openviking-swarm.md) 步骤 3）。
+6. 共享 OpenViking `<goal_key>/experience/` 与 `research-index.md`（A16.4 shared）：同类任务的
+   跨客户端经验；复用前核对版本/环境（见 [openviking-swarm.md](openviking-swarm.md) 步骤 3）。
    跨机复用看共享盘 `research/`、`decisions/`、`handoffs/`、`delivery/`，不是 OV。
 7. `PROJECT.json:policy`：`require_verification`、`high_impact_actions`、`allowed_clients`。
 8. `agents/<agent_id>.json`：自己的 `current_tasks`、`max_concurrency`。
@@ -251,7 +251,7 @@ python scripts/validate_delivery.py submit --task T-101 --file /tmp/DL-T-101.jso
 ## 9. 检查清单
 
 - [ ] **错峰入场假设**：客户端不同时在线；用同一条 `enter` 进入项目，未向用户索取项目名/路径/执行者。
-- [ ] 开工前读了本机 OV `<goal_key>/experience/` 的同类经验（或记录降级），跨机复用则读共享盘 `research/`/`decisions/`。
+- [ ] 开工前读了共享 OV `<goal_key>/experience/` 的同类经验（或记录降级），跨机复用则读共享盘 `research/`/`decisions/`。
 - [ ] 已 `claim` 并记录 `fencing_token`，开工前用 `claim_task.py start` 进入 `in_progress`，租约按 `claim_renew_seconds` 续租（慢盘按 verify-share 推荐值）。
 - [ ] 已读完任务契约、依赖交付、相关决策与研究结论。
 - [ ] 写入路径全部在 `outputs` 白名单内；产物与测试证据都落在共享盘，其他机器可验证。

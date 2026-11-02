@@ -16,7 +16,8 @@ description: >
   v1.4 内置「审批门单点化」：approval.py 一次一问 + 可合并审批，任何 Agent 问用户前必须先登记。
   v1.5 内置「任务原子性 + 拆任务 + 审批任务原子归属」：非原子任务不能发布/开工，先拆；
   人工审核/发布等 gate 任务必须被某个 Agent claim 后，才由它独占向用户提问。
-  OpenViking 作为每台机器本地的经验记忆（可选）。
+  v1.6 起 OpenViking 改为**共享记忆层**：一个蜂群一个 OV 服务/租户，各客户端共享经验/研究索引/
+  轻量 presence；仍禁止用 OV 当任务板/锁（last-write-wins）。
   不要用普通待办清单式项目管理替代它——那不会让多个 Agent 形成可验证的蜂群。
 license: Apache-2.0
 ---
@@ -114,7 +115,7 @@ python scripts/claim_task.py release --project <P> --task <T> --agent <A> --reas
 
 规则：每完成一个任务就交付→验收→重新 `enter --follow ... --claim`（不自己拼状态）；没活时先执行
 nudge 再 follow；验收尽量由**另一个 Agent** 做（唯一在线且非高风险才 `--allow-self-verify`，
-`--by` 必须是已注册 Agent）；租约内必须 `renew`；结束前 handoff+release；经验写本机 OpenViking；
+`--by` 必须是已注册 Agent）；租约内必须 `renew`；结束前 handoff+release；经验写共享 OpenViking；
 进入 `delivery`/`final` 阶段按 §6 降级。
 
 **结束会话前必须过 §0.4 的硬门。** 只把自己领的任务做完 ≠ 项目完成：项目完成是共享判定，
@@ -220,7 +221,7 @@ goal_key = sha256(normalize(goal文本))[:16]      project_id = "P-goal-" + goal
 | 事件 `board/events` | 追加式审计与进度 | 只追加、不可编辑 | `publish_event.py` |
 | 短上下文 `board/notes` | 短发现、失败教训、patch 摘要、CLAIM | 只读共识，**不是认领** | `board.py` |
 | 信息素 `board/pheromone` | 带证据的评分信号（衰减） | 只影响评分 | `score_tasks.py pheromone` |
-| 本机 OpenViking | 本机经验/踩坑/检索索引（不跨机器） | 仅本机复用 | `search` / 写入 |
+| 共享 OpenViking | 跨客户端共享的经验/踩坑/检索索引（一个蜂群一个 OV 服务） | 跨客户端复用；advisory，非任务状态 | `search` / 写入 |
 
 `board.py` 纪律（源自 Agensh shared-context board）：
 
@@ -409,9 +410,12 @@ needs_approval）、活认领、`submitted` 待验交付时返回 `PROJECT_NOT_C
 
 ## 10. OpenViking、跨机器、每轮结束
 
-- **OpenViking（本机，可选）**：共享盘是权威；OV 只存本机经验/笔记/索引，不跨机器。开工前
-  `search` 检索本机经验；验收通过后把方案/坑/验证方式/证据路径写 OV。**禁止**把 OV 当任务板/锁
-  （没有原子认领）。OV 不可用就标注降级，不要伪造写入。
+- **OpenViking（共享，推荐）**：一个蜂群共用一个 OV 服务 + 同一租户 key；各客户端在
+  `viking://resources/agent-swarm/<goal_key>/` 写 `README.md`、`presence/`、`experience/`、
+  `research-index.md`，把已验证经验/研究索引共享给所有客户端；跨机时所有客户端连 OV 主机的内网
+  URL，不要每台再起一个 OV。开工前先查共享盘再查共享 OV；验收通过后回写经验。**OV 是
+  last-write-wins，禁止**当任务板/锁/claim 存储（没有原子认领）。OV 不可用/客户端未配置就降级，
+  不要伪造写入。配置见 `reference/openviking-shared-setup.md`，协议见 `protocols/openviking-swarm.md`。
 - **跨机器（可选/预留）**：各机器挂同一共享网络盘 + `AGENT_SWARM_HOME`，首次加入前跑
   `swarm.py verify-share --home <path> --concurrency 4 --json`，按其 `recommendations`
   （stale_lock/lease/poll 间隔）写 `swarm.config.json`；自检失败说明该盘不适合做蜂群状态，
@@ -420,7 +424,7 @@ needs_approval）、活认领、`submitted` 待验交付时返回 `PROJECT_NOT_C
   但必须声明 lint/hash/状态机校验未验证。
 - **每轮结束**：写产物与证据 → 更新任务/交付/交接 → emit 必要事件 → 有结论就 `board.py note`
   → 去重后登记新任务 → `renew` 或 `release` → 再 `enter --follow` 找下一项（等不到先按 §0.3
-  nudge 做一轮，不要空转/退出）→ 经验写本机 OV → 协调者停止自己派出的 worker 并确认没有遗留
+  nudge 做一轮，不要空转/退出）→ 经验写共享 OV → 协调者停止自己派出的 worker 并确认没有遗留
   活认领（`swarm.py agents` + `status`）→ 若要结束会话，必须 `swarm.py session-guard --assert`
   通过（§0.4），否则继续循环或 handoff 后明确报告「蜂群仍在进行」。
 

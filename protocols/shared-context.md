@@ -128,7 +128,7 @@ python scripts/board.py unfold --labels N-000123,N-000124
 | 事件 `board/events` | 「发生过什么」 | append-only 审计，有限速 |
 | `pheromone` | 「哪条路径值得复用/避开」 | 打分信号，带衰减 |
 | 任务/认领 `board/tasks`、`board/claims` | 「谁在做什么、能否执行」 | **状态与执行权权威** |
-| OpenViking（本机） | 「我以前的经验」 | 本机、不跨机 |
+| 共享 OpenViking | 「跨客户端经验」 | 同一 OV 服务/租户；advisory |
 | `board/notes` 的 CLAIM | 「我打算做什么」 | **advisory，仅展示** |
 
 ## 12. 身份与安全边界

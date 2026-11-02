@@ -53,6 +53,18 @@ v1.5 修复「任务原子性缺失 + 人工审核没有归属」（用户指出
   提问权**；`approval.py ask` 要求持有 batch 内每个任务的 live claim（否则 `CLAIM_REQUIRED` /
   `CLAIM_TAKEN`），因此同一时刻只有一个 Agent 能问用户。
 
+v1.6 修正 OpenViking 部署模型（用户要求共享一个 OV）：
+
+- **共享 OV 模式**：一个蜂群一个 OV 服务 + 同一租户 key，所有客户端（DSH/Pi/Zcode/Claude Code/
+  Codex/WorkBuddy）都连它；跨机用 OV 主机内网 URL，不再每台各起一个本地 OV。
+- **共享命名空间**：`viking://resources/agent-swarm/<goal_key>/` 下的 `README.md`、`presence/`、
+  `experience/`、`research-index.md` 跨客户端可见；显式写资源才共享，自动抽取的 peer 私有记忆不算。
+- **仍不是任务板**：OV last-write-wins，任务/认领/租约/验收只认共享盘；presence 只是 advisory。
+- 新增 `scripts/ov_check.py`（只读诊断）与
+  [reference/openviking-shared-setup.md](reference/openviking-shared-setup.md)（逐客户端配置/验证）。
+
+
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）
@@ -262,7 +274,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | 组成 | 作用 |
 |---|---|
 | `SKILL.md` | 入口：`/agent-swarm` 响应流程、一键入场、循环与 nudge、九阶段路由、硬约束、截止期、上下文纪律 |
-| `protocols/` | 可执行协议：目标分解、调研、任务市场、去重、实现、验收、恢复、信息素/探索、记忆、OV 本地记忆、**短共享上下文**、worker 扇出、（预留）跨机器 |
+| `protocols/` | 可执行协议：目标分解、调研、任务市场、去重、实现、验收、恢复、信息素/探索、记忆、**共享 OV 记忆**、**短共享上下文**、worker 扇出、（预留）跨机器 |
 | `scripts/` | 引擎：`enter --follow/--pick`、`board.py`（共享上下文）、`verify-share`、任务校验、原子认领、事件、交付验收（证据门）、评分、`swarm.py deadline`（纯标准库） |
 | `schemas/` | 11 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
@@ -295,7 +307,9 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 
 - Python 3.9+（**仅标准库**，无需 pip install；Windows/macOS/Linux）
 - 无网络依赖、无 git 依赖（git 仅推荐用于产物版本管理）
-- OpenViking 可选：每台机器本地经验记忆，不参与任务调度
+- OpenViking 可选：**共享经验层**（一个蜂群一个 OV 服务/租户，所有客户端可见），
+  只存经验/研究索引/轻量 presence，不参与任务调度；配置见
+  [reference/openviking-shared-setup.md](reference/openviking-shared-setup.md)
 
 ## 设计来源
 

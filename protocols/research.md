@@ -2,7 +2,7 @@
 
 > 适用对象：领取 `type: "research"` 或需要为决策提供证据的 Agent。
 > 本文件只写操作细节；去重见 [deduplication.md](deduplication.md)，验收见 [verification.md](verification.md)，
-> 本机 OV 研究索引见 [openviking-swarm.md](openviking-swarm.md)（local-only，不跨机共享）。
+> 共享 OV 研究索引见 [openviking-swarm.md](openviking-swarm.md)（shared，跨客户端共享）。
 
 ## 1. 何时触发
 
@@ -19,7 +19,7 @@
 1. `board/tasks/<task_id>.json`：`objective`、`inputs`、`outputs`（研究产物必须是
    `research/<task_id>-<slug>.md`）、`acceptance_criteria`、`dependencies`。
 2. `research/` 目录下所有既有报告：优先复用；只有"证据过时/范围不同/结论有缺口"才新建。
-3. 本机 OpenViking `<goal_key>/research-index.md` 与 `experience/`（A16.4：client-local，只提示
+3. 共享 OpenViking `<goal_key>/research-index.md` 与 `experience/`（A16.4：shared，只提示
    "本机以前研究过"，不是跨机共享）：命中按 [openviking-swarm.md](openviking-swarm.md) 步骤 2 处理；
    跨机证据仍以共享盘 `research/`、`decisions/`、`delivery/` 为准。
 4. `decisions/*.json`：已经拍板的结论不要重复调研；若证据冲突，按 [recovery.md](recovery.md) 提复核。
@@ -220,7 +220,7 @@ python scripts/score_tasks.py pheromone add --kind knowledge_reuse \
 
 - [ ] **错峰入场假设**：客户端不同时在线；用同一条 `enter` 进入项目，研究任务来自 `candidates`/规划，未另建项目。
 - [ ] 任务 `outputs` 只含 `research/**`/`artifacts/**`/`tests/**`，没有实现代码混入。
-- [ ] 已先检索共享盘 `research/`、`decisions/`、`knowledge_reuse` 信号，再查本机 OV 索引，确认不是重复调研。
+- [ ] 已先检索共享盘 `research/`、`decisions/`、`knowledge_reuse` 信号，再查共享 OV 索引，确认不是重复调研。
 - [ ] 报告按 `research/<task_id>-<slug>.md` 落盘到共享盘，9 个章节齐全，其他机器可读。
 - [ ] 每条结论标了 `[FACT]/[INF]/[ASSUME]`，`[ASSUME]` 已进入限制/后续任务。
 - [ ] ≥1 个备选方案对比，结论写明失效条件。

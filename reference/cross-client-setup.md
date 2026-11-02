@@ -138,12 +138,16 @@ python scripts/swarm.py verify-share --home \\nas\swarm --concurrency 4 --json
 
 协议细节见 `protocols/cross-machine.md`。
 
-## 6. OpenViking（本机经验，可选）
+## 6. OpenViking（跨客户端共享记忆）
 
-- 每台机器本地 OV 只做该机器的经验记忆/检索；**不跨机器共享**，也不承担任务调度。
-- 跨机器（若启用）知识共享用共享盘上的 `research/`、`decisions/`、`handoffs/`、`delivery/`。
+- **一个蜂群共用一个 OV 服务 + 同一租户 key**；所有客户端把 OV MCP 指向同一个 URL
+  （本机 `http://127.0.0.1:1933/mcp`；跨机 `http://<OV主机IP>:1933/mcp`）。
+- 共享命名空间：`viking://resources/agent-swarm/<goal_key>/`（`README.md`、`presence/`、
+  `experience/`、`research-index.md`、`decisions/` 摘要）；显式写资源才会跨客户端可见。
+- OV 是 last-write-wins 的**经验层**，不承担任务调度/认领/租约；冲突以共享盘为准。
 - 工具名因客户端而异（`search`/`find`/`read`/`write`/`remember`），协议只要求等价能力。
-- OV 不可用不影响蜂群协作；不要伪造写入。
+- 某客户端未配置 OV → 它只能共享盘协作；OV 不可用不影响蜂群完成，不要伪造写入。
+- 逐客户端配置、跨机暴露、验证步骤见 [openviking-shared-setup.md](openviking-shared-setup.md)。
 
 ## 7. 客户端能力矩阵（逐项验证）
 

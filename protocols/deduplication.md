@@ -2,8 +2,8 @@
 
 > 适用对象：创建任务、认领任务、拆分计划、把研究结论转成实现任务的 Agent。
 > 目标：既不重复劳动，也不把有价值的并行工作（尤其独立验证）错误合并。
-> OV 侧研究索引/经验作为**本机**额外线索（local-only），见 [openviking-swarm.md](openviking-swarm.md)；
-> 跨机重复以共享盘 `board/tasks/`、`research/`、`delivery/` 为准。
+> OV 侧研究索引/经验作为**跨客户端**额外线索（shared），见 [openviking-swarm.md](openviking-swarm.md)；
+> 权威重复判定仍以共享盘 `board/tasks/`、`research/`、`delivery/` 为准。
 > 项目级重复（同一目标被建成两个项目）见 A17.2/A17.5 与 [cross-machine.md](cross-machine.md)。
 
 ## 1. 何时触发
@@ -22,9 +22,9 @@
    以及已完成任务的 `outputs` 与 `result.artifacts`）。
 2. `PROJECT.json:goal`、`GOAL.md`：判断"目标范围"是否一致，而不只是文字相似。
 3. `research/`、`decisions/`、`delivery/` 目录：已有证据与验收成果。
-4. 本机 OpenViking `<goal_key>/research-index.md` 与 `experience/`（A16.4 local-only）：同一问题
-   本机是否已有结论/经验；命中且仍适用 → 优先复用（见 [openviking-swarm.md](openviking-swarm.md) 步骤 2）。
-   它只是本机线索，跨机重复仍以共享盘任务/报告为准。
+4. 共享 OpenViking `<goal_key>/research-index.md` 与 `experience/`（A16.4 shared）：同一问题
+   其他客户端是否已有结论/经验；命中且仍适用 → 优先复用（见 [openviking-swarm.md](openviking-swarm.md) 步骤 2）。
+   它只是线索，重复判定仍以共享盘任务/报告为准。
 5. `board/events/<日期>.jsonl`：`task.created`/`task.superseded`/`task.completed` 历史。
 6. `board/pheromone/*.json`：`knowledge_reuse` 表示已有可复用成果。
 7. `swarm.config.json:defaults.dedup_similarity_threshold`（默认 `0.6`）、
@@ -51,7 +51,7 @@ python scripts/validate_task.py show --task T-097 --json
 ```
 
 判定候选集：状态不在 `completed|cancelled|superseded` 的任务 ∪ 已验收交付涉及的产物路径 ∪
-本机 OV `research-index.md`/`experience/` 中同问题的条目（只作本机线索，不是 board 任务）。
+共享 OV `research-index.md`/`experience/` 中同问题的条目（只作线索，不是 board 任务）。
 优先比较 `objective`、`inputs`、`outputs`、`acceptance_criteria` 四个字段，而不是 `title`。
 
 ### 第二步 — 比较实际工作范围
@@ -194,7 +194,7 @@ python scripts/validate_task.py create --file /tmp/T-110.json --dedup-mode stric
 - [ ] 已检查 `matched_by`（`goal_similarity` 时只 join 既有项目）；怀疑项目重复时已跑 `swarm.py duplicates --json`。
 - [ ] 空项目里非规划 owner 未创建首任务（未触发 `PLANNING_LEASE_HELD`）；similarity 保护没有替代规划租约。
 - [ ] 创建前已跑 `validate_task.py list` 并逐项比较 objective/inputs/outputs/acceptance_criteria。
-- [ ] 本机 OV `research-index.md`/`experience/` 已作为线索检索；跨机重复以共享盘 `research/`/`decisions/` 为准。
+- [ ] 共享 OV `research-index.md`/`experience/` 已作为线索检索；跨机重复以共享盘 `research/`/`decisions/` 为准。
 - [ ] 相似度 ≥ `dedup_similarity_threshold` 的候选都已给出 `relation` 判定。
 - [ ] 任务 JSON 的 `dedup` 对象字段完整（relation/related_tasks/similarity/checked_at）。
 - [ ] `duplicate_of` 场景没有新建任务，或已用 `superseded`/`cancelled` 保留记录。

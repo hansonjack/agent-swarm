@@ -36,8 +36,9 @@ machine A (dsh)      machine B (claude-code)      machine C (zcode)
 规则：
 1. 共享 board 只靠"同一个目录"成立；各机挂载路径/盘符**可以不同**，但必须是同一份数据。
    协议与脚本只使用 `projects/<id>` 下的相对结构；`PROJECT.json` 存 id，不存绝对路径。
-2. 每台机器各自运行自己的 OpenViking（本机记忆，不共享，A16.4）；跨机知识共享只看共享盘上的
-   `research/`、`decisions/`、`handoffs/`、`delivery/`、`artifacts/`。
+2. OpenViking 是**共享经验层**：各机器客户端连同一个 OV 主机（`http://<OV主机IP>:1933/mcp`，
+   同一租户 key，A16.4），共享 `viking://resources/agent-swarm/<goal_key>/`；权威事实仍以共享盘
+   `research/`、`decisions/`、`handoffs/`、`delivery/`、`artifacts/` 为准。OV 只在内网/VPN 暴露。
 3. 客户端错峰入场：不假设同时在线；共享盘状态就是协作事实（见 [goal-decomposition.md](goal-decomposition.md) 1.2）。
 4. 任何机器都能验证交付：`artifacts/` 的 `sha256`/`bytes` 与 `delivery/*.json` 记录都在共享盘上，
    重新计算即可，不需要上传服务。
@@ -130,7 +131,7 @@ python scripts/discover_project.py enter \
    ```
 
 3. 与记录逐字比较；不一致即 `ACCEPTANCE_UNMET`，不要用本机缓存副本替代共享盘原件。
-4. 事件、claim、任务状态一律以共享盘为准；本机 OV/本地记忆只能作参考。
+4. 事件、claim、任务状态一律以共享盘为准；共享 OV/本地记忆只能作参考。
 
 ### 步骤 6 — 慢盘的运行期处置
 
@@ -174,7 +175,7 @@ python scripts/discover_project.py enter \
 
 1. **只用盘符/绝对路径判断同一性**：`Z:\` 与 `/mnt/swarm` 可以是同一目录，也可能不是；用 home 解析 + 相对结构。
 2. **跳过 `verify-share` 直接认领**：SMB/NFS 的原子语义不等于本地盘，claim 可能在跨机时失效。
-3. **把 OV 当跨机通道**：每台机器 OV 独立，别人看不到你的 presence/经验（A16.4）。
+3. **把 OV 当任务板/执行权**：OV 虽共享，但 last-write-wins、无原子认领；presence 只是 advisory（A16.4）。
 4. **多机各有自己的 home**：形成多个互不相通的"假蜂群"，事件与任务对不上。
 5. **慢盘上沿用本地默认 lease**：租约在正常操作期间过期，任务被误接管。
 6. **用事件写入时间/mtime 推断先后**：跨机时钟与粒度不可靠，顺序以事件追加顺序为准。

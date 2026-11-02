@@ -3,7 +3,7 @@
 > 适用对象：所有加入蜂群的 Agent。上层入口见 `../SKILL.md`；本文件只写操作细节。
 > 所有命令在 skill 根目录执行，`--home` / `--project` / `--agent` 可用环境变量替代。
 > **部署前提（A16）**：客户端在**不同机器**上，共享 board 是同一台网络盘（SMB/NFS/NAS），各机把
-> 同一个共享目录挂成相同的 `AGENT_SWARM_HOME`；OpenViking 是**本机本地**记忆，不跨机共享。
+> 同一个共享目录挂成相同的 `AGENT_SWARM_HOME`；OpenViking 是**本机本地**记忆，跨客户端共享。
 > 共享盘部署、`verify-share`、UNC 路径与延迟注意见 [cross-machine.md](cross-machine.md)；OV 的
 > 本地用法见 [openviking-swarm.md](openviking-swarm.md)。
 
@@ -95,8 +95,8 @@ export AGENT_SWARM_SESSION=sess-abc
 6. `board/events/<YYYY-MM-DD>.jsonl` 最近事件（`enter` 已返回最近 10 条）：`task.created`、
    `task.completed`、`task.failed`、`budget.warning`、`budget.exceeded`。
 7. `research/`、`decisions/`、`delivery/` 目录清单：已有证据与已验收成果，避免重复规划。
-8. 本机 OpenViking（local-only，A16.4）：只作本机经验/索引参考，**不跨机共享**；跨机知识只看共享盘
-   `research/`、`decisions/`、`handoffs/`、`delivery/`、`artifacts/`；用法见
+8. 共享 OpenViking（shared，A16.4）：跨客户端经验/索引参考（`viking://resources/agent-swarm/<goal_key>/`）；
+   权威事实仍以共享盘 `research/`、`decisions/`、`handoffs/`、`delivery/`、`artifacts/` 为准；用法见
    [openviking-swarm.md](openviking-swarm.md)。
 9. 自身登记：`agents/<agent_id>.json` 的 `capabilities`、`max_concurrency`、`current_tasks`。
 
@@ -185,8 +185,8 @@ python scripts/init_swarm.py check --json   # 可选：enter 已解析并初始�
 - 过期租约只在 `takeover_ready` 中**报告**，是否接管由 Agent 按 [recovery.md](recovery.md) 决定；
   `enter` 绝不自动 takeover。
 - `--claim` 需要 `--agent` 且 `--capabilities` 非空（否则 exit 2）；默认 `--max-concurrency 1`。
-- OV 是本机本地记忆（A16.4）：有工具时可在进入后索引目标/报告、检索本机经验；没有就静默跳过，
-  **不得伪造写入**，也不得把 OV 当跨机会合点（见 [openviking-swarm.md](openviking-swarm.md)）。
+- OV 是共享经验层（A16.4）：有工具时可在进入后索引目标/报告、检索跨客户端经验；没有就静默跳过，
+  **不得伪造写入**；OV 的 presence 只是 advisory，不是执行权依据（见 [openviking-swarm.md](openviking-swarm.md)）。
 
 `--json` 的 `data` 字段（A15.2 + A17）：`action`、`home`、`project_id`、`goal_key`、`agent_id`、
 `client`、`needs_plan`、`planning`、`matched_by`、`matched_project_id`、`goal_similarity`、`goal`、
@@ -475,7 +475,7 @@ python scripts/discover_project.py link --to P-goal-1a2b3c4d5e6f \
 1. **问用户"项目叫什么/放哪/谁来执行"**：入口只有一条 `enter`，用户只输入目标文本；任何追问都违背 A15。
 2. **假设其他客户端同时在线**：错峰是常态；等某个离线客户端/抢同一时刻入场都会制造空转与竞争。
 3. **改写用户目标文本**：翻译/摘要/补项目名会改变 `goal_key`，各客户端进到不同项目。
-4. **把 OV 当跨机会合点**：每台机器 OV 独立，不能看到别人的 presence；跨机只认共享盘（A16.4）。
+4. **把 OV 当任务板/执行权**：OV 是共享经验层但 last-write-wins；presence 只是 advisory，任务/认领只认共享盘（A16.4）。
 5. **只建任务不定稿目标**：不做 `update --goal-file`，项目永远没有真实验收条件，无法判定完成。
 6. **按模板机械拆解**：每个任务都长一样、`outputs` 全是目录，导致无法验收与交接。
 7. **一个任务当汇总节点**：`parent_task_id` 指向的任务本身没有任何 `outputs`，却挂着子任务。
