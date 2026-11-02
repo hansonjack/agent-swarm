@@ -551,6 +551,8 @@ def cmd_submit(args, ctx):
         lib.update_intent(pdir, intent_key, {
             "files": ["delivery/%s.json" % written["delivery_id"]]})
     try:
+        released_claim = None
+        claim_cleanup_warnings = []
         with lib.lock(pdir, "task-{}".format(task_id),
                       timeout=lib.lock_timeout_of(config),
                       stale_seconds=lib.stale_lock_of(config)):
@@ -564,8 +566,29 @@ def cmd_submit(args, ctx):
                     {"task_id": task_id, "status": current.get("status")})
             merged = copy.deepcopy(current)
             merged["status"] = "review"
+            # v1.11 handoff: submitting finishes *this holder's* work. Release
+            # the claim immediately so a verifier (or a replacement worker after
+            # a rejection) can act; holding a 30-minute lease through review was
+            # exactly what made other clients' agents sit and wait.
+            claim_file = lib.claim_path(pdir, task_id)
+            pending_claim = lib.read_json(claim_file) if claim_file.is_file() else None
+            merged["claim"] = None
             lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
                                      current.get("version"))
+            if pending_claim is not None:
+                released_claim = pending_claim
+                try:
+                    lib.archive_claim(pdir, pending_claim, "handoff_to_review")
+                except Exception as exc:  # pragma: no cover - I/O failure path
+                    claim_cleanup_warnings.append(
+                        "task moved to review but its claim history write failed: %s"
+                        % exc)
+                try:
+                    claim_file.unlink()
+                except OSError as exc:  # pragma: no cover - I/O failure path
+                    claim_cleanup_warnings.append(
+                        "task moved to review but its claim file could not be "
+                        "removed: %s" % exc)
     except Exception:
         # F1-D: rollback must not delete a delivery another verifier already
         # verified (and that the completed task now references).
@@ -573,7 +596,17 @@ def cmd_submit(args, ctx):
         lib.finish_intent(pdir, intent_key)
         raise
     lib.finish_intent(pdir, intent_key)
-    lib.update_agent_tasks(pdir, agent)
+    lib.update_agent_tasks(pdir, agent, remove=task_id)
+    if released_claim is not None:
+        lib.emit_event(pdir, project["project_id"], agent, ctx.client,
+                       ctx.session_id, "task.released",
+                       "released %s on submit: handoff to review/verification"
+                       % task_id,
+                       task_id=task_id,
+                       details={"reason": "delivery_submitted_handoff",
+                                "claim_seq": released_claim.get("claim_seq"),
+                                "fencing_token": released_claim.get("fencing_token")},
+                       config=config)
     lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
                    "delivery.submitted",
                    "submitted %s for %s" % (written["delivery_id"], task_id),
@@ -599,11 +632,16 @@ def cmd_submit(args, ctx):
     data = {"delivery": written, "checks": checks,
             "problems": problems, "task_status": "review",
             "verify_round": verify_round,
+            "claim_released": released_claim is not None,
+            "claim_cleanup_warnings": claim_cleanup_warnings,
             "rejected_rounds": len(rejected_rounds),
             "max_verify_rounds": max_rounds}
     lines = ["submitted %s for %s (checks: %s)"
              % (written["delivery_id"], task_id,
                 ", ".join("%s=%s" % (key, checks[key]) for key in CHECK_KEYS))]
+    if released_claim is not None:
+        lines.append("released the claim: handoff to review/verification "
+                     "(other agents can verify or pick it up after a rejection)")
     return lib.Result("validate_delivery.submit", project["project_id"], data,
                       lines)
 
@@ -716,12 +754,13 @@ def cmd_verify(args, ctx):
                 "ACCEPTANCE_UNMET",
                 "verification would fail: %s" % "; ".join(errors[:5]),
                 lib.EXIT_USAGE, data)
-        # Fail path: delivery rejected, task back to in_progress.
+        # Fail path: delivery rejected, task back to ready (no holder).
         # F1-D: the checks above run outside the locks. Re-read task + delivery
         # state under the locks before writing: a delivery another verifier
         # already turned `verified` must never be flipped back to `rejected`, and
         # a completed/terminal task must never be flipped back to in_progress.
         # Lock order stays project -> task, exactly like the pass path.
+        retired_holder = None
         with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
                       stale_seconds=lib.stale_lock_of(config)):
             _ensure_project_writable_locked(pdir, "delivery verify")
@@ -759,10 +798,38 @@ def cmd_verify(args, ctx):
                     rejected, current_delivery.get("version"))
                 if current_task.get("status") == "review":
                     merged = copy.deepcopy(current_task)
-                    merged["status"] = "in_progress"
+                    # v1.11: a rejected delivery goes back to the ready pool with
+                    # no holder, so the author (or any other agent) can claim it
+                    # immediately instead of waiting for a dead 30-minute lease.
+                    merged["status"] = "ready"
+                    claim_file = lib.claim_path(pdir, task["task_id"])
+                    pending_claim = (lib.read_json(claim_file)
+                                     if claim_file.is_file() else None)
+                    merged["claim"] = None
                     lib.write_json_versioned(
                         lib.task_path(pdir, task["task_id"]), merged,
                         current_task.get("version"))
+                    if pending_claim is not None:
+                        retired_holder = pending_claim.get("agent_id")
+                        try:
+                            lib.archive_claim(pdir, pending_claim, "rejected")
+                        except Exception:
+                            pass
+                        try:
+                            claim_file.unlink()
+                        except OSError:
+                            pass
+        if retired_holder is not None:
+            lib.update_agent_tasks(pdir, retired_holder,
+                                   remove=task["task_id"])
+            lib.emit_event(pdir, project["project_id"], actor, ctx.client,
+                           ctx.session_id, "task.released",
+                           "released %s after rejection: back to the ready pool"
+                           % task["task_id"],
+                           task_id=task["task_id"],
+                           details={"reason": "rejected_handoff",
+                                    "holder": retired_holder},
+                           config=config)
         lib.emit_event(pdir, project["project_id"], actor, ctx.client,
                        ctx.session_id, "delivery.rejected",
                        "rejected %s for %s: %s"
@@ -987,6 +1054,7 @@ def cmd_reject(args, ctx):
         written = lib.write_json_versioned(
             lib.delivery_path(pdir, delivery["delivery_id"]), rejected,
             current.get("version"))
+    retired_holder = None
     if was_review:
         with lib.lock(pdir, "task-{}".format(task_id),
                       timeout=lib.lock_timeout_of(config),
@@ -994,9 +1062,34 @@ def cmd_reject(args, ctx):
             current_task = lib.read_task(pdir, task_id)
             if current_task.get("status") == "review":
                 merged = copy.deepcopy(current_task)
-                merged["status"] = "in_progress"
+                # v1.11 handoff: a rejected delivery returns to the ready pool
+                # without a holder; the author (or anyone) can re-claim at once.
+                merged["status"] = "ready"
+                claim_file = lib.claim_path(pdir, task_id)
+                pending_claim = (lib.read_json(claim_file)
+                                 if claim_file.is_file() else None)
+                merged["claim"] = None
                 lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
                                          current_task.get("version"))
+                if pending_claim is not None:
+                    retired_holder = pending_claim.get("agent_id")
+                    try:
+                        lib.archive_claim(pdir, pending_claim, "rejected")
+                    except Exception:
+                        pass
+                    try:
+                        claim_file.unlink()
+                    except OSError:
+                        pass
+    if retired_holder is not None:
+        lib.update_agent_tasks(pdir, retired_holder, remove=task_id)
+        lib.emit_event(pdir, project["project_id"], actor, ctx.client,
+                       ctx.session_id, "task.released",
+                       "released %s after rejection: back to the ready pool"
+                       % task_id, task_id=task_id,
+                       details={"reason": "rejected_handoff",
+                                "holder": retired_holder},
+                       config=config)
     lib.emit_event(pdir, project["project_id"], actor, ctx.client, ctx.session_id,
                    "delivery.rejected",
                    "rejected %s for %s: %s"
@@ -1005,7 +1098,7 @@ def cmd_reject(args, ctx):
                    details={"delivery_id": delivery["delivery_id"],
                             "reason": reason},
                    config=config)
-    data = {"delivery": written, "task_id": task_id, "task_status": "in_progress",
+    data = {"delivery": written, "task_id": task_id, "task_status": "ready",
             "reason": reason}
     lines = ["rejected %s for %s" % (delivery["delivery_id"], task_id)]
     return lib.Result("validate_delivery.reject", project["project_id"], data,

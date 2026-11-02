@@ -225,7 +225,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.10.2"
+SKILL_VERSION = "1.11.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -318,10 +318,10 @@ TASK_CHAIN_MARKERS = (
     "and then", "；", "; ",
 )
 CLAIMABLE_TASK_STATUSES = {"ready", "needs_approval"}
-CLAIM_BEARING_STATUSES = {"claimed", "in_progress", "review"}
+CLAIM_BEARING_STATUSES = {"claimed", "in_progress"}
 CLAIM_NULL_STATUSES = {
     "proposed", "ready", "blocked", "failed", "needs_approval", "completed",
-    "cancelled", "superseded", "dropped",
+    "cancelled", "superseded", "dropped", "review",
 }
 LOCK_TIMEOUT_SECONDS = 30.0
 STALE_LOCK_SECONDS = 120.0

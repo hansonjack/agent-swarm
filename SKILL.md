@@ -282,7 +282,8 @@ goal_key = sha256(normalize(goal文本))[:16]      project_id = "P-goal-" + goal
 能力派生 worker（`--role worker --parent-agent A-<client>-<host>`，id `A-...-w<N>`；初始任务用
 填好的 `templates/worker/WORKER_PROMPT.md`）→ 自己领 1 个任务并负责监控/补位/验收/汇总。
 worker 循环：`enter --role worker --follow 60 --claim --pick random --jitter-ms 300` →
-`board.py snapshot` → `start` → 干活 → `renew` → `submit` → 报告；连续 3 轮没活退出；
+`board.py snapshot` → `start` → 干活 → `renew` → `submit`（**自动释放 claim / 交棒）**→ 立即领下一个任务；
+被拒任务回 `ready`，需要返工就重新 claim；连续 3 轮没活退出；
 `LEASE_LOST` 立即停写。**worker 不规划、不建任务、不验证自己的任务。** 验收优先级：
 另一个客户端的 Agent > 同客户端其他 worker > 协调者；自我验证只允许低风险并必须标注。
 没有子 Agent 能力时单 Agent 工作并写 `degraded: no sub-agent capability`，不要假装派了 worker。

@@ -198,6 +198,7 @@ python scripts/swarm.py duplicates --threshold 0.9 --json
 | 续租 | `python scripts/claim_task.py renew --task T-101 --lease 1800 --json` | 必须带匹配 `fencing_token`；`lease_until <= now` → `LEASE_EXPIRED`；同时更新 agent `last_seen`。 |
 | 看状态 | `python scripts/claim_task.py status --task T-101 --json` | 返回 live claim + `expired` 标志 + holder。 |
 | 释放 | `python scripts/claim_task.py release --task T-101 --reason "handoff to T-108" --json` | fencing 匹配 → 历史 claim 记 `released`，live claim 删除，任务回 `ready`、`claim: null`。 |
+| 提交即交接 | `python scripts/validate_delivery.py submit --task T-101 --file DL.json --json` | v1.11：任务 → `review`，**自动归档 claim / `claim:null` / 释放容量槽**；验收者立刻可 verify；被拒后任务回 `ready` 无 holder，作者或他人可立即 claim。 |
 | 接管 | `python scripts/claim_task.py takeover --task T-101 --reason "holder offline > lease" --json` | 只对**已过期**的 claim 有效；新 `claim_seq = old+1`，`takeover_of = 旧 fencing`。 |
 
 续租节奏：`claim_renew_seconds`(默认 300s) 一次，且必须在 `lease_until` 前完成。长任务把

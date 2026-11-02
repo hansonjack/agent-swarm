@@ -101,8 +101,10 @@ python scripts/validate_delivery.py submit --task T-101 --file /tmp/DL-T-101.jso
 - 前提：`status` 为 `claimed|in_progress`（正常流程已由 `claim_task.py start` 置 `in_progress`），
   且 live claim 属于你（fencing 匹配）。
 - 结果：分配 `DL-###`、填 `checks`、写 `delivery/<delivery_id>.json`、任务 → `review`、
-  emit `delivery.submitted`。
-- 提交后**不要**再改产物；改了 hash 就与交付记录不一致，验证必失败。要改就重新提交新交付。
+  emit `delivery.submitted`。**v1.11 起同时自动释放你的 claim（handoff）**：任务进入无人持有的
+  review，验收者/其他客户端可以立即 `verify`，不再等你 30 分钟的租约；你的容量槽同时释放。
+- 提交后立刻去领下一个任务（见 [task-market.md](task-market.md)），**不要原地等验收**。
+- 提交后**不要**再改产物；改了 hash 就与交付记录不一致，验证必失败。要改就重新 claim、重新提交新交付。
 
 ### 步骤 3 — 验证者预演（干跑）
 
@@ -127,8 +129,10 @@ python scripts/validate_delivery.py verify --delivery DL-001 --by A-dsh-host02 -
 任务 → `completed`，`result` 填充（`summary/artifacts/evidence/tests/known_limits/follow_ups/
 delivery_id/verified_by/verified_at`），emit `delivery.verified` + `task.completed`。
 
-失败时：exit 2 `ACCEPTANCE_UNMET`，任务 → `in_progress`，emit `delivery.rejected`。失败项必须写清
-是哪一条检查、哪个文件、期望 vs 实际；不要只说"验收不通过"。
+失败时：exit 2 `ACCEPTANCE_UNMET`，任务 → **`ready`（无 holder）**，旧 claim 归档、容量槽释放，
+emit `delivery.rejected` + `task.released`。**v1.11 起被拒交付不保留原认领**：作者若还活跃可立即
+重新 claim 返工，其他人也可以直接认领——不再出现「作者沉默、30 分钟租约卡住其他客户端」。
+失败项必须写清是哪一条检查、哪个文件、期望 vs 实际；不要只说"验收不通过"。
 
 ### 步骤 5 — 显式拒绝（不进入自动 verify 时）
 
@@ -136,7 +140,8 @@ delivery_id/verified_by/verified_at`），emit `delivery.verified` + `task.compl
 python scripts/validate_delivery.py reject --task T-101 --reason "artifact hash mismatch on protocols/task-market.md" --json
 ```
 
-交付 → `rejected`，任务 → `in_progress`，emit `delivery.rejected`。拒绝理由必须可执行（指出要改什么）。
+交付 → `rejected`，任务 → **`ready`（无 holder）**，emit `delivery.rejected`（必要时 `task.released`）。
+拒绝理由必须可执行（指出要改什么）。
 
 ### 步骤 6 — 失败后决策：返工 / 拆分 / 改方案
 

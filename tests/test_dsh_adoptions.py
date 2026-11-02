@@ -142,7 +142,11 @@ class DshAdoptionsTestCase(helpers.SwarmTestCase):
         return body["data"]["delivery"]["delivery_id"]
 
     def rejected_round(self):
-        """One full rejected round: submit, then a verifier rejects it."""
+        """One full rejected round: submit, then a verifier rejects it.
+
+        v1.11 handoff: rejection returns the task to ``ready`` with no holder,
+        so the author must claim it again before the next submission.
+        """
         body = self.assert_ok(self.submit_draft(self.delivery_draft(
             acceptance_passed=False)), "validate_delivery")
         delivery_id = body["data"]["delivery"]["delivery_id"]
@@ -150,6 +154,7 @@ class DshAdoptionsTestCase(helpers.SwarmTestCase):
             self.cli("validate_delivery.py", "verify", "--task", self.task,
                      "--by", OTHER_AGENT, agent=OTHER_AGENT),
             exit_code=2, note="verify must reject acceptance_passed=false")
+        self.claim(self.task)
         return delivery_id
 
     def events_text(self):
@@ -335,15 +340,20 @@ class VerifyRoundBudgetTests(DshAdoptionsTestCase):
                 self.cli("validate_delivery.py", "verify", "--task", self.task,
                          "--by", OTHER_AGENT, agent=OTHER_AGENT),
                 exit_code=2, note="round %d rejects" % expected_round)
+            # v1.11 handoff: rejection leaves the task ready/unclaimed.
+            self.claim(self.task)
         fourth = self.submit_draft(self.delivery_draft(acceptance_passed=False))
         self.assert_failure(fourth, code="VERIFY_ROUNDS_EXHAUSTED", exit_code=5,
                             note="the fourth round must be refused")
-        # escalation path: in_progress -> needs_approval -> ask -> approve
+        # The refused submit left the claim in place. Start the task so it can be
+        # escalated from in_progress -> needs_approval (the gate keeps the claim).
+        self.start(self.task)
         self.assert_ok(
             self.cli("validate_task.py", "transition", "--to", "needs_approval",
                      "--task", self.task,
                      "--reason", "verify rounds exhausted"), "validate_task")
-        # the gate must be claimed before its holder may ask the user
+        # the gate must be claimed before its holder may ask the user (the
+        # transition to needs_approval carries no claim)
         self.claim(self.task)
         self.assert_ok(
             self.cli("approval.py", "ask", "--task", self.task,

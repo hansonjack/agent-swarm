@@ -13,7 +13,7 @@
 |---|---|---|
 | 采纳/改造落地 | 14 项 | 短共享上下文、证据质量门、截止期三档、空闲 nudge、原子独占写、事件限速豁免、稳定 `DEP_CYCLE`、验收条件占位词拒绝、verify 身份注册、doctor 真实校验、v1.2 完成门/结束守卫、v1.3 先入后出、v1.4 审批门单点化、v1.5 任务原子性/拆任务/gate 任务原子归属 |
 | 明确拒绝 | 6 项 | MySQL 事件队列/dispatcher、ACP mid-turn 注入、成员表/operator、secret-service、语义去重、notes 写限流（理由见 §3） |
-| 测试 | **397 个（`Ran 427 tests / OK`）** | 基线 151；v1.1 +66；v1.2 +17；v1.3 +10；v1.4 +21；v1.5 +13；v1.6–v1.10.2 +128（评审修复/监控/goal identity/活动判定） |
+| 测试 | **397 个（`Ran 431 tests / OK`）** | 基线 151；v1.1 +66；v1.2 +17；v1.3 +10；v1.4 +21；v1.5 +13；v1.6–v1.11 +132（评审修复/监控/goal identity/活动判定/交棒） |
 | 代码量 | tracked +1135/−336（v1.1）+ v1.2 增量 | 新增 `scripts/board.py` 1,527 行；v1.2 集中在 swarmlib/discover/claim/validate/swarm + `tests/test_completion.py` |
 
 ## 1. Agensh 机制 → skill 落点
@@ -286,7 +286,7 @@ DSH Web 问「视频已完成并通过独立质检（P0=0）。是否批准用 S
 规范项目。
 
 **验证**：`tests/test_goal_identity.py` 6 项（产品号提取/不同号不合并/泛化不合并/短文本 join
-同一 id/duplicates 分组）；全量 `Ran 427 tests / OK`。
+同一 id/duplicates 分组）；全量 `Ran 431 tests / OK`。
 
 
 ## 12. v1.10.2：Agent 活动判定（真实用户报告）
@@ -302,3 +302,25 @@ DSH Web 问「视频已完成并通过独立质检（P0=0）。是否批准用 S
 事件任务；纯心跳仍为 idle。大屏显示判定依据，CLI agents 增加 `activity_basis` 列。
 
 **验证**：`tests/test_monitor.py` 22 项（新增最近事件/纯心跳/窗口配置 3 项）；全量 427 tests OK。
+
+
+## 13. v1.11：submit 即交棒 / 拒绝回池（真实用户报告）
+
+**现象**：一个 worker 提交 T-006 后进入 review，被拒后保持 claim 30 分钟；其间作者沉默，
+另一个客户端的协调者既不能 verify 也不能 takeover，只能反复轮询等待（用户："做完一个任务就马上
+交接啊，害的另外一个客户端 agents 一直在等"）。
+
+**根因**：旧语义把 claim 当作「从开工到完成」的所有权：submit 只把任务改成 review，claim 仍被
+提交者持有直到 verify 成功/拒绝后才变化；拒绝则回到 `in_progress` 继续由原 holder 独占。
+作者一旦沉默，30 分钟租约就是其他人无法逾越的墙。
+
+**修复**：
+- `submit` 成功 → 任务 `review` + claim 归档 + `claim:null` + 容量槽释放（`claim_released:true`，
+  事件 `task.released` reason=`delivery_submitted_handoff`）；验收者无需 claim 即可 verify。
+- verify 失败 / 显式 `reject` → 任务 `ready` + claim 归档 + `claim:null` + `task.released`
+  （reason=`rejected_handoff`）；作者需重新 claim 才能重交，其他 agent 也可立即接手。
+- `CLAIM_BEARING_STATUSES` 移除 `review`：review 是无人持有的交接态。
+- 契约/模板全面更新；新增 `tests/test_handoff.py` 4 项。
+
+**验证**：`Ran 431 tests / OK`；实时场景：T-006 submit 后 claim 立即消失，验收者可直接 verify；
+拒绝后任务在 ready 池可被任意 agent 秒级 claim。

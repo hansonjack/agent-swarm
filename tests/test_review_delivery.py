@@ -168,33 +168,36 @@ class ReviewDeliveryTestCase(helpers.SwarmTestCase):
     # F3 — claim retirement happens only after the terminal task write
     # ==================================================================================
 
-    def test_verify_retires_claim_only_after_completion(self):
+    def test_submit_hands_off_claim_and_verify_completes_without_it(self):
         task_id, delivery_id = self.submitted_task_in_review()
+        # v1.11 handoff: finishing your part releases the claim immediately so
+        # the verifier (another client) never waits for a dead 30-minute lease.
+        self.assertEqual(helpers.live_claim_files(self.home, self.project), [],
+                         msg="submit must hand the task off, not hold a claim")
+        history = helpers.claim_history_files(self.home, self.project)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(helpers.read_json_file(history[0]).get("status"),
+                         "handoff_to_review")
+        agent = helpers.read_json_file(self.project_dir() / "agents"
+                                       / ("%s.json" % self.AGENT))
+        self.assertEqual(agent.get("current_tasks"), [],
+                         msg="the submitter's capacity slot must be freed")
         body = self.assert_ok(self.verify(task_id=task_id, by=self.OTHER_AGENT),
                               "validate_delivery")
         self.assertEqual(body["data"]["task_status"], "completed")
         self.assertEqual(helpers.live_claim_files(self.home, self.project), [],
                          msg="a completed task must not keep a live claim")
-        history = helpers.claim_history_files(self.home, self.project)
-        self.assertEqual(len(history), 1)
-        self.assertEqual(helpers.read_json_file(history[0]).get("status"),
-                         "completed")
-        agent = helpers.read_json_file(self.project_dir() / "agents"
-                                       / ("%s.json" % self.AGENT))
-        self.assertEqual(agent.get("current_tasks"), [],
-                         msg="the verifier must release the holder's capacity slot")
         self.assertEqual(
             helpers.read_delivery(self.home, self.project, delivery_id).get("status"),
             "verified")
 
-    def test_verify_failure_after_terminal_write_keeps_claim_alive(self):
+    def test_verify_failure_after_terminal_write_leaks_no_claim(self):
         task_id, delivery_id = self.submitted_task_in_review()
-        claim_before = helpers.read_live_claim(self.home, self.project, task_id)
         task_path = self.project_dir() / "board" / "tasks" / ("%s.json" % task_id)
         pdir = self.project_dir()
         # Hold the parent task lock: verify writes the verified delivery and then
         # blocks; removing the task file injects a failure *after* the delivery
-        # write, exactly the window F3 was about.
+        # write. A failed verify must not conjure a claim that nobody holds.
         with self.lib.lock(pdir, "task-%s" % task_id, timeout=30,
                            stale_seconds=120):
             proc, argv = self.popen("validate_delivery.py", "verify", "--task",
@@ -204,17 +207,16 @@ class ReviewDeliveryTestCase(helpers.SwarmTestCase):
         result = self.finish(proc, argv)
         self.assertNotEqual(result.returncode, 0,
                             msg="the injected terminal-write failure must surface")
-        # The claim must still be live (not archived/deleted before the task write)
-        live = helpers.read_live_claim(self.home, self.project, task_id)
-        self.assertEqual(live.get("fencing_token"), claim_before.get("fencing_token"),
-                         msg="F3: a failed terminal write must not consume the claim")
-        self.assertEqual(helpers.claim_history_files(self.home, self.project), [],
-                         msg="F3: the claim must not be archived before the "
-                             "completed task exists")
+        self.assertEqual(helpers.live_claim_files(self.home, self.project), [],
+                         msg="a failed verify must not leak or create a claim")
+        history = helpers.claim_history_files(self.home, self.project)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(helpers.read_json_file(history[0]).get("status"),
+                         "handoff_to_review")
         agent = helpers.read_json_file(self.project_dir() / "agents"
                                        / ("%s.json" % self.AGENT))
-        self.assertIn(task_id, agent.get("current_tasks") or [],
-                      msg="F3: the capacity slot must survive a failed verify")
+        self.assertNotIn(task_id, agent.get("current_tasks") or [],
+                         msg="the capacity slot stays free: work was handed off")
         # The delivery was rolled back so a retry is possible.
         self.assertEqual(
             helpers.read_delivery(self.home, self.project, delivery_id).get("status"),

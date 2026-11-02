@@ -72,6 +72,8 @@ python scripts/publish_event.py emit --project {{PROJECT_ID}} --type task.progre
 # 7) 提交交付（evidence 必须是路径/#L/sha256/exit_code/测试命令，占位词会 EVIDENCE_INVALID）
 python scripts/validate_delivery.py submit --project {{PROJECT_ID}} --task <T> \
   --file <delivery.json> --agent {{AGENT_ID}} --json
+#    v1.11: submit 成功即释放你的 claim（handoff 给验收者）——立刻回第 1 步领下一单，不要等验收；
+#    若交付被拒，任务回 ready（无 holder），需要返工就重新 claim 后再 submit
 # 8) 把任务 id、产物路径+sha256、测试命令/结果、验收证据写进最终报告；然后回到 1)
 ```
 

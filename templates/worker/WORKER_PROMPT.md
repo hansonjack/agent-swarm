@@ -52,6 +52,8 @@ python scripts/validate_delivery.py submit --project {{PROJECT_ID}} --task <T> -
 
 交付的每条 `acceptance[].evidence` 必须是具体锚点（路径/`#L`/sha256/`exit_code`/测试命令）；
 `TBD`、`未验证`、`应该可以` 会被 `EVIDENCE_INVALID` 拒绝。
+**submit 成功即自动释放 claim（v1.11 handoff）**：任务进入 review、验收者可立即复核；你应立刻回任务市场
+领下一单，不要原地等验收。被拒的任务回 `ready` 且无 holder，需要返工就重新 `claim` 后再提交。
 查明"无需处理"（不可复现/与已完成工作重复）时不要硬做也不要空 release，用
 `claim_task.py drop --task <T> --reason "<为什么没人需要做>"` 静默关单（原因会留痕给同伴）。
 同一任务被拒交付 3 轮后再 submit 会 `VERIFY_ROUNDS_EXHAUSTED`：升级给协调者走人工审批，不要继续硬交。

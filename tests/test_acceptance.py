@@ -1186,8 +1186,9 @@ class DeliveryTests(SwarmCLITestCase):
         verify = self.cli("validate_delivery.py", "verify", "--task", self.task, "--by", "A-test-02")
         self.assert_failure(verify, code="ACCEPTANCE_UNMET", exit_codes=(2,),
                             note="CONTRACT §7.7: failed verification -> exit 2 ACCEPTANCE_UNMET")
-        self.assertEqual(self.task_doc(self.task).get("status"), "in_progress",
-                         msg="CONTRACT §7.7: failed verification returns the task to in_progress")
+        self.assertEqual(self.task_doc(self.task).get("status"), "ready",
+                         msg="CONTRACT §7.7: failed verification returns the task "
+                             "to the ready pool (v1.11 handoff)")
         self.assertEqual(helpers.count_events(self.project_dir(), "delivery.rejected"), 1)
 
     def test_completed_without_verified_delivery_is_impossible(self):
@@ -2675,13 +2676,6 @@ class A16Tests(SwarmCLITestCase):
             "known_limits": [],
             "follow_ups": [],
         }
-        draft_path = self.write_json(self.next_draft_path("delivery"), delivery_draft)
-        submit = self.cli("validate_delivery.py", "submit", "--task", task,
-                          "--file", str(draft_path), agent="A-share-a")
-        submit_body = self.assert_ok(submit, "validate_delivery")
-        delivery_id = helpers.find_first_key(submit_body, "delivery_id")
-        self.assertIsNotNone(delivery_id)
-
         body_b = self.enter_ok("--goal-text", self.GOAL, "--capabilities", self.CAPS,
                                agent="A-share-b", client="claude-code")
         self.assertEqual(helpers.find_first_key(body_b, "action"), "joined")
@@ -2697,8 +2691,19 @@ class A16Tests(SwarmCLITestCase):
             holder = (helpers.find_claim_doc(status_body) or {}).get("agent_id")
         self.assertEqual(holder, "A-share-a",
                          msg="CONTRACT §13 A16.2: B reads A's live claim from the shared home")
+
+        draft_path = self.write_json(self.next_draft_path("delivery"), delivery_draft)
+        submit = self.cli("validate_delivery.py", "submit", "--task", task,
+                          "--file", str(draft_path), agent="A-share-a")
+        submit_body = self.assert_ok(submit, "validate_delivery")
+        delivery_id = helpers.find_first_key(submit_body, "delivery_id")
+        self.assertIsNotNone(delivery_id)
         self.assertEqual(helpers.read_delivery(self.home, project_id, delivery_id).get("status"),
                          "submitted")
+        # v1.11 handoff: submit releases A's claim; the delivery is the handoff
+        # artifact B verifies, not a 30-minute dead lease.
+        self.assertEqual(helpers.live_claim_files(self.home, project_id), [],
+                         msg="submit must hand off: no live claim during review")
 
         verify = self.cli("validate_delivery.py", "verify", "--task", task,
                           "--by", "A-share-b", agent="A-share-b")

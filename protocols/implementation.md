@@ -168,6 +168,11 @@ python scripts/validate_delivery.py submit --task T-101 --file /tmp/DL-T-101.jso
 `check` 任何 `checks.*` 为 false 都不算通过（`artifacts_exist`/`hashes_match`/`tests_passed`/
 `acceptance_complete`）。`submit` 要求 `status` 为 `claimed|in_progress` 且 live claim 属于你。
 
+**v1.11 交棒规则（强制）**：`submit` 成功即自动释放 claim（任务进 `review`、无 holder、容量槽释放），
+验收者不必等你的租约。提交后立刻回任务市场领下一单；**不要原地轮询等待验收**。被拒后任务回
+`ready`、无 holder，作者可重新 claim 返工，别人也可直接接手（旧版"被拒后仍占 30 分钟租约"会让
+其他客户端一直等）。
+
 ### 步骤 8 — 幂等与外副作用
 
 1. **写文件幂等**：重试前检查目标文件是否已存在且 hash 与预期一致；一致则跳过写入，仍要补事件。
@@ -182,8 +187,8 @@ python scripts/validate_delivery.py submit --task T-101 --file /tmp/DL-T-101.jso
 ### 步骤 9 — 本轮收尾
 
 1. 产物落 `artifacts/`、测试证据落 `tests/`、交付落 `delivery/`。
-2. 任务状态经 `submit` 进入 `review`（不得手改为 `completed`，见
-   [verification.md](verification.md)）。
+2. 任务状态经 `submit` 进入 `review`（**claim 已自动释放**，见步骤 7；不得手改为 `completed`，
+   见 [verification.md](verification.md)）。
 3. `task.progress` 收尾事件写明剩余工作与风险。
 4. 交付被 `verify` 置为 `verified` 后，按 [openviking-swarm.md](openviking-swarm.md) 步骤 4 写
    `experience/<task_id>-<slug>.md` 并更新 `research-index.md`——只写已验证的做法与证据路径，

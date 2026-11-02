@@ -223,9 +223,9 @@ python scripts/publish_event.py tail --project P-swarm-3f9a2c --limit 20 --json
 | 子命令 | 关键参数 | 作用 |
 |---|---|---|
 | `check` | `--file` | 静态检查（schema、hash、验收覆盖），不写盘 |
-| `submit` | `--task`，`--file` | 写 `delivery/DL-###.json`，任务 → `review`，`delivery.submitted`；返回 `verify_round`（第几轮）；v1.10 起被拒交付达 `defaults.max_verify_rounds`（默认 3）轮后再交 → `VERIFY_ROUNDS_EXHAUSTED`(5)（升级人工或关单）；最后一轮同时发 `budget.warning`；写前意向日志（`.pending`，崩溃可 `swarm.py recover`） |
-| `verify` | `--delivery`/`--task`，`--by`，`--allow-self-verify`，`--dry-run` | 重算 hash+测试+验收；通过则任务 `completed` |
-| `reject` | `--task`，`--reason` | 交付 `rejected`，任务回 `in_progress` |
+| `submit` | `--task`，`--file` | 写 `delivery/DL-###.json`，任务 → `review`，**v1.11 自动释放 claim（handoff，`claim_released:true`，容量槽释放）**，`delivery.submitted`；返回 `verify_round`（第几轮）；v1.10 起被拒交付达 `defaults.max_verify_rounds`（默认 3）轮后再交 → `VERIFY_ROUNDS_EXHAUSTED`(5)（升级人工或关单）；最后一轮同时发 `budget.warning`；写前意向日志（`.pending`，崩溃可 `swarm.py recover`） |
+| `verify` | `--delivery`/`--task`，`--by`，`--allow-self-verify`，`--dry-run` | 重算 hash+测试+验收；通过则任务 `completed`；失败 → 任务回 `ready`（无 holder，claim 归档 + `task.released`），验收者无需持有 claim |
+| `reject` | `--task`，`--reason` | 交付 `rejected`，任务回 `ready`（无 holder；v1.11 handoff） |
 | `show` | `--delivery` | 交付全文 |
 
 ```bash

@@ -208,8 +208,10 @@ class EvidenceGateTests(helpers.SwarmTestCase):
                                    exit_codes=(helpers.EXIT_USAGE,))
         self.assertIn("evidence", json.dumps(body, ensure_ascii=False).lower())
         task = helpers.read_task(self.home, self.project, self.task)
-        self.assertEqual(task.get("status"), "in_progress",
-                         msg="failed verification must not complete the task")
+        self.assertEqual(task.get("status"), "ready",
+                         msg="failed verification returns the task to the ready "
+                             "pool with no holder (v1.11 handoff)")
+        self.assertIsNone(task.get("claim"))
 
     # -- boundary: only the real placeholder word is rejected --------------------------
 
