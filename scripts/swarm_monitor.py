@@ -36,7 +36,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 import swarmlib as lib  # noqa: E402
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_DB = "monitor/swarm.db"
 STALE_DEFAULT = 900
 DEFAULT_WINDOW = 3600
@@ -102,16 +102,17 @@ CREATE INDEX IF NOT EXISTS ix_events_agent_ts ON events(agent_id, ts_epoch);
 CREATE INDEX IF NOT EXISTS ix_events_task_ts ON events(task_id, ts_epoch);
 CREATE INDEX IF NOT EXISTS ix_events_type_ts ON events(type, ts_epoch);
 CREATE TABLE IF NOT EXISTS deliveries(
-  project_id TEXT, delivery_id TEXT PRIMARY KEY, task_id TEXT, agent_id TEXT,
+  project_id TEXT, delivery_id TEXT, task_id TEXT, agent_id TEXT,
   status TEXT, submitted_at TEXT, submitted_epoch INTEGER, verified_at TEXT,
   verified_epoch INTEGER, verified_by TEXT, checks_json TEXT, tests_json TEXT,
-  artifacts_json TEXT, raw_json TEXT);
+  artifacts_json TEXT, raw_json TEXT,
+  PRIMARY KEY(project_id, delivery_id));
 CREATE TABLE IF NOT EXISTS approvals(
-  project_id TEXT, approval_id TEXT PRIMARY KEY, tasks_json TEXT,
+  project_id TEXT, approval_id TEXT, tasks_json TEXT,
   requester_agent TEXT, client TEXT, asked_at TEXT, asked_epoch INTEGER,
   expires_at TEXT, expires_epoch INTEGER, status TEXT, decision TEXT,
   answered_by TEXT, answered_at TEXT, answered_epoch INTEGER, note TEXT,
-  raw_json TEXT);
+  raw_json TEXT, PRIMARY KEY(project_id, approval_id));
 CREATE TABLE IF NOT EXISTS notes(
   project_id TEXT, note_id TEXT, type TEXT, agent_id TEXT, client TEXT,
   ts TEXT, ts_epoch INTEGER, content TEXT, raw_json TEXT,
