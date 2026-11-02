@@ -99,6 +99,26 @@ v1.9 完成两份评审的剩余 P2/P3（共 391 个测试）：
 - 监控：sync prune 删除实体、HTTP TTL 缓存/verify 快照、空数据评估 na、非 loopback 无 token 拒绝、
   limit 校验、`bench` 10 万事件基线；性能冷路径未达标已如实记录。
 
+v1.10 吸收 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT，研究原型）
+的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 418 个测试）：
+
+- **dropped 报告语义**：持单者发现「无需处理」（不可复现/与已完成工作重复/已被替代）时
+  `claim_task.py drop --task T --reason`：claim 归档、任务置 `dropped`、原因写进 notes 与
+  `task.dropped` 事件；不产出交付、不打扰用户。有异议的同伴用
+  `validate_task.py transition --to ready` 重开。
+- **审批问题纪律**：`approval.py ask --summary` 必须是**单一可回答问题**且 ≤100 词
+  （CJK 逐字计数）：陈述句、多问连发、超长汇报一律 `APPROVAL_SUMMARY_INVALID`（退出 2）。
+- **验收轮次预算**：每个任务默认最多 3 轮被拒交付（`defaults.max_verify_rounds`，1–10 可配）；
+  最后一轮提交时广播 `budget.warning`，超限后再提交 → `VERIFY_ROUNDS_EXHAUSTED`（退出 5），
+  只能升级人工（`transition --to needs_approval` + `approval.py ask`）或关单——终结 submit/verify
+  ping-pong。
+- **写前意向日志**：`split` 与交付 `submit` 这类跨文件多步写在动手前先把意图落进
+  `<project>/.pending/`；进程崩溃后 `swarm.py status` 列出 `stale_intents`，
+  `swarm.py recover` 按任务终态判定「补清理」或「回滚孤儿文件」——对等蜂群没有中央
+  看门狗，恢复纪律由协议自带。
+- 新增 `tests/test_docs.py`：文档里出现的每个脚本/子命令/旗标对照 argparse 实测
+  （运行时内省），README 的测试/Schema/模块计数对照现实——文档漂移从此进不了主干。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）
@@ -278,7 +298,7 @@ python scripts/swarm.py duplicates --json
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
 python scripts/swarm.py doctor                       # 全绿（12 schemas / 10 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 391 个契约测试（含监控/归属/评估/评审回归）
+python -m unittest discover -s tests -v              # 418 个契约测试（含监控/归属/评估/评审回归/dsh 吸收）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -313,7 +333,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 12 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告**、监控用法、共享 OV 配置 |
-| `tests/` | 391 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归） |
+| `tests/` | 418 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装

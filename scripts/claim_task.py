@@ -549,6 +549,70 @@ def cmd_release(args, ctx):
     return lib.Result("claim_task.release", project["project_id"], data, lines)
 
 
+def cmd_drop(args, ctx):
+    """v1.10 ``dropped`` report semantics (borrowed from dsh-superagent).
+
+    The holder investigated and there is nothing for anyone to do: the request
+    does not reproduce, it duplicates finished work, or the board already
+    covers it. dsh-superagent ends such a ticket *silently* — no delivery, no
+    user message — and lets a person's later message reopen it. The swarm
+    equivalent: the claim retires, the task ends as ``dropped`` with the
+    reason recorded in ``notes`` and a ``task.dropped`` event, and any peer
+    who disagrees reopens it with ``validate_task.py transition --to ready``.
+    Holder-only and fencing-checked, exactly like release: an agent that did
+    not hold the task must not decide that its work is unnecessary.
+    """
+    agent = ctx.require_agent()
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    config = ctx.config
+    lib.ensure_project_writable(project, pdir, "drop")
+    task_id = args.task
+    reason = (args.reason or "").strip()
+    if not reason:
+        raise lib.SwarmError("USAGE", "--reason is required", lib.EXIT_USAGE)
+    token = _fencing_token(args)
+    with lib.lock(pdir, "task-{}".format(task_id),
+                  timeout=lib.lock_timeout_of(config),
+                  stale_seconds=lib.stale_lock_of(config)):
+        claim = _require_live_claim(pdir, task_id, agent, token)
+        current = lib.read_task(pdir, task_id)
+        if current.get("status") not in ("claimed", "in_progress"):
+            raise lib.SwarmError(
+                "ILLEGAL_TRANSITION",
+                "cannot drop %s while it is %r (drop reports that there is "
+                "nothing to do; use release for anything else)"
+                % (task_id, current.get("status")),
+                lib.EXIT_USAGE,
+                {"task_id": task_id, "status": current.get("status")})
+        claim = copy.deepcopy(claim)
+        claim["release_reason"] = "dropped: %s" % reason
+        lib.archive_claim(pdir, claim, "released")
+        lib.claim_path(pdir, task_id).unlink()
+        merged = copy.deepcopy(current)
+        merged["status"] = "dropped"
+        merged["claim"] = None
+        note = "dropped by %s: %s" % (agent, reason)
+        merged["notes"] = (("%s\n%s" % (merged.get("notes") or "", note)).strip())
+        lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
+                                 current.get("version"))
+    lib.update_agent_tasks(pdir, agent, remove=task_id)
+    lib.emit_event(pdir, project["project_id"], agent, ctx.client,
+                   ctx.session_id, "task.dropped",
+                   "dropped %s: %s" % (task_id, reason),
+                   task_id=task_id,
+                   details={"reason": reason,
+                            "fencing_token": claim["fencing_token"],
+                            "reopen": "validate_task.py transition --task %s "
+                                      "--to ready --reason <why>" % task_id},
+                   config=config)
+    data = {"task_id": task_id, "from": current.get("status"), "to": "dropped",
+            "reason": reason}
+    lines = ["dropped %s (nothing to do; reopen with transition --to ready)"
+             % task_id]
+    return lib.Result("claim_task.drop", project["project_id"], data, lines)
+
+
 def cmd_start(args, ctx):
     """Amendment A2: holder-only claimed -> in_progress."""
     agent = ctx.require_agent()
@@ -769,6 +833,17 @@ def add_subcommands(subparsers, top):
     release.add_argument("--reason", required=True)
     release.add_argument("--fencing-token", dest="fencing_token")
     release.set_defaults(handler=cmd_release)
+
+    drop = lib.add_subcommand(subparsers, "drop",
+                              "claimed/in_progress -> dropped: nothing to do "
+                              "(holder only; reopen with validate_task.py "
+                              "transition --to ready)")
+    drop.add_argument("--task", required=True)
+    drop.add_argument("--reason", required=True,
+                      help="why the work needs doing by nobody (duplicated, "
+                           "not reproducible, superseded on the board, ...)")
+    drop.add_argument("--fencing-token", dest="fencing_token")
+    drop.set_defaults(handler=cmd_drop)
 
     start = lib.add_subcommand(subparsers, "start",
                                "claimed -> in_progress (holder only)")

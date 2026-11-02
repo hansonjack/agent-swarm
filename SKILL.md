@@ -115,6 +115,8 @@ python scripts/publish_event.py emit --project <P> --type task.progress --task <
 # ⑥ 交付 → 另一个 Agent 验收
 python scripts/validate_delivery.py submit --project <P> --task <T> --file delivery.json --agent <A> --json
 python scripts/validate_delivery.py verify --project <P> --task <T> --by <另一个 agent> --json
+# ⑥' 查明"无需处理"（不可复现/与已完成工作重复）→ 静默关单，原因留痕（v1.10）
+python scripts/claim_task.py drop --project <P> --task <T> --agent <A> --reason "与 T-003 的产物重复" --json
 # ⑦ 回到 ①；会话结束前 handoff + release
 python scripts/publish_event.py handoff --project <P> --file handoff.json --agent <A> --json
 python scripts/claim_task.py release --project <P> --task <T> --agent <A> --reason "会话即将结束" --json
@@ -123,7 +125,8 @@ python scripts/claim_task.py release --project <P> --task <T> --agent <A> --reas
 规则：每完成一个任务就交付→验收→重新 `enter --follow ... --claim`（不自己拼状态）；没活时先执行
 nudge 再 follow；验收尽量由**另一个 Agent** 做（唯一在线且非高风险才 `--allow-self-verify`，
 `--by` 必须是已注册 Agent）；租约内必须 `renew`；结束前 handoff+release；经验写共享 OpenViking；
-进入 `delivery`/`final` 阶段按 §6 降级。
+进入 `delivery`/`final` 阶段按 §6 降级；验收被拒默认每任务最多 3 轮
+（`defaults.max_verify_rounds`），超限只能升级人工或关单（§0.7）。
 
 **结束会话前必须过 §0.4 的硬门。** 只把自己领的任务做完 ≠ 项目完成：项目完成是共享判定，
 由协调者/owner 过 §9 的完成门后才能置 `completed`；其他客户端看到完成状态才退出。
@@ -188,7 +191,10 @@ python scripts/approval.py answer --project <P> --task T-007 --decision approve 
 拒绝，别人持有会被 `CLAIM_TAKEN` 拒绝）；③ 先 `ask` 再问，`APPROVAL_PENDING` 就等待，不重复提问；
 ④ 用户答复只由 claim holder 落盘，用户在别的客户端答复用 `--relay` 如实记录，不许替用户猜；
 ⑤ 批准只把任务推进到 `ready`，不替代实现/验证；⑥ 用户不答/要改方向用 `approval.py cancel`
-释放单点。详见 `protocols/approval.md`。
+释放单点；⑦ **问题纪律（v1.10）**：`--summary` 必须是单一可回答问题（以 `？/?` 结尾或
+是否/能否句式）且 ≤100 词（CJK 逐字计）——陈述句、多问连发、超长汇报一律
+`APPROVAL_SUMMARY_INVALID`（退出 2），问题要能到达人，而不是淹死在报告里。
+详见 `protocols/approval.md`。
 
 ### 0.6 任务原子性与拆分（v1.5）
 
@@ -208,6 +214,22 @@ python scripts/validate_task.py split --project <P> --task T-010 --file children
   人工审核/发布这类 gate 任务也必须先 claim，由 claim 者独占处理。
 - `claim_task.py start` 发现非原子任务会返回 `TASK_NOT_ATOMIC`：先 `split`，不要硬做。
 - 不要把"自己全做完"当默认：多步骤就拆，让蜂群并行。详见 `protocols/atomicity.md`。
+
+### 0.7 无需处理、验收轮次与崩溃恢复（v1.10）
+
+- **dropped（无需处理）**：领到任务后查明"没活可干"——请求不可复现、与已完成工作重复、
+  看板已覆盖——用 `claim_task.py drop --task <T> --reason "<为什么没人需要做>"` 静默关单
+  （claim 归档、任务置 `dropped`、原因进 notes 与 `task.dropped` 事件；不产交付、不打扰用户）。
+  同伴有异议时 `validate_task.py transition --task <T> --to ready --reason "<为什么重开>"` 重开。
+  **只有持单者能 drop**；release 是"我做不了/要让位"，drop 是"这事不需要做"——不要混用。
+- **验收轮次预算**：同一任务被拒交付达到 `defaults.max_verify_rounds`（默认 3）轮后，
+  再 submit 返回 `VERIFY_ROUNDS_EXHAUSTED`（退出 5）——不再无限返工，改为升级人工：
+  `transition --to needs_approval` + `approval.py ask`，或 drop/cancel 关单。最后一轮提交时
+  会有 `budget.warning` 事件提醒全群。
+- **崩溃恢复**：`split`/交付 `submit` 这类多步写会先落 `<project>/.pending/` 意向日志；
+  进程若中途崩溃，`swarm.py status` 会列出 `stale_intents`，任何 Agent 可跑
+  `swarm.py recover --project <P>`：任务已到预期终态 → 只清日志；否则回滚该命令留下的
+  孤儿文件。对等蜂群没有中央看门狗——见到 stale_intents 就顺手 recover。
 
 ## 1. 为什么"同样的输入"能自动汇合
 
@@ -382,8 +404,10 @@ discovery 70% / design 50% / implementation 25% / integration 15%。细节以协
 | `APPROVAL_NOT_OWNER` | 你不是提问者：让 requester 落盘，或用 `--relay` 如实声明用户在别的客户端答复 |
 | `APPROVAL_NOT_PENDING` / `APPROVAL_NOT_FOUND` | 任务不在可审批状态/没有审批记录：不要为它提问，先 `ask` 或检查任务 |
 | `APPROVAL_EXPIRED` | 提问已过 TTL：重新 `ask` 后再请用户确认 |
+| `APPROVAL_SUMMARY_INVALID` | 提问不是单一问题/超过 100 词：改写成一句可回答的问题（v1.10 §0.5⑦） |
 | `NON_ATOMIC_TASK` / `TASK_NOT_ATOMIC` | 任务太大/多步骤/不够独立：用 `validate_task.py split` 拆成子任务；不要硬做 |
 | `CLAIM_REQUIRED` / `CLAIM_TAKEN`（审批） | 审批任务还没有 owner / 已被别人 claim：先 claim 或等待，不要没认领就问用户 |
+| `VERIFY_ROUNDS_EXHAUSTED` | 该任务的验收轮次用完（默认 3 轮被拒）：升级人工（`transition --to needs_approval` + `ask`）或 drop/cancel；不要再交第 4 次（v1.10 §0.7） |
 | `LOCK_TIMEOUT` | 退避重试一次；持续失败报告阻塞 |
 
 ## 9. 安全、预算与完成判定

@@ -127,6 +127,12 @@
               "description": "Agent-load penalty weight. Default 0.05."
             }
           }
+        },
+        "max_verify_rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "description": "v1.10: rejected-delivery rounds per task before submit is refused and the task must be escalated (needs_approval)."
         }
       }
     },

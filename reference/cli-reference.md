@@ -156,7 +156,9 @@ python scripts/validate_task.py lint --project P-swarm-3f9a2c --json
 `strict` 报 `DUPLICATE_TASK`（退出 3），`warn` 落 `dedup` 字段并警告，`off` 跳过。
 
 预算：`max_open_tasks` / `max_total_tasks` / `max_task_depth` 超限 → `BUDGET_EXCEEDED`（退出 5，
-`--force` 可覆盖）；`max_tasks_per_agent_session` 只警告。
+`--force` 可覆盖）；`max_tasks_per_agent_session` 只警告。v1.10：`defaults.max_verify_rounds`
+（整数 1–10，默认 3）限制每任务被拒交付轮数，超限 → `VERIFY_ROUNDS_EXHAUSTED`（退出 5，
+无覆盖旗标——只能升级人工或关单）。
 
 v1.2：项目 `completed` 后 `create/update/transition` 返回 `PROJECT_COMPLETED`（退出 4）；
 `list/show` 仍可读。
@@ -169,6 +171,7 @@ v1.2：项目 `completed` 后 `create/update/transition` 返回 `PROJECT_COMPLET
 | `renew` | `--task`，`--lease` | 续租（需 fencing 匹配），更新 `last_seen` |
 | `start` | `--task`，`--reason` | 持有者把任务从 `claimed` 推到 `in_progress`，发 `task.updated` |
 | `release` | `--task`，`--reason` | 释放，任务回到 `ready`，写 `task.released` |
+| `drop` | `--task`，`--reason`，`--fencing-token` | v1.10：持单者报告"无需处理"（不可复现/重复/已被替代）→ claim 归档、任务置终态 `dropped`、原因进 notes，写 `task.dropped`；同伴可 `transition --to ready` 重开 |
 | `status` | `--task` | 活认领、是否过期、持有人 |
 | `available` | `--limit` | 依赖满足、未认领、非我的任务 + 评分 |
 | `takeover` | `--task`，`--reason` | 显式接管过期租约（等同 `claim --takeover`） |
@@ -220,7 +223,7 @@ python scripts/publish_event.py tail --project P-swarm-3f9a2c --limit 20 --json
 | 子命令 | 关键参数 | 作用 |
 |---|---|---|
 | `check` | `--file` | 静态检查（schema、hash、验收覆盖），不写盘 |
-| `submit` | `--task`，`--file` | 写 `delivery/DL-###.json`，任务 → `review`，`delivery.submitted` |
+| `submit` | `--task`，`--file` | 写 `delivery/DL-###.json`，任务 → `review`，`delivery.submitted`；返回 `verify_round`（第几轮）；v1.10 起被拒交付达 `defaults.max_verify_rounds`（默认 3）轮后再交 → `VERIFY_ROUNDS_EXHAUSTED`(5)（升级人工或关单）；最后一轮同时发 `budget.warning`；写前意向日志（`.pending`，崩溃可 `swarm.py recover`） |
 | `verify` | `--delivery`/`--task`，`--by`，`--allow-self-verify`，`--dry-run` | 重算 hash+测试+验收；通过则任务 `completed` |
 | `reject` | `--task`，`--reason` | 交付 `rejected`，任务回 `in_progress` |
 | `show` | `--delivery` | 交付全文 |
@@ -277,9 +280,10 @@ python scripts/score_tasks.py pheromone add --project P-swarm-3f9a2c --kind succ
 | `duplicates` | `[--threshold 0.9]`：检测重复项目组并给 `suggested_canonical`，只读 |
 | `doctor` | Python 版本、home、可写性、schema（12 份）、模板、脚本导入自检（失败退出 2） |
 | `agents` | `--project P`：列 Agent（role/parent_agent/stale/current_tasks）与每客户端容量（capacity/active/slots_free），只读 |
-| `status` | 任务状态统计、过期租约、阻塞、活认领、最近事件，以及 `deadline`（§6 三档）；v1.2 起每项目增加 `completion{ready,blockers,categories,counts}`、`stalled`、`orphaned_claims`，顶层增加 `stalled_projects`、`completion_ready_projects`；v1.3 起每项目增加 `first_entrant`；v1.4 起每项目增加 `pending_approvals` 摘要 |
+| `status` | 任务状态统计、过期租约、阻塞、活认领、最近事件，以及 `deadline`（§6 三档）；v1.2 起每项目增加 `completion{ready,blockers,categories,counts}`、`stalled`、`orphaned_claims`，顶层增加 `stalled_projects`、`completion_ready_projects`；v1.3 起每项目增加 `first_entrant`；v1.4 起每项目增加 `pending_approvals` 摘要；v1.10 起每项目增加 `stale_intents`（崩溃的多步命令），顶层增加 `projects_with_stale_intents` |
 | `deadline` | `--project P`（只读）或 `--set ISO8601-UTC` / `--clear`：读写 `PROJECT.json.policy.deadline_at`（CAS + `project.updated` 事件），返回 `deadline_state`。阈值：`final` 剩余 ≤300s、`delivery` 剩余 ≤2700s（长任务）；总时长 ≤2700s 的短任务 final/delivery 同为 300s，实际只有 normal→final |
 | `session-guard` | `--project P --agent A [--assert] [--force]`：会话结束硬门。返回 `may_end`（仅项目 completed/archived 为 true）、`first_entrant`、`is_first_entrant`、`active_peers`、`pending_approvals`、`my_live_claims`、`open_tasks`、`ready_tasks`、`pending_verification`、`takeover_ready`、`orphaned_claims`、`completion`、`next_actions`、`notice`；v1.3 先入后出：owner 在还有 `active_peers` 时 `may_end` 为 false，`--force` 仅解除该等待（不写盘，notice 记录强制）；`--assert` 且 may_end=false → 退出 5 `SESSION_NOT_SAFE`；v1.4 起 `next_actions` 会提示「已有待答审批（由 X 提问），不要重复问用户」 |
+| `recover` | v1.10：解析 `<project>/.pending/` 写前意向日志——任务已达预期终态 → 只清日志；否则回滚该命令的孤儿文件并上报。任何 Agent 可跑；`status` 的 `stale_intents` 指向它 |
 | `next` | 按 agent 选择最高分可认领任务（仅建议，不认领） |
 | `version` | skill 版本 |
 
@@ -292,6 +296,7 @@ python scripts/swarm.py session-guard --project P-swarm-3f9a2c --agent A-dsh-hos
 python scripts/swarm.py deadline --project P-swarm-3f9a2c --set 2026-11-01T08:00:00Z \
   --agent A-dsh-host01 --json
 python scripts/swarm.py next --project P-swarm-3f9a2c --agent A-dsh-host01 --json
+python scripts/swarm.py recover --project P-swarm-3f9a2c --json
 ```
 
 ## 9. `approval.py`（人工审批门，v1.4 新增）

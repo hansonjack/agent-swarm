@@ -175,6 +175,22 @@ python scripts/publish_event.py handoff --file /tmp/H-T-101.json --json
 4. 副作用是否可逆？不可逆（付款、删除、发布）且无确认记录时，先 `task.blocked` 请求审批/确认。
 5. `policy.high_impact_actions` 命中时：必须 `risk_level: "high"` + 已审批 + 非旧 fencing 持有者。
 
+### 8.1 写前意向日志（v1.10：多步命令的崩溃恢复）
+
+跨文件多步写（`validate_task.py split` 的"发子任务 → 改父任务 → 放 claim"；交付 submit 的
+"分配 DL → 任务转 review"）无法做成单文件原子。异常路径由命令自己回滚；**崩溃路径**由意向日志兜底：
+命令动手前把 `{command, agent_id, task_id, files, expect_status}` 写进 `<project>/.pending/<key>.json`
+（O_EXCL），完成写之后才删除。进程死在中间时该文件留存：
+
+- `swarm.py status` 列出 `stale_intents`（哪个命令、哪个任务、何时）；
+- 任何 Agent 跑 `swarm.py recover --project <P>`：任务已到 `expect_status` → 只清日志（命令其实成功了）；
+  否则删除 `files` 里列出的孤儿文件（已核查未被引用/不是任务文档本身）并上报；
+- `.pending` 是内部控制状态（同 `board/plan.lease.json`），不进 lint、不发事件。
+
+对等蜂群没有中央看门狗：**看到 `stale_intents` 就顺手 recover**，不要等出问题。
+来源：dsh-superagent 的 stored-work/effects 模式（先落盘意图、提交后执行、失败退避重试），见
+[../reference/dsh-superagent-mapping.md](../reference/dsh-superagent-mapping.md)。
+
 ## 9. 失败后处理路径
 
 ### 9.1 有界重试

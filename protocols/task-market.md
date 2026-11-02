@@ -79,7 +79,8 @@ python scripts/score_tasks.py recommend --limit 5 --json
 1. **状态**：`status` 不是 `ready`（`proposed`/`needs_approval` 需先推进，见
    [goal-decomposition.md](goal-decomposition.md) 步骤 6）。
 2. **依赖**：任一依赖不是 `completed`；依赖处于 `cancelled|superseded` → `DEP_FAILED`，缺失 →
-   `DEP_UNSATISFIED`。
+   `DEP_UNSATISFIED`；依赖 `dropped`（v1.10，无需处理）→ `DEP_UNSATISFIED`：先与 drop 者
+   对齐（读 notes 里的原因），确需该依赖就 `transition --to ready` 重开它，不要绕开。
 3. **已认领**：`board/claims/<task_id>.json` 存在且 `lease_until > now`。
 4. **权限**：`PROJECT.json:policy.allowed_clients` 非空且不含自身 `client`。
 5. **能力**：`required_capabilities` 与自身能力交集为空时不认领（探索例外见第 7 步，但仍需有能力

@@ -52,6 +52,9 @@ python scripts/validate_delivery.py submit --project {{PROJECT_ID}} --task <T> -
 
 交付的每条 `acceptance[].evidence` 必须是具体锚点（路径/`#L`/sha256/`exit_code`/测试命令）；
 `TBD`、`未验证`、`应该可以` 会被 `EVIDENCE_INVALID` 拒绝。
+查明"无需处理"（不可复现/与已完成工作重复）时不要硬做也不要空 release，用
+`claim_task.py drop --task <T> --reason "<为什么没人需要做>"` 静默关单（原因会留痕给同伴）。
+同一任务被拒交付 3 轮后再 submit 会 `VERIFY_ROUNDS_EXHAUSTED`：升级给协调者走人工审批，不要继续硬交。
 
 3. 回到第 1 步领下一个任务，直到达到上限或满足停止条件。
 

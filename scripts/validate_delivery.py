@@ -499,15 +499,57 @@ def cmd_submit(args, ctx):
             lib.EXIT_USAGE,
             {"task_id": task_id, "evidence_errors": evidence})
 
+    # v1.10 verify-round budget (borrowed from dsh-superagent's automated
+    # review-round ceiling): submit/verify ping-pong has no built-in
+    # terminator — the submitter keeps re-submitting and verifiers keep
+    # rejecting, burning the whole swarm on one task. Each rejected delivery
+    # is one round; once ``max_verify_rounds`` rounds are rejected, another
+    # submission is refused and the task must be escalated to a human decision
+    # or closed. No silent bypass: the config key is the only knob.
+    max_rounds = int(lib.config_get(config, "defaults.max_verify_rounds", 3) or 3)
+    prior_deliveries = [doc for doc in lib.all_deliveries(pdir)
+                        if doc.get("task_id") == task_id]
+    rejected_rounds = [doc for doc in prior_deliveries
+                       if doc.get("status") == "rejected"]
+    verify_round = len(prior_deliveries) + 1
+    if len(rejected_rounds) >= max_rounds:
+        raise lib.SwarmError(
+            "VERIFY_ROUNDS_EXHAUSTED",
+            "%s already burned %d rejected delivery rounds "
+            "(max_verify_rounds=%d); escalate to the user: validate_task.py "
+            "transition --task %s --to needs_approval --reason \"verify rounds "
+            "exhausted\", then approval.py ask — or close it (claim_task.py "
+            "drop / transition --to cancelled)"
+            % (task_id, len(rejected_rounds), max_rounds, task_id),
+            lib.EXIT_POLICY,
+            {"task_id": task_id,
+             "rejected_rounds": len(rejected_rounds),
+             "max_verify_rounds": max_rounds,
+             "next": ["transition --to needs_approval", "approval.py ask",
+                      "claim_task.py drop", "transition --to cancelled"]})
+    last_allowed_round = (len(rejected_rounds) == max_rounds - 1)
+
     def build(delivery_id):
         generated = copy.deepcopy(delivery)
         generated["delivery_id"] = delivery_id
         return generated
 
+    # v1.10 write-ahead intent journal: covers the crash window between the
+    # delivery allocation and the task CAS to ``review``. The exception
+    # rollback below only runs when this process is alive to see the failure.
+    intent_key = lib.new_intent_key("submit-%s" % task_id)
+    lib.begin_intent(pdir, intent_key, {
+        "command": "validate_delivery.submit",
+        "agent_id": agent,
+        "task_id": task_id,
+        "files": [],
+        "expect_status": "review"})
     with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
                   stale_seconds=lib.stale_lock_of(config)):
         _ensure_project_writable_locked(pdir, "delivery submit")
         written = lib.allocate_numbered(pdir, "delivery", build)
+        lib.update_intent(pdir, intent_key, {
+            "files": ["delivery/%s.json" % written["delivery_id"]]})
     try:
         with lib.lock(pdir, "task-{}".format(task_id),
                       timeout=lib.lock_timeout_of(config),
@@ -528,17 +570,37 @@ def cmd_submit(args, ctx):
         # F1-D: rollback must not delete a delivery another verifier already
         # verified (and that the completed task now references).
         _discard_unreferenced_delivery(pdir, task_id, written)
+        lib.finish_intent(pdir, intent_key)
         raise
+    lib.finish_intent(pdir, intent_key)
     lib.update_agent_tasks(pdir, agent)
     lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
                    "delivery.submitted",
                    "submitted %s for %s" % (written["delivery_id"], task_id),
                    task_id=task_id,
                    details={"delivery_id": written["delivery_id"],
-                            "checks": checks},
+                            "checks": checks,
+                            "verify_round": verify_round},
                    config=config)
+    if last_allowed_round:
+        # v1.10: this submission is the final allowed round; a rejection here
+        # locks the task behind VERIFY_ROUNDS_EXHAUSTED. Make that visible to
+        # the whole swarm now, while there is still a round left to spend.
+        lib.emit_event(pdir, project["project_id"], agent, ctx.client,
+                       ctx.session_id, "budget.warning",
+                       "%s is on its last verify round (%d/%d); one more "
+                       "rejection escalates to the user"
+                       % (task_id, max_rounds, max_rounds),
+                       task_id=task_id,
+                       details={"kind": "verify_rounds",
+                                "round": max_rounds,
+                                "max_verify_rounds": max_rounds},
+                       config=config)
     data = {"delivery": written, "checks": checks,
-            "problems": problems, "task_status": "review"}
+            "problems": problems, "task_status": "review",
+            "verify_round": verify_round,
+            "rejected_rounds": len(rejected_rounds),
+            "max_verify_rounds": max_rounds}
     lines = ["submitted %s for %s (checks: %s)"
              % (written["delivery_id"], task_id,
                 ", ".join("%s=%s" % (key, checks[key]) for key in CHECK_KEYS))]

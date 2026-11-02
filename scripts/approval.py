@@ -80,7 +80,19 @@ def _default_summary(pdir, task_ids):
             continue
         title = task.get("title") or task_id
         parts.append("%s %s" % (task_id, title))
-    summary = "需要用户批准：%s。批准后这些任务会推进到 ready 并按任务市场执行；拒绝会把它们置为 cancelled。" % "；".join(parts)
+    # v1.10 question discipline (borrowed from dsh-superagent's "one concrete
+    # question at a time" + reply word ceiling): the default question must
+    # itself stay one answerable line. Degrade to ids only, then cap the id
+    # list, before ever exceeding the word budget.
+    tail = "。批准后这些任务会推进到 ready；拒绝会置为 cancelled。是否批准？"
+    summary = "需要用户批准：%s%s" % ("；".join(parts), tail)
+    if lib.word_count(summary) > lib.APPROVAL_MAX_WORDS:
+        summary = "需要用户批准：%s%s" % ("、".join(task_ids), tail)
+    if lib.word_count(summary) > lib.APPROVAL_MAX_WORDS:
+        shown = "、".join(task_ids[:10])
+        extra = len(task_ids) - 10
+        summary = "需要用户批准：%s%s%s" % (
+            shown, "（等 %d 个）" % extra if extra > 0 else "", tail)
     return summary[:2000]
 
 
@@ -214,6 +226,19 @@ def cmd_ask(args, ctx):
     summary = (getattr(args, "summary", None) or "").strip()
     if not summary:
         summary = _default_summary(pdir, task_ids)
+    else:
+        # v1.10: a custom --summary goes to the user as *the* question, so it
+        # must be one answerable question within the word ceiling. Reports and
+        # multi-question bundles are rejected with actionable guidance.
+        problems = lib.approval_summary_problems(summary)
+        if problems:
+            raise lib.SwarmError(
+                "APPROVAL_SUMMARY_INVALID",
+                "approval summary must be one concrete question: %s"
+                % "; ".join(problems),
+                lib.EXIT_USAGE,
+                {"problems": problems,
+                 "max_words": lib.APPROVAL_MAX_WORDS})
     lib.ensure_project_active(project, pdir)
     now = lib.now_utc()
     asked_at = lib.ts_str(now)

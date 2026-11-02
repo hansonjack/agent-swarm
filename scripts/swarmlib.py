@@ -225,7 +225,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.9.0"
+SKILL_VERSION = "1.10.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -260,6 +260,7 @@ PROJECT_PHASES = ["discovery", "design", "implementation", "integration"]
 TASK_STATUSES = [
     "proposed", "ready", "claimed", "in_progress", "review", "completed",
     "blocked", "failed", "cancelled", "superseded", "needs_approval",
+    "dropped",
 ]
 TASK_TYPES = [
     "research", "design", "implementation", "testing", "integration",
@@ -274,6 +275,15 @@ APPROVAL_STATUSES = ["asked", "approved", "rejected", "cancelled", "expired"]
 APPROVAL_DECISIONS = ["approve", "reject"]
 APPROVAL_TERMINAL_STATUSES = {"approved", "rejected", "cancelled", "expired"}
 APPROVAL_DEFAULT_TTL_SECONDS = 1800
+# v1.10 approval question discipline (borrowed from dsh-superagent's
+# "one concrete question at a time" + reply word ceiling): a question shown to
+# the user must be *one* answerable question and stay within APPROVAL_MAX_WORDS
+# words, so it reaches the person instead of drowning inside a report. CJK
+# characters count one word each; ASCII/Latin word tokens count one per token
+# (mirrors dsh-superagent's segmentation rule for mixed text).
+APPROVAL_MAX_WORDS = 100
+APPROVAL_QUESTION_MARKS = ("?", "？")
+APPROVAL_QUESTION_HINTS = ("是否", "吗？", "能否", "能不能", "可否", "要不要", "请确认", "approve?", "yes/no")
 CAPABILITIES = [
     "research", "design", "implementation", "testing", "integration",
     "verification", "documentation", "operations",
@@ -285,7 +295,7 @@ EVENT_TYPES = [
     "task.created", "task.updated", "task.claimed", "task.renewed", "task.released",
     "task.taken_over", "task.progress", "task.blocked", "task.unblocked",
     "task.completed", "task.failed", "task.cancelled", "task.superseded",
-    "task.approved", "task.rejected",
+    "task.approved", "task.rejected", "task.dropped",
     "research.published", "decision.recorded", "handoff.created",
     "delivery.submitted", "delivery.verified", "delivery.rejected",
     "pheromone.adjusted", "budget.warning", "budget.exceeded", "error.reported",
@@ -297,7 +307,7 @@ PHEROMONE_KINDS = [
 EVENT_RATE_EXEMPT = {
     "task.completed", "task.failed", "delivery.verified", "error.reported",
 }
-TERMINAL_TASK_STATUSES = {"completed", "cancelled", "superseded"}
+TERMINAL_TASK_STATUSES = {"completed", "cancelled", "superseded", "dropped"}
 # v1.5 task atomicity bounds: a task must be one claimable/verifiable work package.
 MAX_TASK_ACCEPTANCE_CRITERIA = 6
 MAX_TASK_OUTPUTS = 4
@@ -311,7 +321,7 @@ CLAIMABLE_TASK_STATUSES = {"ready", "needs_approval"}
 CLAIM_BEARING_STATUSES = {"claimed", "in_progress", "review"}
 CLAIM_NULL_STATUSES = {
     "proposed", "ready", "blocked", "failed", "needs_approval", "completed",
-    "cancelled", "superseded",
+    "cancelled", "superseded", "dropped",
 }
 LOCK_TIMEOUT_SECONDS = 30.0
 STALE_LOCK_SECONDS = 120.0
@@ -348,6 +358,7 @@ DEFAULT_CONFIG = {
         "max_agents_per_client": 4,
         "agent_stale_seconds": 900,
         "max_tasks_per_agent_session": 12,
+        "max_verify_rounds": 3,
         "dedup_similarity_threshold": 0.6,
         "goal_similarity_threshold": 0.92,
         "score_weights": {
@@ -2857,6 +2868,63 @@ def is_approval_active(doc, now=None):
             and not approval_is_expired(doc, now))
 
 
+def word_count(text):
+    """dsh-superagent-style mixed-script word count.
+
+    Each CJK character counts as one word; every other run of word characters
+    counts as one token. Punctuation and whitespace do not count. This is the
+    unit behind :data:`APPROVAL_MAX_WORDS`.
+    """
+    words = 0
+    in_token = False
+    for ch in str(text or ""):
+        if ("\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf"
+                or "\u3040" <= ch <= "\u30ff" or "\uac00" <= ch <= "\ud7af"
+                or "\uf900" <= ch <= "\ufaff"):
+            words += 1
+            in_token = False
+        elif ch.isalnum():
+            if not in_token:
+                words += 1
+                in_token = True
+        else:
+            in_token = False
+    return words
+
+
+def approval_summary_problems(summary):
+    """Validate a user-facing approval question (v1.10 discipline).
+
+    Returns a list of problem strings (empty = valid): the summary must be a
+    single answerable question and fit within :data:`APPROVAL_MAX_WORDS` words.
+    A question is recognized by an explicit question mark or a common
+    question-form hint; anything else reads as a statement/report, which is
+    exactly what this gate rejects.
+    """
+    text = str(summary or "").strip()
+    problems = []
+    if not text:
+        problems.append("summary is empty")
+        return problems
+    looks_like_question = any(mark in text for mark in APPROVAL_QUESTION_MARKS) \
+        or any(hint in text.lower() for hint in APPROVAL_QUESTION_HINTS)
+    if not looks_like_question:
+        problems.append(
+            "summary must be one answerable question (end it with ?/？ or use "
+            "是否/能否/approve? phrasing), not a report or statement")
+    marks = sum(text.count(mark) for mark in APPROVAL_QUESTION_MARKS)
+    if marks > 1:
+        problems.append(
+            "ask one question at a time (found %d question marks); split the "
+            "rest into a later ask" % marks)
+    words = word_count(text)
+    if words > APPROVAL_MAX_WORDS:
+        problems.append(
+            "summary is %d words; keep user-facing questions within %d words "
+            "(CJK chars count one word each)" % (words, APPROVAL_MAX_WORDS))
+    return problems
+
+
 def active_approval(pdir, now=None):
     """The project's single unexpired ``asked`` approval (or ``None``)."""
     docs = [doc for doc in _load_approval_docs(pdir)
@@ -3638,6 +3706,177 @@ def emit_event(pdir, project_id, agent_id, client, session_id, event_type,
         "evidence": list(evidence or []),
     }
     return append_event(pdir, event, config)
+
+
+# --------------------------------------------------------------------------- #
+# Write-ahead intent journal (v1.10, borrowed from dsh-superagent's
+# "stored work": persist the intent before the side effects, execute after)
+# --------------------------------------------------------------------------- #
+# A multi-step mutation (allocate side files, then CAS the task, then retire a
+# claim) cannot be made atomic across files. The commands already roll back on
+# *exceptions*; the intent journal covers the *crash* case: the process dies
+# between the side effect and the completing CAS, leaving orphan files with no
+# code path that remembers them. Pattern: ``begin_intent`` writes
+# ``<project>/.pending/<key>.json`` (O_EXCL) describing the files the command
+# is about to create and the state the task must reach; the command runs; the
+# ``finish_intent`` unlink happens only after the completing write succeeds.
+# Whatever survives in ``.pending`` marks a crashed command; ``swarm.py
+# recover`` decides per intent: when the task never reached ``expect_status``
+# the listed files are provably unreferenced orphans and are removed (generic
+# rollback), otherwise the command actually completed and only the journal
+# entry is cleared. ``.pending`` is excluded from lint, exactly like
+# ``board/plan.lease.json``.
+
+def pending_dir(pdir):
+    return pathlib.Path(pdir) / ".pending"
+
+
+def intent_path(pdir, key):
+    return pending_dir(pdir) / ("%s.json" % key)
+
+
+def begin_intent(pdir, key, doc):
+    """Record the intent ``doc`` under ``key`` before side effects run.
+
+    Creates ``.pending/<key>.json`` exclusively; an existing entry with the
+    same key is returned as-is (idempotent for retried commands). ``doc``
+    conventionally carries ``command``, ``agent_id``, ``task_id``,
+    ``files`` (paths relative to the project, created by this command) and
+    ``expect_status`` (the task status that proves completion).
+    """
+    pdir = pathlib.Path(pdir)
+    directory = pending_dir(pdir)
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = dict(doc)
+    payload.setdefault("intent_key", key)
+    payload.setdefault("created_at", ts_str())
+    path = intent_path(pdir, key)
+    if path.is_file():
+        return read_json(path)
+    try:
+        return create_json_exclusive(path, payload)
+    except FileExistsError:
+        return read_json(path)
+
+
+def finish_intent(pdir, key):
+    """Clear a completed intent; a missing entry is not an error."""
+    try:
+        intent_path(pdir, key).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def update_intent(pdir, key, patch):
+    """Merge *patch* into a live intent (e.g. record allocated file names).
+
+    Only the owning command writes its key, and it does so while holding the
+    lock it allocated under, so a plain read-merge-write is sufficient here.
+    """
+    path = intent_path(pdir, key)
+    if not path.is_file():
+        return None
+    doc = read_json(path)
+    doc.update(patch)
+    write_json(path, doc)
+    return doc
+
+
+def new_intent_key(prefix):
+    """Collision-free intent key: ``<prefix>-<basicts>-<pid>-<hex6>``."""
+    return "%s-%s-%s-%s" % (prefix, basic_ts(), os.getpid(),
+                            secrets.token_hex(3))
+
+
+def list_intents(pdir):
+    """All surviving (crashed or in-flight) intents, oldest first."""
+    directory = pending_dir(pdir)
+    if not directory.is_dir():
+        return []
+    docs = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            docs.append(read_json(path))
+        except SwarmError:
+            docs.append({"intent_key": path.stem, "unreadable": True,
+                         "path": str(path.name)})
+    docs.sort(key=lambda d: str(d.get("created_at") or ""))
+    return docs
+
+
+def recover_intents(pdir, now=None):
+    """Resolve surviving intents; safe to run at any time (read + rollback).
+
+    For each intent whose ``task_id`` exists: when the task's status equals
+    ``expect_status`` (or the task references one of ``files``), the command
+    completed and only the journal entry is cleared. Otherwise every listed
+    file that still exists and is unreferenced is removed, the entry is
+    cleared, and the action is reported. Intents without ``files``/``task_id``
+    are only reported. Returns a report dict; callers emit the event.
+    """
+    pdir = pathlib.Path(pdir)
+    report = {"cleared": 0, "rolled_back": 0, "reported": 0, "actions": []}
+    for doc in list_intents(pdir):
+        key = doc.get("intent_key")
+        files = [str(f) for f in (doc.get("files") or [])]
+        task_id = doc.get("task_id")
+        expect = doc.get("expect_status")
+        action = {"intent": key, "files_removed": [], "action": "cleared"}
+        task = None
+        if task_id:
+            try:
+                task = read_task(pdir, task_id)
+            except SwarmError:
+                task = None
+        referenced = False
+        if task is not None:
+            if expect and task.get("status") == expect:
+                referenced = True
+            result_ref = ((task.get("result") or {}).get("delivery_id")
+                          if isinstance(task.get("result"), dict) else None)
+            for f in files:
+                if result_ref and result_ref in f:
+                    referenced = True
+                if task.get("task_id") == pathlib.Path(f).stem:
+                    # the task file itself is never an orphan
+                    referenced = True
+        if referenced:
+            finish_intent(pdir, key)
+            report["cleared"] += 1
+            report["actions"].append(action)
+            continue
+        rolled = False
+        for rel in files:
+            target = pdir / rel
+            if not target.is_file():
+                continue
+            stem = pathlib.Path(rel).stem
+            try:
+                if task is not None and stem == task_id:
+                    continue  # never remove the task document itself
+            except SwarmError:
+                pass
+            try:
+                target.unlink()
+                action["files_removed"].append(rel)
+                rolled = True
+            except OSError:
+                pass
+        if files and rolled:
+            action["action"] = "rolled_back"
+            report["rolled_back"] += 1
+        elif not files:
+            action["action"] = "reported"
+            report["reported"] += 1
+        else:
+            # files listed but none existed/removed: treat as completed
+            action["action"] = "cleared"
+            report["cleared"] += 1
+        finish_intent(pdir, key)
+        report["actions"].append(action)
+    return report
 
 
 # --------------------------------------------------------------------------- #

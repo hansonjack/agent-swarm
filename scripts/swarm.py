@@ -559,6 +559,8 @@ def cmd_status(args, ctx):
         orphaned = lib.orphaned_claims(pdir)
         # v1.4: pending human approvals are project-level, not per-task state.
         pending_approvals = lib.approval_state(pdir)["pending"]
+        # v1.10: crashed multi-step commands (write-ahead intent journal).
+        stale_intents = lib.list_intents(pdir)
         rows.append({
             "project_id": project.get("project_id"),
             "name": project.get("name"),
@@ -582,6 +584,12 @@ def cmd_status(args, ctx):
             "orphaned_claims": orphaned,
             # v1.4: approval gate summary (one question per project).
             "pending_approvals": pending_approvals,
+            # v1.10: write-ahead intents that survived a crash.
+            "stale_intents": [{"intent": doc.get("intent_key"),
+                               "command": doc.get("command"),
+                               "task_id": doc.get("task_id"),
+                               "created_at": doc.get("created_at")}
+                              for doc in stale_intents],
         })
     data = {
         "projects": rows,
@@ -590,6 +598,8 @@ def cmd_status(args, ctx):
                              if row["stalled"]],
         "completion_ready_projects": [row["project_id"] for row in rows
                                       if row["completion"]["ready"]],
+        "projects_with_stale_intents": [row["project_id"] for row in rows
+                                        if row["stale_intents"]],
     }
     lines = []
     for row in rows:
@@ -617,6 +627,12 @@ def cmd_status(args, ctx):
                                        if item["approval_id"]
                                        else "(ask needed)")
                              for item in row["pending_approvals"]))
+        if row["stale_intents"]:
+            lines.append("  crashed commands (recover with "
+                         "'swarm.py recover --project %s'): %s"
+                         % (row["project_id"],
+                            ", ".join(item["intent"]
+                                      for item in row["stale_intents"])))
         if row["status"] == "active" and row["completion"]["ready"]:
             lines.append("  completion ready: close with update --status completed")
         deadline = row["deadline"]
@@ -993,6 +1009,48 @@ def cmd_session_guard(args, ctx):
     return lib.Result("swarm.session-guard", project_id, data, lines)
 
 
+def cmd_recover(args, ctx):
+    """v1.10: resolve write-ahead intents left behind by crashed commands.
+
+    ``.pending/*.json`` marks a multi-step command (split, delivery submit)
+    that died between its side effects and its completing CAS. For each
+    intent: when the task reached the expected post-state the command simply
+    missed its own cleanup and only the journal entry is cleared; otherwise
+    the files it listed are provably unreferenced orphans and are removed.
+    Read-only projects are untouched (nothing mutates during recovery except
+    the internal ``.pending`` entries themselves), so any agent may run it;
+    ``swarm.py status`` points at this command when intents survive.
+    """
+    lib.require_home(ctx.home)
+    if ctx.project_id:
+        projects = [ctx.load_project_doc()]
+    else:
+        projects = list(_scan_projects(ctx.home))
+    results = []
+    for project in projects:
+        pdir = lib.project_dir(ctx.home, project["project_id"])
+        report = lib.recover_intents(pdir)
+        if (report["cleared"] or report["rolled_back"] or report["reported"]):
+            results.append({"project_id": project["project_id"], **report})
+    data = {"projects": results, "count": len(results)}
+    lines = []
+    for item in results:
+        lines.append("%s: cleared=%d rolled_back=%d reported=%d"
+                     % (item["project_id"], item["cleared"],
+                        item["rolled_back"], item["reported"]))
+        for action in item["actions"]:
+            if action.get("files_removed"):
+                lines.append("  %s removed orphan files: %s"
+                             % (action["intent"],
+                                ", ".join(action["files_removed"])))
+            elif action.get("action") == "reported":
+                lines.append("  %s survived without file list; inspect "
+                             ".pending manually" % action["intent"])
+    if not lines:
+        lines = ["no crashed commands found (no .pending intents)"]
+    return lib.Result("swarm.recover", ctx.project_id, data, lines)
+
+
 def cmd_agents(args, ctx):
     """A18.2: read-only agent roster with per-client capacity accounting."""
     lib.require_home(ctx.home)
@@ -1138,6 +1196,10 @@ def add_subcommands(subparsers, top):
     agents.set_defaults(handler=cmd_agents)
     status = lib.add_subcommand(subparsers, "status", "board summary")
     status.set_defaults(handler=cmd_status)
+    recover = lib.add_subcommand(
+        subparsers, "recover",
+        "resolve crashed multi-step commands (.pending intents, v1.10)")
+    recover.set_defaults(handler=cmd_recover)
     guard = lib.add_subcommand(
         subparsers, "session-guard",
         "may this client end its session? (v1.3: first entrant leaves last)")

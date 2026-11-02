@@ -205,7 +205,7 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
 
     def test_ask_creates_one_strict_record_and_is_idempotent(self):
         task = self.create_needs_approval_task("High risk deployment")
-        body = self.ask_ok(task, summary="批准后执行部署；拒绝则取消。")
+        body = self.ask_ok(task, summary="是否批准执行部署？拒绝则取消。")
         approval = body["data"]["approval"]
         self.assertEqual(approval["approval_id"], "AP-%s" % task)
         self.assertEqual(approval["tasks"], [task])
@@ -241,7 +241,7 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
         second = self.create_needs_approval_task("Spreado publish approval")
         self.ask_ok(first, summary="是否批准发布？")
 
-        refused = self.ask(second, summary="第二个问题")
+        refused = self.ask(second, summary="第二个问题是什么？")
         body = self.assert_failure(refused, code="APPROVAL_PENDING", exit_code=3,
                                   note="one unanswered question per project")
         details = body["error"]["details"]
@@ -494,7 +494,7 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
 
     def test_enter_exposes_approvals_and_warns_not_to_duplicate(self):
         task = self.create_needs_approval_task("Publish to Douyin")
-        self.ask_ok(task, summary="批准后发布到抖音")
+        self.ask_ok(task, summary="是否批准发布到抖音？")
 
         entered = self.assert_ok(
             self.cli("discover_project.py", "enter", "--goal-text", self.GOAL,
@@ -632,14 +632,14 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
     def test_ask_requires_claim_on_the_approval_task(self):
         task = self.create_needs_approval_task("Deploy after approval")
         self.assert_ok(self.release(task), "claim_task")
-        rejected = self.ask(task, summary="批准后部署")
+        rejected = self.ask(task, summary="是否批准部署？")
         self.assert_failure(rejected, code="CLAIM_REQUIRED", exit_codes=(3,),
                             note="v1.5: must claim the gate task before asking")
         self.assertIn(task, rejected.stdout_bytes.decode("utf-8", "replace"))
 
     def test_ask_refused_when_another_agent_holds_the_claim(self):
         task = self.create_needs_approval_task("Publish after approval")
-        rejected = self.ask(task, agent="A-other-02", summary="另一个客户端也想问")
+        rejected = self.ask(task, agent="A-other-02", summary="另一个客户端也想问用户，可以吗？")
         self.assert_failure(rejected, code="CLAIM_TAKEN", exit_codes=(3,),
                             note="v1.5: the claimant owns the user question")
         self.assertEqual(self.approval_files(), [],
@@ -647,7 +647,7 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
 
     def test_answer_requires_live_claim_unless_relayed(self):
         task = self.create_needs_approval_task("Release after approval")
-        self.ask_ok(task, summary="批准后发布")
+        self.ask_ok(task, summary="是否批准发布？")
         self.assert_ok(self.release(task), "claim_task")
         lost = self.answer(task, "approve")
         self.assert_failure(lost, code="LEASE_LOST", exit_codes=(3,),
@@ -674,7 +674,7 @@ class ApprovalSchemaTests(helpers.SwarmTestCase):
             "asked_at": "2026-11-01T12:00:00Z",
             "expires_at": "2026-11-01T12:30:00Z",
             "status": "asked",
-            "summary": "P003 成片通过 QC；批准后按文档用 Spreado 发布到抖音。",
+            "summary": "P003 成片通过 QC；是否批准按文档用 Spreado 发布到抖音？",
             "decision": None,
             "answered_by": None,
             "answered_by_agent": None,

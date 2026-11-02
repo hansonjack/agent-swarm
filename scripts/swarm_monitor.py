@@ -61,8 +61,10 @@ TASK_STAGE = {
     "failed": (0, "失败"),
     "cancelled": (0, "取消"),
     "superseded": (0, "被替代"),
+    # v1.10: 持单者报告"无需处理"（不可复现/与已完成工作重复），静默终结。
+    "dropped": (0, "无需处理"),
 }
-TERMINAL_TASK = {"completed", "cancelled", "superseded", "failed"}
+TERMINAL_TASK = {"completed", "cancelled", "superseded", "failed", "dropped"}
 ACTIVE_CLAIM = {"active"}
 WORKING_TASK = {"claimed", "in_progress", "review", "needs_approval"}
 
@@ -1177,7 +1179,8 @@ class Monitor:
                 "SELECT status, COUNT(*) AS n FROM tasks WHERE project_id=? GROUP BY status",
                 (pid,))}
             done = counts.get("completed", 0)
-            total = sum(n for st, n in counts.items() if st not in ("cancelled", "superseded"))
+            total = sum(n for st, n in counts.items()
+                        if st not in ("cancelled", "superseded", "dropped"))
             clients = [c for c in (s["clients"] or "").split(",") if c]
             out.append({"project_id": pid, "name": s["name"], "status": s["status"],
                         "phase": s["phase"], "owner": s["owner"],

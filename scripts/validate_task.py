@@ -34,10 +34,14 @@ MANUAL_TRANSITIONS = {
     "needs_approval": {"ready", "cancelled"},
     "ready": {"blocked", "cancelled", "superseded"},
     "claimed": {"blocked", "failed", "cancelled"},
-    "in_progress": {"review", "blocked", "failed", "cancelled"},
+    "in_progress": {"review", "blocked", "failed", "cancelled", "needs_approval"},
     "review": {"in_progress", "failed"},
     "blocked": {"ready", "failed", "cancelled"},
     "failed": {"ready", "proposed", "cancelled"},
+    # v1.10: ``dropped`` is set only by the holder (claim_task.py drop); any
+    # peer who disagrees reopens it with --to ready, and it can still be
+    # cancelled/superseded like other terminal statuses.
+    "dropped": {"ready", "cancelled", "superseded"},
     "completed": set(),
     "cancelled": set(),
     "superseded": set(),
@@ -1215,6 +1219,14 @@ def cmd_lint(args, ctx):
                 _append(errors, "REVIEW_WITHOUT_DELIVERY",
                         "board/tasks/%s.json" % task_id,
                         "review requires a submitted delivery")
+        if status == "dropped":
+            # v1.10: a drop is only as useful as its recorded reason — the
+            # reason is what stops a peer from redoing (or re-dropping) the
+            # work. Warn, do not fail: the event log still carries it.
+            if not str(task.get("notes") or "").strip():
+                _append(warnings, "DROPPED_WITHOUT_REASON",
+                        "board/tasks/%s.json" % task_id,
+                        "dropped without a recorded reason in notes")
         if status == "completed":
             result = task.get("result")
             if not isinstance(result, dict) or not result.get("verified_by"):
@@ -1555,9 +1567,25 @@ def cmd_split(args, ctx):
                     % (args.task, claimed.get("lease_until")),
                     lib.EXIT_CONFLICT, {"task_id": args.task})
             try:
+                # v1.10 write-ahead intent journal: the exception rollback
+                # below covers failures this process sees; the journal covers
+                # the crash it does not (kill/power loss between child
+                # allocation and the parent write). ``swarm.py recover``
+                # removes the orphaned children of any intent whose parent
+                # never reached ``blocked``.
+                intent_key = lib.new_intent_key("split-%s" % args.task)
+                lib.begin_intent(pdir, intent_key, {
+                    "command": "validate_task.split",
+                    "agent_id": agent,
+                    "task_id": args.task,
+                    "files": [],
+                    "expect_status": "blocked"})
                 for index in range(len(normalized)):
                     written.append(lib.allocate_numbered(pdir, "task",
                                                          _build_for(index)))
+                    lib.update_intent(pdir, intent_key, {
+                        "files": ["board/tasks/%s.json" % doc["task_id"]
+                                  for doc in written]})
                 child_ids = [doc["task_id"] for doc in written]
                 note = "split into %s: %s" % (", ".join(child_ids),
                                               getattr(args, "reason", None) or "")
@@ -1568,6 +1596,7 @@ def cmd_split(args, ctx):
                                    + "\n" + note).strip()
                 lib.write_json_versioned(lib.task_path(pdir, args.task),
                                          merged, current.get("version"))
+                lib.finish_intent(pdir, intent_key)
             except Exception:
                 # F4: no half-split state — remove any children already
                 # published before the parent CAS/write failed.
@@ -1576,6 +1605,7 @@ def cmd_split(args, ctx):
                         lib.task_path(pdir, doc["task_id"]).unlink()
                     except OSError:
                         pass
+                lib.finish_intent(pdir, intent_key)
                 raise
             lib.archive_claim(pdir, claimed, "released")
             try:

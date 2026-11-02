@@ -86,6 +86,11 @@ python scripts/approval.py cancel --project <P> --task T-007 --agent <A> --reaso
 4. **答复后立刻推进**：`answer --decision approve` 会自动把任务置 ready（不会替你完成工作）；
    接下来按正常循环认领/执行，高风险动作仍按 `needs_approval` + policy 执行。
 5. **不要把审批问题当作普通聊天**：问题里写清「看什么、批准后发生什么、拒绝会怎样」三件事。
+6. **问题纪律（v1.10）**：`--summary` 必须是**单一可回答问题**（以 `？/?` 收尾或"是否/能否/
+   approve?"句式）且 ≤100 词（CJK 逐字计数，`swarmlib.word_count`）。陈述句、一句多问、
+   超长汇报一律 `APPROVAL_SUMMARY_INVALID`(2)——问题要能到达人，而不是淹没在报告里。
+   来源：dsh-superagent「一次一个具体问题 + 回复词数硬上限」，见
+   [../reference/dsh-superagent-mapping.md](../reference/dsh-superagent-mapping.md)。
 
 ## 5. 与其它机制的关系
 

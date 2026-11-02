@@ -76,7 +76,8 @@
         "failed",
         "cancelled",
         "superseded",
-        "needs_approval"
+        "needs_approval",
+        "dropped"
       ],
       "description": "Task status enum (CONTRACT §4.3). Transitions and invariants are enforced semantically per CONTRACT §5."
     },

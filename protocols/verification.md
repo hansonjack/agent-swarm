@@ -228,6 +228,7 @@ python scripts/discover_project.py update --project P-agent-swarm-3f9a2c \
 | 情况 | 动作 |
 |---|---|
 | `ACCEPTANCE_UNMET`(2) | 逐项定位失败检查；返工后重交新交付，旧交付保留为 `rejected`。 |
+| `VERIFY_ROUNDS_EXHAUSTED`(5) | 该任务被拒交付已达 `defaults.max_verify_rounds`（默认 3）轮：**不要再交下一次**。升级人工：`validate_task.py transition --to needs_approval --reason "verify rounds exhausted"` → `approval.py ask`；或确认无需处理用 `claim_task.py drop`、无法挽回用 `transition --to cancelled`。最后一轮 submit 时蜂群会收到 `budget.warning`（kind=verify_rounds）。 |
 | `PERMISSION_DENIED`(5) | 高风险自验证被拒 → 找独立验证者；未审批 → 走 `--approve --approved-by` 流程。 |
 | artifact 越界/绝对路径/`..` | 移到项目内相对路径重提；不得放宽校验。 |
 | 交付 `task_id` 不匹配 | 用正确任务重写交付 JSON；不要改任务去迎合交付。 |
