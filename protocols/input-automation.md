@@ -22,7 +22,9 @@ python scripts/swarm.py input validate
 
 ## 2. 入口客户端
 
-入口客户端先按正常流程 `enter`，然后创建 launch：
+入口客户端先按正常流程 `enter`，然后创建 launch。**桌面客户端必须先在客户端 UI 选择与
+`--working-directory` 一致的项目目录，并把权限切到“完全访问”**；否则 Agent 可能在错误
+目录或每次命令都弹权限确认。
 
 ```bash
 python scripts/swarm.py launch --goal-file <goal.txt> \

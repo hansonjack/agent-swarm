@@ -269,6 +269,10 @@ python scripts/validate_task.py split --project <P> --task T-010 --file children
 `--no-input-setup`）；配置写在 `~/.agent-swarm/input/clients.json`，之后可手工增删/禁用客户端，
 运行 `python scripts/swarm.py input validate` 校验。
 
+桌面客户端必须先选对项目目录，并把权限切成**完全访问**；CLI 使用等价的自动批准参数/配置。
+`launch --working-directory` 必须与客户端打开的项目目录一致，join 会校验，否则
+`INPUT_WORKDIR_MISMATCH`。
+
 入口客户端完成自己的 `enter` 后，可以创建 launch 并分发（goal 文件必须是用户原文）：
 
 ```bash
