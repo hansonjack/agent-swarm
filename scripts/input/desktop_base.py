@@ -7,6 +7,7 @@ shared here so a client fix does not fork the whole automation pipeline.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import subprocess
@@ -351,8 +352,13 @@ class DesktopAdapter(InputAdapter):
         else:
             cwd = str((self.spec.launch or {}).get("working_directory") or "")
         try:
+            # DSH exports ELECTRON_RUN_AS_NODE=1 for its own subprocesses; if
+            # that leaks into an Electron client launch the app starts as plain
+            # Node and exits immediately (observed with WorkBuddy). Strip it.
+            env = dict(os.environ)
+            env.pop("ELECTRON_RUN_AS_NODE", None)
             subprocess.Popen([executable] + args, cwd=cwd or None,
-                             close_fds=True)
+                             env=env, close_fds=True)
             return True
         except OSError:
             return False

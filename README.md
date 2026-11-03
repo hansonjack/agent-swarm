@@ -206,6 +206,24 @@ v1.13.1 跨客户端自动输入 E2E 修复（2026-11-03 实测）：
   的 UIA 找不到 composer，需以调试端口重启客户端后走 CDP；千问/OpenCode/Codex 未安装 SKIP。
   详见 `.research/input-e2e-report-20261103.md`。
 
+v1.13.2 跨客户端输入自动化 E2E（登录态）实测修复：
+
+- **DSH 环境变量泄漏**：DSH 给子进程设 `ELECTRON_RUN_AS_NODE=1`，Electron 客户端会“启动即退出”
+  （WorkBuddy 实测 exit 0）。`desktop_base._launch_missing` 启动客户端前已剔除该变量；
+  手动启动用 `C:\Users\jack\agent-swarm-launchers\restart-*-cdp.cmd`（内含 `set ELECTRON_RUN_AS_NODE=`）。
+- **join agent id 规范化**：client_id 含下划线（如 `zhipu_autoclaw`）时客户端派生的
+  `A-zhipu_autoclaw-jack` 会被 `AGENT_ID_RE` 拒绝；`broker.join_launch` 现在统一把非法字符
+  规范成 `-`（AutoClaw 实测因此从 exit 2 变为 JOINED）。
+- **技能备份目录不能再放在 skills 下**：ZCode 会把 `agent-swarm.v1.5.0.bak-*` 当成另一个 skill
+  加载，导致 `--join` 语义缺失；已把历史备份移到 `C:\Users\jack\agent-swarm-backups\`，
+  各客户端 skills 目录只保留 `agent-swarm`。
+- **AutoClaw 技能路径**：其技能在
+  `%APPDATA%\AutoClaw-official\accounts\<id>\runtime\zwork-agent\skills\agent-swarm`，
+  需单独同步；本次已同步到 1.13.x。
+- 登录态：所有 CDP 测试均用**默认 profile**（已登录）重启，WorkBuddy/ZCode/AutoClaw 的 join ack
+  实测成功；豆包输入可注入且 AI 有回复，但不会执行 `input join`（聊天客户端，非 agent）。
+- 详细报告：`.research/input-e2e-report-20261103.md`。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）

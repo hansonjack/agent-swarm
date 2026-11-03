@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -172,6 +173,14 @@ def join_launch(home, launch_id: str, agent_id: str, client: str,
                 working_directory: str | None = None) -> dict:
     """Resolve a launch and enter the shared project, then write a join ack."""
     home = pathlib.Path(home)
+    # AGENT_ID_RE only allows letters/digits/hyphens. Clients derive ids from
+    # their client_id (e.g. "zhipu_autoclaw" -> "A-zhipu_autoclaw-jack") and the
+    # underscore made join fail with exit 2 in the AutoClaw E2E. Normalize here
+    # instead of making every adapter remember the rule.
+    agent_id = re.sub(r"[^A-Za-z0-9-]+", "-", str(agent_id or "")).strip("-")
+    if not agent_id:
+        raise lib.SwarmError("USAGE", "agent id is empty after normalization",
+                             lib.EXIT_USAGE)
     launch = launch_store.load_launch(home, launch_id)
     goal_file = pathlib.Path(launch.get("goal_file") or "")
     if not goal_file.is_file():

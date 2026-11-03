@@ -33,6 +33,9 @@ import shutil
 import sys
 import time
 
+# isolated-python shim: script dir is not on sys.path in AutoClaw's isolated mode
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 import swarmlib as lib
 import election as election_mod
 
