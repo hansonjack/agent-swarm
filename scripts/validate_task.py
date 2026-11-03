@@ -1313,9 +1313,14 @@ def cmd_lint(args, ctx):
             _append(warnings, "ACCEPTANCE_MISMATCH",
                     "delivery/%s.json" % path.name,
                     "acceptance criteria set does not match the task")
-        for entry in delivery.get("artifacts") or []:
-            _check_artifact(errors, pdir, entry, "delivery/%s.json" % path.name,
-                            "ARTIFACT_MISSING", "ARTIFACT_HASH_MISMATCH")
+        if delivery.get("status") != "rejected":
+            # A rejected delivery is a historical record of a failed attempt;
+            # after rework its artifact hashes legitimately differ. Keep the
+            # record (and its lint warnings about acceptance) but do not fail
+            # the project for a delivery nobody is claiming is current.
+            for entry in delivery.get("artifacts") or []:
+                _check_artifact(errors, pdir, entry, "delivery/%s.json" % path.name,
+                                "ARTIFACT_MISSING", "ARTIFACT_HASH_MISMATCH")
 
     agents = _validate_dir_docs(errors, pdir / "agents", "A-*.json", "agent",
                                 "agents")

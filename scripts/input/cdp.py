@@ -230,10 +230,14 @@ def inject(port: int, prompt: str, title_regex="", url_regex="",
 (() => {
   const buttons = [...document.querySelectorAll('button, [role="button"]')]
     .filter(b => !b.disabled && !!(b.offsetWidth || b.offsetHeight));
-  const button = buttons.find(b =>
-    /发送|send|submit|提交/i.test((b.getAttribute('aria-label') || '') + ' ' +
-                                 (b.getAttribute('title') || '') + ' ' +
-                                 (b.innerText || '')));
+  const button = buttons.find(b => {
+    const label = ((b.getAttribute('aria-label') || '') + ' ' +
+                   (b.getAttribute('title') || '') + ' ' +
+                   (b.innerText || '')).trim();
+    // "提交" must not match: in IDEs it is the Git commit button, not send.
+    if (/提交|commit/i.test(label)) return false;
+    return /发送|\\bsend\\b|\\bsubmit\\b/i.test(label);
+  });
   if (button) { button.click(); return {ok:true, mode:'button'}; }
   return {ok:true, mode:'pending-enter'};
 })()

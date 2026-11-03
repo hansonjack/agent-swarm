@@ -141,7 +141,8 @@
         "released",
         "expired",
         "taken_over",
-        "completed"
+        "completed",
+        "handoff_to_review"
       ],
       "description": "Claim status enum (CONTRACT §4.4)."
     }

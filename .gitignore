@@ -11,3 +11,7 @@ Thumbs.db
 
 # local research notes (analysis of external repositories, not part of the skill)
 .research/
+
+# client workspace output when a client opens this repo as its working directory
+.workbuddy/
+artifacts/

@@ -239,6 +239,19 @@ v1.13.3 跨客户端 E2E 全部打通（登录态 CDP + 客户端专属提示词
 - 报告与启动器：`.research/input-e2e-report-20261103.md`、
   `C:\Users\jack\agent-swarm-launchers\`。
 
+v1.13.4 修复真实蜂群运行暴露的 schema/lint 缺陷（WorkBuddy 实测报告）：
+
+- **claim schema 漏枚举**：v1.11 起 submit 会把 claim 归档为 `handoff_to_review`，
+  但 `schemas/claim.schema.json` 的 `claim_status` 枚举没有该值 → 任何 submit 过的项目
+  `lint` 都会 `SCHEMA_INVALID`。已补枚举。
+- **rejected 交付误报 hash**：`lint` 对所有 `delivery/DL-*.json` 校验 artifact hash；被拒交付
+  在返工后 hash 必然变化，导致每次 reject→rework 都留下 `ARTIFACT_HASH_MISMATCH`。现在
+  `status=="rejected"` 的历史交付跳过 hash 校验（保留记录，不再按失败计）。
+- **CDP 发送按钮误判**：发送按钮匹配曾把 IDE 的「提交/Git commit」当成 send（ZCode 会把
+  join 消息留在输入框并打开 Git 面板）。现在排除 `提交/commit`，只认 `发送/send/submit`。
+- `.gitignore` 忽略客户端把本仓库当工作区时生成的 `.workbuddy/` 与 `artifacts/`。
+- 真实 WorkBuddy 会话的 `lint` 修复后为 `ok=true, errors=[], warnings=[]`。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）
