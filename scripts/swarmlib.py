@@ -376,7 +376,6 @@ DEFAULT_CONFIG = {
             "campaign_window_seconds": 120,
             "vote_window_seconds": 30,
             "max_rounds": 3,
-            "require_plan_approval": False,
             "activity_window_seconds": 180,
         },
         "score_weights": {

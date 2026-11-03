@@ -166,10 +166,6 @@
               "maximum": 5,
               "description": "Max re-election rounds before fallback."
             },
-            "require_plan_approval": {
-              "type": "boolean",
-              "description": "Require one human approval of the integrated plan."
-            },
             "activity_window_seconds": {
               "type": "integer",
               "minimum": 30,

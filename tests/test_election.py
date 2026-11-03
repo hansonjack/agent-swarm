@@ -37,7 +37,6 @@ class ElectionTests(helpers.SwarmTestCase):
             "campaign_window_seconds": 10,
             "vote_window_seconds": 10,
             "max_rounds": 3,
-            "require_plan_approval": False,
             "activity_window_seconds": 60,
         }
         (self.home / "swarm.config.json").write_text(

@@ -37,7 +37,6 @@ DEFAULT_POLICY = {
     "campaign_window_seconds": 120,
     "vote_window_seconds": 30,
     "max_rounds": 3,
-    "require_plan_approval": False,
     "activity_window_seconds": 180,
 }
 
@@ -77,7 +76,6 @@ def policy(config: dict | None) -> dict:
     out["mode"] = str(out.get("mode") or "auto").lower()
     if out["mode"] not in ("auto", "on", "off"):
         out["mode"] = "auto"
-    out["require_plan_approval"] = bool(out.get("require_plan_approval", False))
     return out
 
 
