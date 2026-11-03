@@ -193,8 +193,12 @@ LEFT JOIN claims c ON c.project_id=t.project_id AND c.task_id=t.task_id
      AND c.claim_seq = (SELECT MAX(c2.claim_seq) FROM claims c2
                         WHERE c2.project_id=t.project_id AND c2.task_id=t.task_id)
 LEFT JOIN agents cl ON cl.project_id=t.project_id AND cl.agent_id=c.agent_id
-LEFT JOIN deliveries d ON d.project_id=t.project_id AND d.task_id=t.task_id
-     AND d.status='verified'
+-- Re-verification legitimately creates a second verified delivery for one task;
+-- joining all of them duplicates the task row in the dashboard.
+LEFT JOIN deliveries d ON d.rowid=(SELECT d2.rowid FROM deliveries d2
+     WHERE d2.project_id=t.project_id AND d2.task_id=t.task_id
+       AND d2.status='verified'
+     ORDER BY d2.verified_epoch DESC, d2.rowid DESC LIMIT 1)
 ORDER BY t.priority DESC, t.created_epoch;
 """
 
@@ -1254,9 +1258,13 @@ class Monitor:
         sql = ("SELECT a.*, c.task_id, c.claimed_epoch, c.lease_epoch, c.claim_seq, "
                "t.title AS task_title, t.status AS task_status "
                "FROM agents a "
-               "LEFT JOIN claims c ON c.project_id=a.project_id AND c.agent_id=a.agent_id "
-               "  AND c.status='active' AND c.claim_seq=(SELECT MAX(c2.claim_seq) FROM claims c2 "
-               "      WHERE c2.project_id=a.project_id AND c2.task_id=c.task_id AND c2.agent_id=a.agent_id) "
+               # A coordinator may legally hold 2 concurrent claims; joining all
+               # active claims would duplicate the agent row in /api/agents (and
+               # inflate agents_working). Pick exactly one current claim per agent.
+               "LEFT JOIN claims c ON c.rowid=(SELECT c2.rowid FROM claims c2 "
+               "  WHERE c2.project_id=a.project_id AND c2.agent_id=a.agent_id "
+               "  AND c2.status='active' "
+               "  ORDER BY c2.claimed_epoch DESC, c2.claim_seq DESC LIMIT 1) "
                "LEFT JOIN tasks t ON t.project_id=c.project_id AND t.task_id=c.task_id "
                "WHERE 1=1")
         params = []

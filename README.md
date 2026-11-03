@@ -100,7 +100,7 @@ v1.9 完成两份评审的剩余 P2/P3（共 391 个测试）：
   limit 校验、`bench` 10 万事件基线；性能冷路径未达标已如实记录。
 
 v1.10 吸收 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT，研究原型）
-的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 446 个测试）：
+的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 448 个测试）：
 
 - **dropped 报告语义**：持单者发现「无需处理」（不可复现/与已完成工作重复/已被替代）时
   `claim_task.py drop --task T --reason`：claim 归档、任务置 `dropped`、原因写进 notes 与
@@ -264,6 +264,15 @@ v1.13.5 自动输入改为转发用户原始 goal（真实使用反馈）：
 
 v1.13.6 修复 lint 路径显示 bug：delivery 错误路径曾重复追加 .json（如 DL-004.json.json），
 误导排障；现在统一用真实文件名。真实项目 P-goal-11456f4e0932 的 lint 已 errors=[]。
+
+v1.13.7 监控视图去重（真实蜂群运行发现）：
+
+- `/api/agents`：同一 agent 合法持有 2 个并发 claim（max_concurrency=2）时，旧 JOIN
+  会返回两行 → Agent 在 UI 重复、`agents_working` 虚高。现在每个 agent 只取最新 active claim。
+- `/api/tasks`：任务被重新验收会产生第二条 `verified` delivery，旧 JOIN 会让同一 task
+  出现两行、任务总数虚高。现在只取最新一条 verified delivery。
+- 两个回归测试：多并发 claim 不重复 agent、多 verified delivery 不重复 task。
+- 验证：test_monitor 24/24；真实库 P-goal-68dd48d8b53c T-002 由 2 行恢复为 1 行。
 
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
@@ -444,7 +453,7 @@ python scripts/swarm.py duplicates --json
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
 python scripts/swarm.py doctor                       # 全绿（13 schemas / 11 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 446 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
+python -m unittest discover -s tests -v              # 448 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -479,7 +488,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 13 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告**、监控用法、共享 OV 配置 |
-| `tests/` | 446 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
+| `tests/` | 448 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装

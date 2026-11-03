@@ -123,6 +123,15 @@ class MonitorFixture(MonitorFixtureMixin):
         self.assertIn("dsh", clients)
         self.assertIn("zcode", clients)
 
+    def test_two_verified_deliveries_do_not_duplicate_task(self):
+        # Re-verification creates a second verified delivery for the same task;
+        # the tasks view must keep exactly one row.
+        self.write_delivery("DL-002", "T-001", "A-zcode-w1", "ZL", "verified",
+                            "A-dsh-lead")
+        self.mon.sync(quiet=True)
+        rows = [t for t in self.mon.tasks() if t["task_id"] == "T-001"]
+        self.assertEqual(len(rows), 1)
+
     def test_idempotent_and_rebuild(self):
         first = self.mon.sync(quiet=True)["counts"]
         second = self.mon.sync(quiet=True)["counts"]
@@ -561,6 +570,18 @@ class AgentActivityTests(MonitorFixtureMixin):
         self.assertEqual(row["activity"], "working")
         self.assertEqual(row["activity_basis"], "recent_event")
         self.assertEqual(row["current_task"], "T-001")
+
+    def test_two_active_claims_do_not_duplicate_the_agent_row(self):
+        # A coordinator may hold 2 concurrent claims (max_concurrency 2); the
+        # agents view must still return exactly one row for that agent.
+        self.write_task("T-002", "in_progress", "A-dsh-lead", iso(-1000))
+        self.write_task("T-003", "in_progress", "A-dsh-lead", iso(-1000))
+        self.write_claim("T-002", 1, "A-zcode-w1", "zcode", "active")
+        self.write_claim("T-003", 1, "A-zcode-w1", "zcode", "active")
+        self.mon.sync(quiet=True)
+        rows = [a for a in self.mon.agents() if a["agent_id"] == "A-zcode-w1"]
+        self.assertEqual(len(rows), 1)
+        self.assertIn(rows[0]["current_task"], ("T-002", "T-003"))
 
     def test_heartbeat_alone_does_not_count_as_work(self):
         self.add_event("E-10", "agent.heartbeat", iso(-5), "A-dsh-lead", None)
