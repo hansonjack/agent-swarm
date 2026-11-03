@@ -100,7 +100,7 @@ v1.9 完成两份评审的剩余 P2/P3（共 391 个测试）：
   limit 校验、`bench` 10 万事件基线；性能冷路径未达标已如实记录。
 
 v1.10 吸收 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT，研究原型）
-的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 431 个测试）：
+的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 438 个测试）：
 
 - **dropped 报告语义**：持单者发现「无需处理」（不可复现/与已完成工作重复/已被替代）时
   `claim_task.py drop --task T --reason`：claim 归档、任务置 `dropped`、原因写进 notes 与
@@ -150,7 +150,26 @@ v1.11 修正「做完任务不交接，其他客户端一直等」：
 - 协议/模板同步：`protocols/verification.md`、`protocols/implementation.md`、`protocols/task-market.md`、
   `reference/cli-reference.md`、worker `WORKER_PROMPT.md`/`WORK_ORDER.md` 全部写明「交棒后立刻领下一单」。
 - 测试：新增 `tests/test_handoff.py`（4 项：submit 释放 claim / 验收者无 claim 验证 / 拒绝回 ready
-  他人可 claim / 重新提交需 claim）；全量 431 项。
+  他人可 claim / 重新提交需 claim）；全量 438 项。
+
+v1.12 预规划竞选制选举（`design-proposal-election-attention-final-20261103.md` 的落地）：
+
+- **先预规划、再选举**：空项目第一个客户端入场时开启 campaign（默认 120s）；每个客户端写一份
+  `board/election/<round>/platforms/platform-<client>.json`（目标细化 + ≤9 任务草案 + 理由），
+  竞选期任务板保持为空；提交了合法 platform 的客户端每客户端 1 票（coordinator 投，可自投）。
+- **封盘与组阁**：campaign/vote 截止后确定性计票（多数票；平票用 platform_metrics；零票/零 platform
+  兜底）；写 `PROJECT.planner/planner_client/planner_round/planner_token/closure_owner`。
+  只有当选 planner 能拿绑定 round/token 的 `plan.lease` 并建首任务；当选者读全部 platform、整合后
+  `swarm.py election finish --sources ...`，项目进入 execution。
+- **职责分离**：planning / attention / closure 分开；最终规划发布后 planner 死亡不重写规划，
+  attention fallback、closure_owner 转移。重选举仅发生在规划发布前，platform 跨轮继承。
+- **人工参与归一化**：`needs_approval` gate 只能由 planner client claim/ask；planner client 全 stale
+  时 fallback；非 planner 持有的 gate 可 `claim_task.py transfer-gate` 转移（留 `attention.transferred`）。
+- **兼容/开关**：`election.mode=off`、`campaign_window_seconds=0` 或 `AGENT_SWARM_ELECTION=off`
+  回到 v1.11 行为；`discover_project.py enter --no-election` 在创建时冻结关闭；旧项目无 planner
+  时 fallback created_by。竞选期 create/update goal 返回 `ELECTION_IN_PROGRESS`。
+- 测试：新增 `tests/test_election.py`（campaign 闸门 / 投票整合 / 错峰 / 重选举 / 注意力路由 /
+  gate 转移 / --no-election）；全量 438 项。
 
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
@@ -329,9 +348,9 @@ python scripts/swarm.py duplicates --json
 
 ```bash
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
-python scripts/swarm.py doctor                       # 全绿（12 schemas / 10 modules）
+python scripts/swarm.py doctor                       # 全绿（13 schemas / 11 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 431 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
+python -m unittest discover -s tests -v              # 438 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -363,10 +382,10 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `SKILL.md` | 入口：`/agent-swarm` 响应流程、一键入场、循环与 nudge、九阶段路由、硬约束、截止期、上下文纪律 |
 | `protocols/` | 可执行协议：目标分解、调研、任务市场、去重、实现、验收、恢复、信息素/探索、记忆、**共享 OV 记忆**、**短共享上下文**、worker 扇出、（预留）跨机器 |
 | `scripts/` | 引擎：`enter --follow/--pick`、`board.py`（共享上下文）、`verify-share`、任务校验、原子认领、事件、交付验收（证据门）、评分、`swarm.py deadline`、`swarm_monitor.py`（只读监控/大屏/评估）（纯标准库） |
-| `schemas/` | 12 份严格 JSON Schema（机器校验的唯一格式来源） |
+| `schemas/` | 13 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告**、监控用法、共享 OV 配置 |
-| `tests/` | 431 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
+| `tests/` | 438 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装

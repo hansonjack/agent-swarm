@@ -225,7 +225,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.11.0"
+SKILL_VERSION = "1.12.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -299,6 +299,11 @@ EVENT_TYPES = [
     "research.published", "decision.recorded", "handoff.created",
     "delivery.submitted", "delivery.verified", "delivery.rejected",
     "pheromone.adjusted", "budget.warning", "budget.exceeded", "error.reported",
+    "election.opened", "election.platform_submitted", "election.vote_opened",
+    "election.vote_cast", "election.sealed", "election.acclaimed",
+    "election.fallback", "election.reelected", "planner.transferred",
+    "closure.transferred", "plan.integrated", "attention.fallback",
+    "attention.transferred",
 ]
 PHEROMONE_KINDS = [
     "success_path", "failure_path", "knowledge_reuse", "collaboration_need",
@@ -306,6 +311,11 @@ PHEROMONE_KINDS = [
 ]
 EVENT_RATE_EXEMPT = {
     "task.completed", "task.failed", "delivery.verified", "error.reported",
+    "election.opened", "election.platform_submitted", "election.vote_opened",
+    "election.vote_cast", "election.sealed", "election.acclaimed",
+    "election.fallback", "election.reelected", "planner.transferred",
+    "closure.transferred", "plan.integrated", "attention.fallback",
+    "attention.transferred",
 }
 TERMINAL_TASK_STATUSES = {"completed", "cancelled", "superseded", "dropped"}
 # v1.5 task atomicity bounds: a task must be one claimable/verifiable work package.
@@ -361,6 +371,14 @@ DEFAULT_CONFIG = {
         "max_verify_rounds": 3,
         "dedup_similarity_threshold": 0.6,
         "goal_similarity_threshold": 0.92,
+        "election": {
+            "mode": "auto",
+            "campaign_window_seconds": 120,
+            "vote_window_seconds": 30,
+            "max_rounds": 3,
+            "require_plan_approval": False,
+            "activity_window_seconds": 180,
+        },
         "score_weights": {
             "capability": 0.30, "priority": 0.20, "urgency": 0.15,
             "benefit": 0.20, "cost": 0.10, "load": 0.05,
@@ -3280,12 +3298,60 @@ def is_plan_lease_valid(lease, now=None):
         return False
 
 
+def _election_project_state(pdir):
+    """Return (project, phase) for election-aware planning guards.
+
+    Lazy import keeps swarmlib importable even if election.py is absent in an
+    older distributed copy; legacy projects simply see ``(project, None)``.
+    """
+    try:
+        import election as _election
+    except Exception:  # pragma: no cover - old bundle / partial install
+        return None, None
+    try:
+        project = read_json(project_json_path(pdir))
+    except (OSError, ValueError, SwarmError):
+        return None, None
+    return project, _election.phase(project)
+
+
 def acquire_plan_lease(pdir, project_id, agent_id, client, session_id, config):
-    """Acquire or renew the single-planner lease (A17.3).
+    """Acquire or renew the single-planner lease (A17.3 + v1.12 election).
 
     Returns ``(lease_doc, owner_bool)``. O_EXCL creates, CAS renews; a valid
     lease held by another agent is returned with ``owner=False``.
+
+    Election integration:
+    - campaign/vote: nobody may acquire a planning lease (no planning yet);
+    - integrating: only PROJECT.planner may own it, and the lease carries
+      planner_round/planner_token so a stale round cannot be reused;
+    - execution/legacy: previous behaviour.
     """
+    project, election_phase = _election_project_state(pdir)
+    if election_phase in ("campaign", "vote"):
+        raise SwarmError(
+            "ELECTION_IN_PROGRESS",
+            "planning lease is unavailable during election phase %s; submit a "
+            "platform / vote, then the elected planner acquires it"
+            % election_phase,
+            EXIT_CONFLICT, {"phase": election_phase})
+    planner_agent = (project or {}).get("planner")
+    planner_round = (project or {}).get("planner_round")
+    planner_token = (project or {}).get("planner_token")
+    if election_phase in ("sealed", "integrating"):
+        if planner_agent != agent_id:
+            raise SwarmError(
+                "PLANNER_LEASE_MISMATCH",
+                "only the elected planner %s may acquire the planning lease"
+                % planner_agent,
+                EXIT_CONFLICT,
+                {"planner": planner_agent, "agent_id": agent_id,
+                 "phase": election_phase})
+        lease_election = {"planner_round": planner_round,
+                          "election_token": planner_token}
+    else:
+        lease_election = {}
+
     seconds = plan_lease_seconds(config)
     timeout = lock_timeout_of(config)
     stale = stale_lock_of(config)
@@ -3295,6 +3361,16 @@ def acquire_plan_lease(pdir, project_id, agent_id, client, session_id, config):
             now = now_utc()
             stamp = ts_str(now)
             expiry = ts_add(stamp, seconds)
+            # A lease from an old election round cannot block the new planner.
+            if existing is not None and election_phase in ("sealed", "integrating"):
+                wrong_round = (existing.get("planner_round") not in (None, planner_round)
+                               or existing.get("agent_id") != agent_id)
+                if wrong_round:
+                    try:
+                        plan_lease_path(pdir).unlink()
+                    except OSError:
+                        pass
+                    existing = None
             if existing is None:
                 doc = {
                     "project_id": project_id,
@@ -3306,6 +3382,7 @@ def acquire_plan_lease(pdir, project_id, agent_id, client, session_id, config):
                     "lease_until": expiry,
                     "version": 1,
                 }
+                doc.update(lease_election)
                 try:
                     create_json_exclusive(plan_lease_path(pdir), doc)
                     return doc, True
@@ -3319,6 +3396,7 @@ def acquire_plan_lease(pdir, project_id, agent_id, client, session_id, config):
             renewed["client"] = normalize_client(client)
             renewed["session_id"] = session_id or ""
             renewed["lease_until"] = expiry
+            renewed.update(lease_election)
             if not valid:
                 renewed["token"] = secrets.token_hex(4)
                 renewed["created_at"] = stamp
@@ -3356,7 +3434,42 @@ def release_plan_lease(pdir, agent_id, config=None):
 
 
 def check_planning_lease(pdir, agent_id):
-    """A17.3 guard for creating the FIRST task of a project."""
+    """A17.3 guard for creating the FIRST task of a project (v1.12 election)."""
+    project, election_phase = _election_project_state(pdir)
+    if election_phase in ("campaign", "vote"):
+        raise SwarmError(
+            "ELECTION_IN_PROGRESS",
+            "the project is in election phase %s; tasks cannot be created "
+            "until the elected planner finishes integration" % election_phase,
+            EXIT_CONFLICT, {"phase": election_phase})
+    if election_phase in ("sealed", "integrating"):
+        planner = (project or {}).get("planner")
+        if planner != agent_id:
+            raise SwarmError(
+                "PLANNER_LEASE_MISMATCH",
+                "only the elected planner %s may create the first task" % planner,
+                EXIT_CONFLICT,
+                {"planner": planner, "agent_id": agent_id,
+                 "phase": election_phase})
+        lease = read_plan_lease(pdir)
+        if lease is not None and is_plan_lease_valid(lease):
+            if lease.get("agent_id") != agent_id:
+                raise SwarmError(
+                    "PLANNING_LEASE_HELD",
+                    "project planning lease is held by %s until %s"
+                    % (lease.get("agent_id"), lease.get("lease_until")),
+                    EXIT_CONFLICT,
+                    {"owner": lease.get("agent_id"),
+                     "lease_until": lease.get("lease_until")})
+            if (lease.get("planner_round") != (project or {}).get("planner_round")
+                    or lease.get("election_token") != (project or {}).get("planner_token")):
+                raise SwarmError(
+                    "PLANNER_LEASE_MISMATCH",
+                    "planning lease belongs to a stale election round/token",
+                    EXIT_CONFLICT,
+                    {"planner_round": (project or {}).get("planner_round"),
+                     "lease_round": lease.get("planner_round")})
+        return
     lease = read_plan_lease(pdir)
     if lease is None or not is_plan_lease_valid(lease):
         return
@@ -3370,6 +3483,21 @@ def check_planning_lease(pdir, agent_id):
         EXIT_CONFLICT,
         {"owner": lease.get("agent_id"),
          "lease_until": lease.get("lease_until")})
+
+
+def invalidate_plan_lease(pdir, config=None):
+    """Drop the lease on a new election round (old planner loses authority)."""
+    config = config or DEFAULT_CONFIG
+    with lock(pdir, "project", timeout=lock_timeout_of(config),
+              stale_seconds=stale_lock_of(config)):
+        path = plan_lease_path(pdir)
+        if path.is_file():
+            try:
+                path.unlink()
+                return True
+            except OSError:
+                return False
+    return False
 
 
 def planning_payload(lease, agent_id):

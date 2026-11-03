@@ -19,6 +19,7 @@ import pathlib
 import sys
 
 import swarmlib as lib
+import election as election_mod
 
 
 # --------------------------------------------------------------------------- #
@@ -224,6 +225,19 @@ def _claim_task(pdir, project, task_id, agent, client, session_id, config,
     if task is None:
         raise lib.SwarmError("TASK_NOT_FOUND", "task %r not found" % task_id,
                              lib.EXIT_NOT_FOUND, {"task_id": task_id})
+    if task.get("status") == "needs_approval":
+        target = election_mod.planner_client(project, pdir, config)
+        if target and lib.normalize_client(client) != target:
+            if election_mod.attention_routing_active(project, pdir, config):
+                raise lib.SwarmError(
+                    "ATTENTION_NOT_ROUTED",
+                    "human-approval gate %s must be handled by the planner client %s"
+                    % (task_id, target),
+                    lib.EXIT_POLICY,
+                    {"task_id": task_id, "planner_client": target,
+                     "client": lib.normalize_client(client)})
+            election_mod.mark_attention_fallback(
+                pdir, project, agent, client, session_id, config)
     # CONTRACT 6.3.2 + 11.4: a live claim always wins the conflict path, even if
     # the task status has not been flipped to 'claimed' yet by the winner.
     live = _read_live_claim(pdir, task_id)
@@ -381,6 +395,61 @@ def _claim_task(pdir, project, task_id, agent, client, session_id, config,
 # Commands
 # --------------------------------------------------------------------------- #
 
+def cmd_transfer_gate(args, ctx):
+    """v1.12: planner takes over a human-approval gate from a stale/non-planner holder."""
+    agent = ctx.require_agent()
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    config = ctx.config
+    task_id = args.task
+    lib.ensure_project_writable(project, pdir, "transfer-gate")
+    task = lib.read_task(pdir, task_id)
+    if task.get("status") != "needs_approval":
+        raise lib.SwarmError("ILLEGAL_TRANSITION",
+                             "%s is %r; transfer-gate requires needs_approval"
+                             % (task_id, task.get("status")),
+                             lib.EXIT_USAGE)
+    target = election_mod.planner_client(project, pdir, config)
+    if not target or ctx.client != target:
+        raise lib.SwarmError(
+            "ATTENTION_NOT_ROUTED",
+            "only the planner client %s may take over an approval gate"
+            % (target or "unknown"),
+            lib.EXIT_POLICY,
+            {"task_id": task_id, "planner_client": target,
+             "client": ctx.client})
+    path = lib.claim_path(pdir, task_id)
+    old_holder = None
+    if path.is_file():
+        with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
+                      stale_seconds=lib.stale_lock_of(config)):
+            current = lib.read_json(path)
+            if current and not lib.claim_is_expired(current):
+                old_holder = current.get("agent_id")
+                expired = copy.deepcopy(current)
+                expired["lease_until"] = lib.ts_str()
+                expired["released_at"] = lib.ts_str()
+                expired["release_reason"] = "attention_transfer"
+                expired["version"] = int(current.get("version") or 0) + 1
+                lib.write_json_versioned(path, expired, current.get("version"))
+    lease = int(args.lease or (project.get("policy") or {}).get(
+        "lease_seconds") or lib.config_get(config, "defaults.lease_seconds", 1800))
+    claim, _task = _claim_task(pdir, project, task_id, agent, ctx.client,
+                               ctx.session_id, config, lease, takeover=True)
+    lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
+                   "attention.transferred",
+                   "approval gate %s transferred to planner client %s"
+                   % (task_id, target),
+                   task_id=task_id,
+                   details={"from_agent": old_holder, "to_agent": agent,
+                            "planner_client": target, "reason": args.reason},
+                   config=config)
+    data = {"claim": claim, "task_id": task_id, "task_status": _task.get("status"),
+            "from_agent": old_holder, "to_agent": agent}
+    return lib.Result("claim_task.transfer_gate", project["project_id"], data,
+                      ["transferred %s to %s" % (task_id, agent)])
+
+
 def cmd_claim(args, ctx):
     agent = ctx.require_agent()
     project = ctx.load_project_doc()
@@ -394,6 +463,23 @@ def cmd_claim(args, ctx):
     # because cmd_takeover funnels through here). No deadline -> no change.
     lib.require_deadline_allows_claim(project)
     task_id = args.task
+    # v1.12 attention routing: a human-approval gate may only be claimed by
+    # the planner client (created_by while no election exists/only one client).
+    try:
+        gate_task = lib.read_task(pdir, task_id)
+    except lib.SwarmError:
+        gate_task = None
+    if isinstance(gate_task, dict) and gate_task.get("status") == "needs_approval":
+        target = election_mod.planner_client(project, pdir, config)
+        if (target and ctx.client != target
+                and election_mod.attention_routing_active(project, pdir, config)):
+            raise lib.SwarmError(
+                "ATTENTION_NOT_ROUTED",
+                "human-approval gate %s must be handled by the planner client %s"
+                % (task_id, target),
+                lib.EXIT_POLICY,
+                {"task_id": task_id, "planner_client": target,
+                 "client": ctx.client})
     lib.ensure_agent(pdir, project["project_id"], agent, ctx.client,
                      session_id=ctx.session_id, config=config)
     default_lease = int((project.get("policy") or {}).get(
@@ -821,6 +907,14 @@ def add_subcommands(subparsers, top):
     takeover.add_argument("--lease", type=int)
     takeover.add_argument("--reason", required=True)
     takeover.set_defaults(handler=cmd_takeover)
+
+    transfer_gate = lib.add_subcommand(
+        subparsers, "transfer-gate",
+        "planner client takes over a human-approval gate (v1.12)")
+    transfer_gate.add_argument("--task", required=True)
+    transfer_gate.add_argument("--reason", required=True)
+    transfer_gate.add_argument("--lease", type=int)
+    transfer_gate.set_defaults(handler=cmd_transfer_gate)
 
     renew = lib.add_subcommand(subparsers, "renew", "extend a live lease")
     renew.add_argument("--task", required=True)

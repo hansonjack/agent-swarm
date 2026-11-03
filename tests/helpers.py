@@ -453,10 +453,14 @@ def subprocess_env(extra=None):
     env = {
         key: value
         for key, value in os.environ.items()
-        if key not in ("AGENT_SWARM_HOME", "AGENT_SWARM_AGENT", "AGENT_SWARM_CLIENT", "AGENT_SWARM_SESSION")
+        if key not in ("AGENT_SWARM_HOME", "AGENT_SWARM_AGENT", "AGENT_SWARM_CLIENT",
+                       "AGENT_SWARM_SESSION", "AGENT_SWARM_ELECTION")
     }
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    # v1.12: legacy acceptance tests predate the election; the new election
+    # tests opt in explicitly with AGENT_SWARM_ELECTION=on.
+    env["AGENT_SWARM_ELECTION"] = "off"
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})
     return env

@@ -26,6 +26,7 @@ import sys
 import time
 
 import swarmlib as lib
+import election as election_mod
 
 SHARE_RACE_CHILD = r"""
 import os, sys
@@ -54,7 +55,7 @@ sys.exit(9)
 SCHEMA_NAMES = [
     "project", "task", "event", "claim", "delivery",
     "agent", "handoff", "decision", "pheromone", "config", "note",
-    "approval",
+    "approval", "platform",
 ]
 TEMPLATE_FILES = [
     "project/GOAL.md", "project/PLAN.md", "project/README.md",
@@ -66,7 +67,7 @@ TEMPLATE_FILES = [
 SCRIPT_MODULES = [
     "swarmlib", "init_swarm", "discover_project", "validate_task",
     "claim_task", "publish_event", "validate_delivery", "score_tasks",
-    "board", "approval",
+    "board", "approval", "election",
 ]
 
 
@@ -541,6 +542,86 @@ def cmd_deadline(args, ctx):
     return lib.Result("swarm.deadline", current.get("project_id"), data, lines)
 
 
+def cmd_election(args, ctx):
+    """v1.12 election: status/show/platform/vote/seal/finish."""
+    lib.require_home(ctx.home)
+    project = ctx.load_project_doc()
+    pdir = ctx.pdir()
+    action = getattr(args, "election_command", None) or "status"
+    config = ctx.config
+    if action in ("status", "show"):
+        try:
+            election_mod.tick(pdir, project, ctx.agent_id or "system",
+                              ctx.client or "system", ctx.session_id or "",
+                              config)
+        except lib.SwarmError:
+            pass
+        project = ctx.load_project_doc()
+        data = election_mod.status_payload(pdir, project, config)
+        lines = ["%s election phase=%s round=%s planner=%s"
+                 % (project.get("project_id"), data.get("phase"),
+                    data.get("round"), data.get("planner_client") or "-")]
+        for row in data.get("platforms") or []:
+            lines.append("  platform %s agent=%s score=%s tasks=%s"
+                         % (row["client"], row["agent"], row["score"], row["tasks"]))
+        for row in data.get("ballots") or []:
+            lines.append("  vote %s -> %s" % (row["voter_client"], row["voted_for"]))
+        return lib.Result("swarm.election", project.get("project_id"), data, lines)
+    agent = ctx.require_agent()
+    if action in ("platform", "propose"):
+        path = pathlib.Path(args.file)
+        if not path.is_file():
+            raise lib.SwarmError("USAGE", "platform file not found: %s" % path,
+                                 lib.EXIT_USAGE)
+        doc = lib.read_json(path)
+        written = election_mod.submit_platform(
+            pdir, project, agent, ctx.client or "", ctx.session_id or "",
+            doc, config)
+        data = {"platform": written, "phase": election_mod.phase(
+            ctx.load_project_doc())}
+        return lib.Result("swarm.election.platform", project.get("project_id"),
+                          data, ["platform submitted by %s" % written.get("author_client")])
+    if action == "vote":
+        ballot = election_mod.cast_ballot(
+            pdir, project, agent, ctx.client or "", ctx.session_id or "",
+            args.for_client, args.reason or "", config)
+        data = {"ballot": ballot, "phase": election_mod.phase(
+            ctx.load_project_doc())}
+        return lib.Result("swarm.election.vote", project.get("project_id"),
+                          data, ["vote cast by %s -> %s"
+                                 % (ballot.get("voter_client"),
+                                    ballot.get("voted_for"))])
+    if action == "seal":
+        election_mod.tick(pdir, project, agent, ctx.client or "",
+                          ctx.session_id or "", config)
+        project = ctx.load_project_doc()
+        if election_mod.phase(project) not in (
+                election_mod.PHASE_SEALED, election_mod.PHASE_INTEGRATING,
+                election_mod.PHASE_EXECUTION):
+            raise lib.SwarmError(
+                "ELECTION_IN_PROGRESS",
+                "campaign/vote deadline not reached yet; phase=%s"
+                % election_mod.phase(project),
+                lib.EXIT_CONFLICT,
+                {"phase": election_mod.phase(project)})
+        data = election_mod.status_payload(pdir, project, config)
+        return lib.Result("swarm.election.seal", project.get("project_id"),
+                          data, ["election sealed: %s" % data.get("result")])
+    if action == "finish":
+        sources = [item.strip() for item in (args.sources or "").split(",")
+                   if item.strip()]
+        absorption = None
+        if getattr(args, "absorption", None):
+            absorption = lib.read_json(args.absorption)
+        data = election_mod.finish_integration(
+            pdir, project, agent, ctx.client or "", ctx.session_id or "",
+            config, plan_sources=sources or None, absorption=absorption)
+        return lib.Result("swarm.election.finish", project.get("project_id"),
+                          data, ["integration finished; phase=%s" % data.get("phase")])
+    raise lib.SwarmError("USAGE", "unknown election command %r" % action,
+                         lib.EXIT_USAGE)
+
+
 def cmd_status(args, ctx):
     lib.require_home(ctx.home)
     config = ctx.config
@@ -566,6 +647,11 @@ def cmd_status(args, ctx):
             "name": project.get("name"),
             "status": project.get("status"),
             "phase": project.get("phase"),
+            "planner": project.get("planner"),
+            "planner_client": project.get("planner_client"),
+            "closure_owner": election_mod.closure_owner(project, pdir, config),
+            "election": election_mod.status_payload(pdir, project, config),
+            "misrouted_gates": election_mod.misrouted_gates(pdir, project, config),
             # v1.3 先入后出: immutable first entrant (PROJECT.json.created_by).
             "first_entrant": lib.first_entrant(project),
             "tasks": summary["tasks"],
@@ -849,14 +935,18 @@ def cmd_session_guard(args, ctx):
         })
     for row in approval_state["pending"]:
         pending_approvals.append(dict(row, kind="task"))
-    # v1.3 先入后出: the first entrant (immutable created_by) leaves last.
+    # v1.3 先入后出: created_by remains the immutable first entrant for audit.
+    # v1.12: the last-exit hold-back uses closure_owner (defaults to created_by,
+    # moves with a dead planner without rewriting planning).
     first_entrant = lib.first_entrant(project)
+    closure_owner = election_mod.closure_owner(project, pdir, ctx.config, now)
     is_first = lib.is_first_entrant(project, agent)
+    is_closure = bool(agent and closure_owner == agent)
     peers = lib.active_peers(pdir, agent, ctx.config, now) if agent else []
     force = bool(getattr(args, "force", False))
     base_may_end = status in ("completed", "archived")
-    owner_blocked = bool(base_may_end and is_first and peers and not force)
-    forced_owner_exit = bool(base_may_end and is_first and peers and force)
+    owner_blocked = bool(base_may_end and is_closure and peers and not force)
+    forced_owner_exit = bool(base_may_end and is_closure and peers and force)
     may_end = bool(base_may_end and not owner_blocked)
 
     next_actions = []
@@ -974,6 +1064,11 @@ def cmd_session_guard(args, ctx):
         "agent_id": agent,
         "first_entrant": first_entrant,
         "is_first_entrant": is_first,
+        "closure_owner": closure_owner,
+        "is_closure_owner": is_closure,
+        "planner": project.get("planner"),
+        "planner_client": project.get("planner_client"),
+        "election": election_mod.status_payload(pdir, project, ctx.config),
         "active_peers": peers,
         "my_live_claims": my_live_claims,
         "open_tasks": {
@@ -1200,6 +1295,31 @@ def add_subcommands(subparsers, top):
     agents = lib.add_subcommand(subparsers, "agents",
                                 "agent roster + per-client capacity (A18.2)")
     agents.set_defaults(handler=cmd_agents)
+    election = lib.add_subcommand(
+        subparsers, "election",
+        "campaign/platform/vote/seal/finish (v1.12 pre-planning election)")
+    election_sub = election.add_subparsers(dest="election_command")
+    el_status = election_sub.add_parser("status", parents=[lib.common_parent_parser()], help="election status")
+    el_status.set_defaults(handler=cmd_election)
+    el_show = election_sub.add_parser("show", parents=[lib.common_parent_parser()], help="alias of status")
+    el_show.set_defaults(handler=cmd_election)
+    el_platform = election_sub.add_parser("platform", parents=[lib.common_parent_parser()], help="submit/update a platform")
+    el_platform.add_argument("--file", required=True)
+    el_platform.set_defaults(handler=cmd_election)
+    el_propose = election_sub.add_parser("propose", parents=[lib.common_parent_parser()], help="alias of platform")
+    el_propose.add_argument("--file", required=True)
+    el_propose.set_defaults(handler=cmd_election)
+    el_vote = election_sub.add_parser("vote", parents=[lib.common_parent_parser()], help="cast one vote")
+    el_vote.add_argument("--for", dest="for_client", required=True)
+    el_vote.add_argument("--reason", default="")
+    el_vote.set_defaults(handler=cmd_election)
+    el_seal = election_sub.add_parser("seal", parents=[lib.common_parent_parser()], help="seal if deadlines passed")
+    el_seal.set_defaults(handler=cmd_election)
+    el_finish = election_sub.add_parser("finish", parents=[lib.common_parent_parser()], help="finish plan integration")
+    el_finish.add_argument("--sources", default="")
+    el_finish.add_argument("--absorption")
+    el_finish.set_defaults(handler=cmd_election)
+    election.set_defaults(handler=cmd_election)
     status = lib.add_subcommand(subparsers, "status", "board summary")
     status.set_defaults(handler=cmd_status)
     recover = lib.add_subcommand(

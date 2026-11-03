@@ -25,6 +25,9 @@ description: >
   v1.9 完成评审剩余 P2/P3：锁判活/事件索引/board 恢复、goal-file/follow/claim_errors、
   verify-share 硬链接、交付证据门收紧与自验限制、监控对账/缓存/空数据评估；低中危自验需
   `--allow-self-verify`，证据门拒绝 TODO/裸 `/`/非零 exit。
+  v1.12 内置「预规划竞选制」：空项目先开 campaign，各客户端交 platform，coordinator 一客户端
+  一票选出 planner；当选者吸收各 platform 后 `election finish` 才进入 execution。竞选期不建任务；
+  人工 gate 只路由到 planner client，支持 fallback 与 `transfer-gate`。
   不要用普通待办清单式项目管理替代它——那不会让多个 Agent 形成可验证的蜂群。
 license: Apache-2.0
 ---
@@ -76,6 +79,10 @@ python scripts/discover_project.py enter \
 | 返回值 | 含义 | 你立刻做什么 |
 |---|---|---|
 | `needs_plan: true` | 你是规划租约持有者，项目还没任务 | 分解目标 → 建 5–9 个可独立认领/验收的任务 → `update --goal-file` 补齐验收 → 认领一个开工 |
+| `wait_status: campaign` | 竞选期：你应提交/更新 platform，不能建任务 | 写 `election platform --file platform.json`，然后等 campaign 截止/别的客户端入场 |
+| `wait_status: voting` | 你已交 platform，正在投票 | `swarm.py election vote --for <client>`（一客户端一票，可自投），然后等封盘 |
+| `wait_status: integrating` + `election.planner_client == 你` | 你是当选 planner | 读全部 platform → 整合最终规划 → 建任务 → `swarm.py election finish --sources ...` |
+| `wait_status: integrating` + 你不是 planner | 组阁中，别抢 | 等 execution/任务出现；不要建任务、不要改 goal |
 | `needs_plan: false` + `claimed` | 已有任务板且刚领到任务 | `claim_task.py start` → 开工 |
 | `needs_plan: false` + `candidates` | 有任务板但没自动认领 | 按 `candidates`/`pick` 选一个 → `claim` → 开工 |
 | `planning.owner: false` / `wait_status: planning` | 另一个 Agent 正在规划 | 不要建任务、不要另起计划；`enter --follow` 等任务出现 |
@@ -230,6 +237,28 @@ python scripts/validate_task.py split --project <P> --task T-010 --file children
   进程若中途崩溃，`swarm.py status` 会列出 `stale_intents`，任何 Agent 可跑
   `swarm.py recover --project <P>`：任务已到预期终态 → 只清日志；否则回滚该命令留下的
   孤儿文件。对等蜂群没有中央看门狗——见到 stale_intents 就顺手 recover。
+
+### 0.8 预规划竞选制（v1.12）
+
+空项目第一个客户端 `enter` 时自动开启 campaign（默认 120s；`election.mode=off` 或
+`campaign_window_seconds=0` 关闭）。竞选期**只能写 platform，不能建任务/改 goal/claim**：
+
+1. 入场返回 `wait_status=campaign` → 读 `election` 字段，写一份
+   `platform-<client>.json`（目标 outcomes/验收/约束、≤9 个原子任务草案、≤300 字理由）；
+   `python scripts/swarm.py election platform --file platform.json --project <P> --agent <A> --client <C>`
+2. campaign 截止后进入 voting；有合法 platform 的客户端各投 1 票：
+   `python scripts/swarm.py election vote --for <client> --project <P> --agent <A> --client <C>`
+3. 截止后封盘：`PROJECT.planner/planner_client` 落定；当选者入场拿到 planning lease，
+   读全部 platform、整合去重/目标并集/依赖重构，建任务后用
+   `python scripts/swarm.py election finish --sources <c1,c2,...>` 进入 execution。
+4. 非 planner 在 integrating 期间只等待；execution 后正常 `enter --claim`。迟到者（campaign
+   截止后入场）没有投票权，直接 follow，不要假装重开选举。
+5. 选项：`enter --no-election` 创建时关闭；`AGENT_SWARM_ELECTION=off` 全关；重选举只在
+   规划发布前（planner client stale），platform 跨轮继承；发布后 planner 死亡只转移
+   attention/closure，不重写规划。
+
+竞选期 `validate_task.py create` / `update --goal-file` 返回 `ELECTION_IN_PROGRESS` 是协议门，
+不是故障；不要绕过。详细规则见 `protocols/planner-election.md`。
 
 ## 1. 为什么"同样的输入"能自动汇合
 

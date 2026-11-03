@@ -195,10 +195,10 @@ class MonitorFixture(MonitorFixtureMixin):
             pk = {row[1] for row in cols if row[5]}
             self.assertEqual(pk, {"project_id", "delivery_id"})
             version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
-            self.assertEqual(version, "2")
+            self.assertEqual(version, "3")
         finally:
             conn.close()
-        self.assertEqual(m.migration, {"from": 1, "to": 2})
+        self.assertEqual(m.migration, {"from": 1, "to": 3})
 
     def test_verify_detects_deleted_task(self):
         self.mon.sync(quiet=True)

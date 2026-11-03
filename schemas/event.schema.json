@@ -144,7 +144,20 @@
         "budget.warning",
         "budget.exceeded",
         "error.reported",
-        "task.dropped"
+        "task.dropped",
+        "election.opened",
+        "election.platform_submitted",
+        "election.vote_opened",
+        "election.vote_cast",
+        "election.sealed",
+        "election.acclaimed",
+        "election.fallback",
+        "election.reelected",
+        "planner.transferred",
+        "closure.transferred",
+        "plan.integrated",
+        "attention.fallback",
+        "attention.transferred"
       ],
       "description": "Event type enum (CONTRACT §4.5)."
     }

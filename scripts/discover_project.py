@@ -34,6 +34,7 @@ import sys
 import time
 
 import swarmlib as lib
+import election as election_mod
 
 REUSE_WINDOW_SECONDS = 120
 RELATIONS = ("related", "supersedes", "superseded_by")
@@ -538,6 +539,7 @@ def _build_project_doc(project_id, name, goal, phase, agent_id, config,
             "require_independent_verification_for_high_risk": True,
             "high_impact_actions": ["deploy", "payment", "delete-data", "publish"],
             "allowed_clients": [],
+            "election": election_mod.policy(config),
         },
         "links": [],
         "memory": {"openviking_enabled": bool(openviking_enabled)},
@@ -1565,6 +1567,7 @@ def _parse_enter_options(args):
         "role": role_arg,
         "parent_agent": parent_arg,
         "requested_task": requested_task,
+        "no_election": bool(getattr(args, "no_election", False)),
     }
 
 
@@ -1679,6 +1682,18 @@ def _enter_follow_loop(state):
             state["completed"] = status == "completed"
             break
         tasks, board = _board_snapshot(state["pdir"])
+        election_state = _enter_election_state(
+            state["home"], state["pdir"], fresh_project, state["agent"],
+            state["ctx"], state["config"], board["tasks"])
+        state["election"] = election_state
+        if election_state.get("active"):
+            state["needs_plan"] = bool(election_state.get("needs_plan"))
+            state["planning_lease"] = election_state.get("lease")
+            state["wait_status"] = election_state.get("wait_status")
+            if election_state.get("needs_plan"):
+                break
+            if state["claimed"] is None:
+                continue
         if board["tasks"] > 0:
             lib.release_plan_lease(state["pdir"], state["agent"],
                                    state["config"])
@@ -1739,6 +1754,57 @@ def _enter_follow_loop(state):
 
 
 
+def _enter_election_state(home, pdir, project, agent, ctx, config, tasks_count):
+    """Open/advance election and return entry-time election state.
+
+    Returns ``{active, phase, needs_plan, lease, wait_status, error}``.
+    ``active`` means the normal planning-lease/claim path must be skipped.
+    """
+    if not election_mod.enabled(config, project):
+        return {"active": False, "phase": None}
+    if project.get("status") != "active":
+        return {"active": False, "phase": election_mod.phase(project)}
+    phase = election_mod.phase(project)
+    if phase in (None, election_mod.PHASE_NONE):
+        if tasks_count == 0 and not project.get("planner"):
+            try:
+                election_mod.open_election(
+                    pdir, project, agent, ctx.client, ctx.session_id, config)
+            except lib.SwarmError as exc:
+                return {"active": False, "phase": None, "error": exc}
+        project = lib.load_project(home, project.get("project_id"))
+        phase = election_mod.phase(project)
+    if phase in (election_mod.PHASE_CAMPAIGN, election_mod.PHASE_VOTE,
+                 election_mod.PHASE_SEALED, election_mod.PHASE_INTEGRATING):
+        try:
+            election_mod.tick(pdir, project, agent, ctx.client,
+                              ctx.session_id, config)
+        except lib.SwarmError as exc:
+            return {"active": True, "phase": phase, "error": exc,
+                    "wait_status": election_mod.wait_status(project)}
+        project = lib.load_project(home, project.get("project_id"))
+        phase = election_mod.phase(project)
+        if phase in (election_mod.PHASE_CAMPAIGN, election_mod.PHASE_VOTE):
+            return {"active": True, "phase": phase, "needs_plan": False,
+                    "lease": None, "wait_status": election_mod.wait_status(project)}
+        if phase in (election_mod.PHASE_SEALED, election_mod.PHASE_INTEGRATING):
+            if project.get("planner") == agent:
+                try:
+                    lease, owner = lib.acquire_plan_lease(
+                        pdir, project.get("project_id"), agent, ctx.client,
+                        ctx.session_id, config)
+                except lib.SwarmError as exc:
+                    return {"active": True, "phase": phase, "error": exc,
+                            "needs_plan": True, "lease": None,
+                            "wait_status": election_mod.wait_status(project)}
+                return {"active": True, "phase": phase, "needs_plan": bool(owner),
+                        "lease": lease,
+                        "wait_status": election_mod.wait_status(project)}
+            return {"active": True, "phase": phase, "needs_plan": False,
+                    "lease": None, "wait_status": election_mod.wait_status(project)}
+    return {"active": False, "phase": phase or None}
+
+
 def cmd_enter(args, ctx):
     """A15.2/A16.2/A16.3: one-command entry, async follow, random pickup."""
     agent = ctx.require_agent()
@@ -1767,6 +1833,23 @@ def cmd_enter(args, ctx):
     matched_by = entry["matched_by"]
     matched_project_id = entry["matched_project_id"]
     goal_similarity = entry["goal_similarity"]
+
+    if options.get("no_election"):
+        if action != "created":
+            existing_phase = election_mod.phase(project)
+            if existing_phase not in (None, election_mod.PHASE_NONE,
+                                      election_mod.PHASE_OFF):
+                raise lib.SwarmError(
+                    "ELECTION_IN_PROGRESS",
+                    "--no-election cannot change an existing election; phase=%s"
+                    % existing_phase, lib.EXIT_CONFLICT,
+                    {"phase": existing_phase})
+        else:
+            policy = project.setdefault("policy", {})
+            election_policy = policy.setdefault("election", {})
+            election_policy["mode"] = "off"
+            project = lib.write_json_versioned(
+                lib.project_json_path(pdir), project, project.get("version"))
 
     if action == "created":
         lib.emit_event(pdir, project_id, agent, ctx.client, ctx.session_id,
@@ -1821,19 +1904,38 @@ def cmd_enter(args, ctx):
     project = fresh_project
 
     tasks, board = _board_snapshot(pdir)
+    election_entry = _enter_election_state(
+        home, pdir, project, agent, ctx, config, board["tasks"])
+    election_active = bool(election_entry.get("active"))
+    election_wait = election_entry.get("wait_status")
+    if election_entry.get("error") is not None:
+        # Election advance errors (e.g. deadline seal conflict) must not hide
+        # the entry; expose them in the normal payload instead.
+        election_error = election_entry["error"]
+    else:
+        election_error = None
+    project = lib.load_project(home, project_id)
     # A17.3: one planner per empty project. A18.1: workers never plan.
+    # v1.12: during campaign/vote/integration the normal planning lease is
+    # replaced by election state; only the elected planner may plan.
     planning_lease = None
-    if board["tasks"] == 0 and effective_role != "worker":
+    if election_active:
+        planning_lease = election_entry.get("lease")
+        needs_plan = bool(election_entry.get("needs_plan"))
+        planning = lib.planning_payload(planning_lease, agent)
+    elif board["tasks"] == 0 and effective_role != "worker":
         planning_lease, planning_owner = lib.acquire_plan_lease(
             pdir, project["project_id"], agent, ctx.client, ctx.session_id,
             config)
         needs_plan = planning_owner
+        planning = lib.planning_payload(planning_lease, agent)
     else:
         if effective_role != "worker":
             lib.release_plan_lease(pdir, agent, config)
         planning_lease, planning_owner = lib.read_plan_lease(pdir), False
         needs_plan = False
-    if needs_plan and options["wait_plan"] > 0:
+        planning = lib.planning_payload(planning_lease, agent)
+    if needs_plan and not election_active and options["wait_plan"] > 0:
         deadline = time.monotonic() + options["wait_plan"]
         while time.monotonic() < deadline:
             time.sleep(ENTER_POLL_SECONDS)
@@ -1856,7 +1958,7 @@ def cmd_enter(args, ctx):
     claim_errors = []
     task_assignment = None
     pick_info = _pick_payload(strategy, seed, top_k, None, [])
-    if getattr(args, "claim", False):
+    if getattr(args, "claim", False) and not election_active:
         lease_seconds = _enter_lease_seconds(project, config,
                                              options["lease_override"])
         batch = _enter_claim_attempt(
@@ -1933,6 +2035,29 @@ def cmd_enter(args, ctx):
     wait_status = _enter_wait_status(pdir, board, candidates, claimed,
                                      claim_errors, planning)
     takeover_ready = _enter_takeover_ready(pdir)
+
+    # v1.12: election can advance while the client follows. Re-read it once
+    # before producing the response so wait_status/needs_plan never use a stale
+    # campaign/vote snapshot.
+    if election_active:
+        try:
+            election_now = _enter_election_state(
+                home, pdir, project, agent, ctx, config, board["tasks"])
+        except lib.SwarmError:
+            election_now = {"active": election_active,
+                            "phase": election_mod.phase(project),
+                            "wait_status": election_mod.wait_status(project)}
+        if election_now.get("active"):
+            election_active = True
+            election_wait = election_now.get("wait_status")
+            needs_plan = bool(election_now.get("needs_plan"))
+            planning_lease = election_now.get("lease")
+            planning = lib.planning_payload(planning_lease, agent)
+            if election_wait:
+                wait_status = election_wait
+        else:
+            election_active = False
+            election_wait = None
 
     project = lib.load_project(home, project_id)
     response_goal_key = project.get("goal_key") or goal_key
@@ -2016,6 +2141,8 @@ def cmd_enter(args, ctx):
         "task_assignment": task_assignment,
         "deadline": deadline,
         "project_status": project.get("status"),
+        "election": election_mod.status_payload(pdir, project, config),
+        "election_error": (str(election_error) if election_error is not None else None),
         # v1.3 先入后出: the first entrant (immutable created_by) leaves last.
         "first_entrant": lib.first_entrant(project),
         "is_first_entrant": lib.is_first_entrant(project, agent),
@@ -2170,6 +2297,20 @@ def cmd_update(args, ctx):
         lib.validate_deadline(deadline)
     new_goal = None
     if goal_file:
+        election_phase = election_mod.phase(project)
+        if election_phase in (election_mod.PHASE_CAMPAIGN,
+                              election_mod.PHASE_VOTE):
+            raise lib.SwarmError(
+                "ELECTION_IN_PROGRESS",
+                "goal updates are frozen during election phase %s" % election_phase,
+                lib.EXIT_CONFLICT, {"phase": election_phase})
+        if (election_phase == election_mod.PHASE_INTEGRATING
+                and project.get("planner") != agent):
+            raise lib.SwarmError(
+                "PLANNER_LEASE_MISMATCH",
+                "only the elected planner may update the goal during integration",
+                lib.EXIT_CONFLICT,
+                {"planner": project.get("planner"), "agent": agent})
         new_goal = _read_goal_file(goal_file)
         goal_errors = lib.validate_pointer("project", "/definitions/goal",
                                            new_goal)
@@ -2385,6 +2526,8 @@ def add_enter_arguments(parser):
                         default=None)
     parser.add_argument("--parent-agent", dest="parent_agent")
     parser.add_argument("--task")
+    parser.add_argument("--no-election", dest="no_election", action="store_true",
+                        help="freeze this project as election.mode=off at creation")
 
 
 def add_subcommands(subparsers, top):

@@ -1,0 +1,298 @@
+"""v1.12 pre-planning election / platform / vote / integration tests.
+
+The legacy suite runs with AGENT_SWARM_ELECTION=off (see helpers.subprocess_env);
+these tests opt in explicitly and use a tiny campaign window. Time is advanced by
+calling election.tick(..., now=...) in-process, so no test sleeps.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+
+try:
+    import helpers
+except ImportError:  # direct `python tests/test_election.py`
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import helpers
+
+SCRIPTS = pathlib.Path(__file__).resolve().parent.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import swarmlib as lib
+import election
+
+
+class ElectionTests(helpers.SwarmTestCase):
+    def setUp(self):
+        super().setUp()
+        self.assert_ok(self.cli("init_swarm.py", "init", project=False), "init_swarm")
+        config = json.loads((self.home / "swarm.config.json").read_text(encoding="utf-8"))
+        config.setdefault("defaults", {})["election"] = {
+            "mode": "on",
+            "campaign_window_seconds": 10,
+            "vote_window_seconds": 10,
+            "max_rounds": 3,
+            "require_plan_approval": False,
+            "activity_window_seconds": 60,
+        }
+        (self.home / "swarm.config.json").write_text(
+            json.dumps(config, ensure_ascii=False), encoding="utf-8")
+        self.env = {"AGENT_SWARM_ELECTION": "on"}
+        self.project = None
+
+    # -- helpers -----------------------------------------------------------------
+    def election_cli(self, script, *args, **kwargs):
+        kwargs.setdefault("env", self.env)
+        return self.cli(script, *args, **kwargs)
+
+    def ok(self, result, script):
+        return self.assert_ok(result, script)
+
+    def enter(self, goal, agent, client):
+        body = self.ok(self.election_cli(
+            "discover_project.py", "enter", "--goal-text", goal,
+            agent=agent, client=client, project=False,
+            home=self.home), "discover_project")
+        self.project = body["data"]["project_id"]
+        return body["data"]
+
+    def write_platform(self, client, agent, title):
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        doc = {
+            "platform_id": client,
+            "round": 1,
+            "author_agent": agent,
+            "author_client": client,
+            "version": 1,
+            "updated_at": now,
+            "goal_refinement": {
+                "outcomes": [title],
+                "deliverables": ["out.txt"],
+                "acceptance_criteria": ["out.txt exists"],
+                "constraints": [],
+                "risks": [{"risk": "none", "mitigation": "smoke"}],
+            },
+            "tasks": [{
+                "draft_id": "D1", "title": title, "type": "implementation",
+                "objective": "write out.txt", "inputs": [], "outputs": ["out.txt"],
+                "dependencies": [], "acceptance_criteria": ["out.txt exists"],
+                "required_capabilities": ["implementation"], "estimated_cost": 1,
+                "priority": 50, "risk_level": "low",
+            }],
+            "rationale": "platform %s" % client,
+            "capabilities": ["implementation"],
+            "assumptions": [], "non_goals": [],
+        }
+        path = self.home / ("platform-%s.json" % client)
+        path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def tick(self, seconds):
+        pdir = lib.project_dir(self.home, self.project)
+        project = lib.read_json(lib.project_json_path(pdir))
+        now = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
+        return election.tick(pdir, project, "A-test-01", "other", "",
+                             lib.load_config(self.home), now=now)
+
+    def phase(self):
+        project = lib.load_project(self.home, self.project)
+        return election.phase(project)
+
+    # -- tests -------------------------------------------------------------------
+    def test_campaign_blocks_task_creation(self):
+        data = self.enter("election gate", "A-dsh-host", "dsh")
+        self.assertEqual(data["wait_status"], "campaign")
+        draft = {
+            "title": "must not exist", "type": "implementation",
+            "objective": "blocked during campaign",
+            "inputs": [], "outputs": ["out.txt"], "dependencies": [],
+            "acceptance_criteria": ["never"],
+            "required_capabilities": ["implementation"],
+            "estimated_cost": 1, "priority": 50, "risk_level": "low",
+        }
+        path = self.home / "task-during-campaign.json"
+        path.write_text(json.dumps(draft), encoding="utf-8")
+        result = self.election_cli(
+            "validate_task.py", "create", "--file", str(path), "--ready",
+            agent="A-dsh-host", client="dsh", project=self.project)
+        body = self.assert_failure(result, code="ELECTION_IN_PROGRESS",
+                                   exit_code=3)
+        self.assertEqual(body["error"]["details"]["phase"], "campaign")
+
+    def test_vote_integrate_and_claim(self):
+        goal = "two client election"
+        a = self.enter(goal, "A-dsh-host", "dsh")
+        a["wait_status"] == "campaign"
+        self.ok(self.election_cli(
+            "swarm.py", "election", "platform", "--file",
+            str(self.write_platform("dsh", "A-dsh-host", "dsh plan")),
+            agent="A-dsh-host", client="dsh", project=self.project), "swarm")
+        self.ok(self.election_cli(
+            "discover_project.py", "enter", "--goal-text", goal,
+            agent="A-zcode-host", client="zcode", project=self.project), "discover_project")
+        self.ok(self.election_cli(
+            "swarm.py", "election", "platform", "--file",
+            str(self.write_platform("zcode", "A-zcode-host", "zcode plan")),
+            agent="A-zcode-host", client="zcode", project=self.project), "swarm")
+
+        self.tick(12)
+        self.assertEqual(self.phase(), "vote")
+        self.ok(self.election_cli(
+            "swarm.py", "election", "vote", "--for", "zcode", "--reason", "better",
+            agent="A-dsh-host", client="dsh", project=self.project), "swarm")
+        duplicate = self.election_cli(
+            "swarm.py", "election", "vote", "--for", "dsh", "--reason", "double",
+            agent="A-dsh-host", client="dsh", project=self.project)
+        self.assert_failure(duplicate, code="ELECTION_NOT_ELIGIBLE")
+        self.ok(self.election_cli(
+            "swarm.py", "election", "vote", "--for", "zcode", "--reason", "better",
+            agent="A-zcode-host", client="zcode", project=self.project), "swarm")
+        self.tick(40)
+        self.assertEqual(self.phase(), "integrating")
+        project = lib.load_project(self.home, self.project)
+        self.assertEqual(project["planner_client"], "zcode")
+        self.assertEqual(project["planner"], "A-zcode-host")
+
+        # elected planner gets the planning lease and may create the first task
+        body = self.ok(self.election_cli(
+            "discover_project.py", "enter", "--goal-text", goal,
+            agent="A-zcode-host", client="zcode", project=self.project), "discover_project")
+        self.assertTrue(body["data"]["needs_plan"])
+        task = {
+            "title": "integrated task", "type": "implementation",
+            "objective": "write out.txt", "inputs": [], "outputs": ["out.txt"],
+            "dependencies": [], "acceptance_criteria": ["out.txt exists"],
+            "required_capabilities": ["implementation"],
+            "estimated_cost": 1, "priority": 50, "risk_level": "low",
+        }
+        tpath = self.home / "task.json"
+        tpath.write_text(json.dumps(task), encoding="utf-8")
+        self.ok(self.election_cli(
+            "validate_task.py", "create", "--file", str(tpath), "--ready",
+            agent="A-zcode-host", client="zcode", project=self.project), "validate_task")
+        self.ok(self.election_cli(
+            "swarm.py", "election", "finish", "--sources", "dsh,zcode",
+            agent="A-zcode-host", client="zcode", project=self.project), "swarm")
+        self.assertEqual(self.phase(), "execution")
+        status = self.ok(self.election_cli(
+            "swarm.py", "election", "status", project=self.project), "swarm")
+        self.assertEqual(status["data"]["phase"], "execution")
+        self.assertEqual(status["data"]["plan_sources"], ["dsh", "zcode"])
+
+    def test_staggered_entry_after_deadline_has_no_vote(self):
+        goal = "staggered election"
+        self.enter(goal, "A-dsh-host", "dsh")
+        self.write_platform("dsh", "A-dsh-host", "dsh plan")
+        self.ok(self.election_cli(
+            "swarm.py", "election", "platform", "--file",
+            str(self.home / "platform-dsh.json"),
+            agent="A-dsh-host", client="dsh", project=self.project), "swarm")
+        self.tick(12)  # campaign window passed; only one platform -> acclaim
+        self.assertEqual(self.phase(), "integrating")
+        late = self.ok(self.election_cli(
+            "discover_project.py", "enter", "--goal-text", goal,
+            agent="A-zcode-host", client="zcode", project=self.project), "discover_project")
+        self.assertEqual(late["data"]["wait_status"], "integrating")
+        self.assertFalse(late["data"]["needs_plan"])
+
+    def test_reelect_when_planner_client_stale(self):
+        goal = "reelect election"
+        self.enter(goal, "A-dsh-host", "dsh")
+        self.write_platform("dsh", "A-dsh-host", "dsh plan")
+        self.ok(self.election_cli(
+            "swarm.py", "election", "platform", "--file",
+            str(self.home / "platform-dsh.json"),
+            agent="A-dsh-host", client="dsh", project=self.project), "swarm")
+        self.tick(12)
+        self.assertEqual(self.phase(), "integrating")
+        # Activity window is 60s; jump beyond it. Re-election starts round 2 and
+        # inherits the existing platform instead of waiting for a new one.
+        self.tick(400)
+        self.assertEqual(self.phase(), "campaign")
+        election_doc = election.read_election(
+            lib.project_dir(self.home, self.project), 2)
+        self.assertEqual(election_doc["round"], 2)
+        self.assertEqual(election_doc["inherited_from"], 1)
+        self.assertEqual(len(election.read_platforms(
+            lib.project_dir(self.home, self.project), 2)), 1)
+
+    def test_no_election_flag_keeps_legacy_planner(self):
+        body = self.ok(self.election_cli(
+            "discover_project.py", "enter", "--goal-text", "legacy opt out",
+            "--no-election", agent="A-dsh-host", client="dsh",
+            project=False, home=self.home), "discover_project")
+        data = body["data"]
+        self.assertFalse(data["election"]["enabled"])
+        self.assertTrue(data["needs_plan"])
+        project = lib.load_project(self.home, data["project_id"])
+        self.assertEqual((project.get("policy") or {}).get("election", {}).get("mode"),
+                         "off")
+
+    def test_planner_transfers_gate_claim(self):
+        goal = "gate transfer"
+        self.enter(goal, "A-dsh-host", "dsh")
+        self.tick(12)  # fallback planner dsh
+        self.ok(self.election_cli(
+            "discover_project.py", "enter", "--goal-text", goal,
+            agent="A-zcode-host", client="zcode", project=self.project), "discover_project")
+        pdir = lib.project_dir(self.home, self.project)
+        task = {
+            "task_id": "T-901", "project_id": self.project, "title": "gate transfer",
+            "type": "implementation", "status": "needs_approval",
+            "objective": "ask the user", "inputs": [], "outputs": [],
+            "dependencies": [], "acceptance_criteria": ["approved"],
+            "required_capabilities": [], "estimated_cost": 0, "priority": 50,
+            "risk_level": "low", "claim": None, "result": None,
+            "created_by": "A-dsh-host", "created_at": lib.ts_str(),
+            "updated_at": lib.ts_str(), "version": 1,
+        }
+        lib.write_json(lib.task_path(pdir, "T-901"), task)
+        now = lib.ts_str()
+        claim = {
+            "task_id": "T-901", "project_id": self.project, "claim_seq": 1,
+            "agent_id": "A-zcode-host", "agent_name": "A-zcode-host",
+            "client": "zcode", "session_id": "", "claimed_at": now,
+            "lease_until": lib.ts_add(now, 300), "renewed_at": now,
+            "fencing_token": "fence-1", "status": "active", "takeover_of": None,
+            "release_reason": None, "version": 1,
+        }
+        lib.write_json(lib.claim_path(pdir, "T-901"), claim)
+        result = self.ok(self.election_cli(
+            "claim_task.py", "transfer-gate", "--task", "T-901",
+            "--reason", "planner must ask the user",
+            agent="A-dsh-host", client="dsh", project=self.project), "claim_task")
+        self.assertEqual(result["data"]["from_agent"], "A-zcode-host")
+        self.assertEqual(result["data"]["to_agent"], "A-dsh-host")
+
+    def test_attention_routing_blocks_non_planner_gate(self):
+        goal = "attention routing"
+        self.enter(goal, "A-dsh-host", "dsh")
+        self.tick(12)  # no platform -> fallback planner created_by
+        project = lib.load_project(self.home, self.project)
+        self.assertEqual(project.get("planner_client"), "dsh")
+        # Create a needs_approval gate directly through the library (validated).
+        pdir = lib.project_dir(self.home, self.project)
+        task = {
+            "task_id": "T-900", "project_id": self.project, "title": "gate",
+            "type": "implementation", "status": "needs_approval",
+            "objective": "ask the user", "inputs": [], "outputs": [],
+            "dependencies": [], "acceptance_criteria": ["approved"],
+            "required_capabilities": [], "estimated_cost": 0, "priority": 50,
+            "risk_level": "low", "claim": None, "result": None,
+            "created_by": "A-dsh-host", "created_at": lib.ts_str(),
+            "updated_at": lib.ts_str(), "version": 1,
+        }
+        lib.write_json(lib.task_path(pdir, "T-900"), task)
+        result = self.election_cli(
+            "claim_task.py", "claim", "--task", "T-900",
+            agent="A-zcode-host", client="zcode", project=self.project)
+        self.assert_failure(result, code="ATTENTION_NOT_ROUTED", exit_code=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -148,6 +148,12 @@ def doc_command_sites():
                     if script in PLACEHOLDER_SCRIPTS:
                         continue
                     tail = line[match.end():]
+                    # v1.12: `swarm.py election <sub>` has one more real
+                    # dispatcher level; docs spell `election platform --file`.
+                    if script == "swarm.py" and sub == "election":
+                        nested = re.match(r"\s+([a-z][a-z0-9-]*)", tail)
+                        if nested:
+                            sub = nested.group(1)
                     # stop at the next documented command on the same line
                     nxt = CMD_RE.search(tail)
                     if nxt:

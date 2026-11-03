@@ -163,6 +163,19 @@ python scripts/validate_task.py lint --project P-swarm-3f9a2c --json
 v1.2：项目 `completed` 后 `create/update/transition` 返回 `PROJECT_COMPLETED`（退出 4）；
 `list/show` 仍可读。
 
+## 3b. `swarm.py election`（v1.12 预规划竞选）
+
+| 子命令 | 关键参数 | 作用 |
+|---|---|---|
+| `status` / `show` | `--project` | 只读阶段/截止时间/platforms/ballots/result/planner/misrouted_gates |
+| `platform` / `propose` | `--file`，`--project`，`--agent`，`--client` | campaign 期提交/更新本客户端 platform（O_EXCL/CAS；截止冻结） |
+| `vote` | `--for CLIENT`，`--reason`，`--project`，`--agent`，`--client` | voting 期每客户端 1 票；可自投 |
+| `seal` | `--project`，`--agent`，`--client` | 仅当截止已到：推进 campaign/vote 并封盘 |
+| `finish` | `--sources c1,c2`，`--absorption FILE`，`--project`，`--agent`，`--client` | 当选 planner 整合完成后进入 execution，发 `plan.integrated` |
+
+campaign/vote/integrating 期间 `validate_task.py create` 与 `update --goal-file` 返回
+`ELECTION_IN_PROGRESS`（退出 3）。详见 `protocols/planner-election.md`。
+
 ## 4. `claim_task.py`
 
 | 子命令 | 关键参数 | 作用 |
@@ -175,6 +188,7 @@ v1.2：项目 `completed` 后 `create/update/transition` 返回 `PROJECT_COMPLET
 | `status` | `--task` | 活认领、是否过期、持有人 |
 | `available` | `--limit` | 依赖满足、未认领、非我的任务 + 评分 |
 | `takeover` | `--task`，`--reason` | 显式接管过期租约（等同 `claim --takeover`） |
+| `transfer-gate` | `--task`，`--reason`，`--lease` | v1.12：planner client 把非 planner 持有的 `needs_approval` gate 转给自己（旧 claim 过期留痕，发 `attention.transferred`） |
 
 ```bash
 python scripts/claim_task.py available --project P-swarm-3f9a2c --agent A-dsh-host01 --json

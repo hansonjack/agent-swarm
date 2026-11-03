@@ -38,7 +38,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 import swarmlib as lib  # noqa: E402
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_DB = "monitor/swarm.db"
 STALE_DEFAULT = 900
 DEFAULT_WINDOW = 3600
@@ -75,7 +75,9 @@ CREATE TABLE IF NOT EXISTS projects(
   project_id TEXT PRIMARY KEY, name TEXT, status TEXT, phase TEXT, created_by TEXT,
   owner TEXT, created_at TEXT, created_epoch INTEGER, updated_at TEXT,
   updated_epoch INTEGER, version INTEGER, goal_key TEXT, plan_version INTEGER,
-  goal_json TEXT, policy_json TEXT, raw_json TEXT);
+  goal_json TEXT, policy_json TEXT, raw_json TEXT,
+  planner TEXT, planner_client TEXT, planner_round INTEGER, closure_owner TEXT,
+  election_phase TEXT, election_json TEXT);
 CREATE TABLE IF NOT EXISTS clients(
   client_id TEXT PRIMARY KEY, host TEXT, first_seen TEXT, first_seen_epoch INTEGER,
   last_seen TEXT, last_seen_epoch INTEGER, agents_count INTEGER, last_event_at TEXT);
@@ -166,7 +168,8 @@ FROM clients c;
 DROP VIEW IF EXISTS v_swarms;
 CREATE VIEW v_swarms AS
 SELECT p.project_id, p.name, p.status, p.phase, p.created_at, p.updated_at, p.owner,
-       p.goal_key, p.created_epoch,
+       p.goal_key, p.created_epoch, p.planner, p.planner_client, p.planner_round,
+       p.closure_owner, p.election_phase, p.election_json,
        (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.project_id) AS tasks_total,
        (SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.project_id
           AND t.status='completed') AS tasks_done,
@@ -573,14 +576,19 @@ class Monitor:
         conn.execute(
             "INSERT OR REPLACE INTO projects(project_id,name,status,phase,created_by,owner,"
             "created_at,created_epoch,updated_at,updated_epoch,version,goal_key,plan_version,"
-            "goal_json,policy_json,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "goal_json,policy_json,raw_json,planner,planner_client,planner_round,"
+            "closure_owner,election_phase,election_json) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (pid, project.get("name"), project.get("status"), project.get("phase"),
              project.get("created_by"), project.get("owner"),
              project.get("created_at"), epoch_of(project.get("created_at")),
              project.get("updated_at"), epoch_of(project.get("updated_at")),
              project.get("version"), project.get("goal_key"), project.get("plan_version"),
              jdump(project.get("goal") or {}), jdump(project.get("policy") or {}),
-             jdump(project)))
+             jdump(project), project.get("planner"), project.get("planner_client"),
+             project.get("planner_round"), project.get("closure_owner"),
+             (project.get("election") or {}).get("phase"),
+             jdump(project.get("election") or {})))
         tasks = self._ingest_tasks(conn, pid, pdir, counts)
         seen = {"agents": self._ingest_agents(conn, pid, pdir, counts),
                 "tasks": set(tasks),
@@ -2448,7 +2456,9 @@ def cmd_swarms(args) -> int:
     if not args.json:
         for r in rows:
             r["clients"] = ",".join(r["clients"])
-        _print_table(rows, ["project_id", "name", "status", "phase", "clients", "agents",
+            r["planner"] = r.get("planner_client") or "—"
+        _print_table(rows, ["project_id", "name", "status", "phase", "planner",
+                            "election_phase", "clients", "agents",
                             "wip", "tasks_done", "tasks_total", "progress"])
     return 0
 

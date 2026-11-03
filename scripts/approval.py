@@ -37,6 +37,7 @@ import copy
 import sys
 
 import swarmlib as lib
+import election as election_mod
 
 
 # --------------------------------------------------------------------------- #
@@ -210,6 +211,18 @@ def cmd_ask(args, ctx):
     project, pdir, config = _context(ctx)
     main_task = args.task
     _validate_task_id(main_task)
+    # v1.12 attention routing: only the planner client may ask the user.
+    _target = election_mod.planner_client(project, pdir, config)
+    if _target and ctx.client != _target:
+        if election_mod.attention_routing_active(project, pdir, config):
+            raise lib.SwarmError(
+                "ATTENTION_NOT_ROUTED",
+                "approval questions must be asked by the planner client %s"
+                % _target,
+                lib.EXIT_POLICY,
+                {"planner_client": _target, "client": ctx.client})
+        election_mod.mark_attention_fallback(
+            pdir, project, agent, ctx.client, ctx.session_id, config)
     task_ids = []
     for task_id in [main_task] + _split_task_ids(getattr(args, "also", None)):
         _validate_task_id(task_id)

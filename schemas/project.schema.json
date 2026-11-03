@@ -96,6 +96,101 @@
     "memory": {
       "$ref": "#/definitions/memory",
       "description": "Optional; absent means {\"openviking_enabled\": false}."
+    },
+    "planner": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]*$",
+      "description": "Elected planner coordinator agent (v1.12)."
+    },
+    "planner_client": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Client of the elected planner."
+    },
+    "planner_round": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Election round that elected the planner."
+    },
+    "planner_token": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Random token bound to the planning lease."
+    },
+    "planner_elected_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC timestamp of election seal."
+    },
+    "plan_sources": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true,
+      "description": "Client platforms absorbed by the final plan."
+    },
+    "closure_owner": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]*$",
+      "description": "Agent responsible for last-exit/closure."
+    },
+    "closure_client": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Client of closure_owner."
+    },
+    "election": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Election state mirror (v1.12).",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ]
+        },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "none",
+            "campaign",
+            "vote",
+            "sealed",
+            "integrating",
+            "execution",
+            "off"
+          ]
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "campaign_deadline": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "vote_deadline": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "result_digest": {
+          "type": "string"
+        },
+        "sealed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "opened_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
     }
   },
   "definitions": {

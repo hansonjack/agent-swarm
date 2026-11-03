@@ -133,6 +133,50 @@
           "minimum": 1,
           "maximum": 10,
           "description": "v1.10: rejected-delivery rounds per task before submit is refused and the task must be escalated (needs_approval)."
+        },
+        "election": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "v1.12 pre-planning election / campaign policy.",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "on",
+                "off"
+              ],
+              "description": "auto=freeze on at project creation; off=created_by planner."
+            },
+            "campaign_window_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 900,
+              "description": "Platform campaign window. 0 disables election."
+            },
+            "vote_window_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 300,
+              "description": "Voting window after campaign."
+            },
+            "max_rounds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5,
+              "description": "Max re-election rounds before fallback."
+            },
+            "require_plan_approval": {
+              "type": "boolean",
+              "description": "Require one human approval of the integrated plan."
+            },
+            "activity_window_seconds": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 3600,
+              "description": "Recency window for planner/closure liveness."
+            }
+          }
         }
       }
     },

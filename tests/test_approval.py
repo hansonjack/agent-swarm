@@ -590,9 +590,9 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
         import swarmlib as lib
         self.assertEqual(doctor["data"]["skill_version"], lib.SKILL_VERSION)
-        self.assertEqual(checks["schemas"]["detail"], "12 schemas loaded")
+        self.assertEqual(checks["schemas"]["detail"], "13 schemas loaded")
         self.assertEqual(checks["scripts_import"]["detail"],
-                         "10 modules import cleanly")
+                         "11 modules import cleanly")
 
     def test_legacy_transition_approve_still_works_without_approval_record(self):
         task = self.create_needs_approval_task("Deploy to production")
