@@ -90,9 +90,13 @@ class CliAdapter(InputAdapter):
         command = [resolved] + self.arguments(ctx)
         # Windows npm/pip shims are .cmd/.bat files; CreateProcess cannot run
         # them directly.  Use the fixed COMSPEC wrapper instead of shell=True.
+        # cmd /c needs the whole command line as one string: a list argv makes
+        # Python quote the inner quotes with backslashes, which cmd does not
+        # understand ("'C:\Program' is not recognized..." for claude.CMD).
         if os.name == "nt" and str(resolved).lower().endswith((".cmd", ".bat")):
             comspec = os.environ.get("COMSPEC") or "cmd.exe"
-            command = [comspec, "/d", "/s", "/c", resolved] + self.arguments(ctx)
+            inner = subprocess.list2cmdline([resolved] + self.arguments(ctx))
+            command = '%s /d /s /c "%s"' % (comspec, inner)
         env = dict(os.environ)
         launch = ctx.launch
         env.update({

@@ -190,6 +190,22 @@ v1.13 跨客户端输入自动化（`input-ui-automation-design-20261103.md` 的
 - 测试：新增 `tests/test_input.py`（setup/手动增删、launch 排除 initiator、dry-run、join ack、
   配置校验、adapter probe）；全量 445 项。
 
+v1.13.1 跨客户端自动输入 E2E 修复（2026-11-03 实测）：
+
+- **Windows CLI `.cmd` shim**：`claude.CMD`/`pi.CMD` 路径含空格时，
+  `cmd /d /s /c` 被拆成多个 argv → `'C:\Program' is not recognized`。改为单条命令行字符串
+  `cmd /d /s /c ""C:\Program Files\nodejs\claude.CMD" -p "..."`；Claude Code 端到端输出
+  `AUTOINPUT_OK`。
+- **CDP 注入改为可信输入**：原 `innerText` + 合成 Enter 对 Lexical/ProseMirror（豆包等）无效，
+  发送按钮保持 disabled。改为 `Input.insertText` + 优先点击发送按钮 + 兜底
+  `Input.dispatchKeyEvent` 可信 Enter；Chrome 111+ 需同时加 `--remote-allow-origins=*`。
+- **桌面检测回退**：DSH 实际进程 `DeepSeek Harness.exe`、AutoClaw 实际 `AutoClaw2.exe` 已加入
+  registry；`DesktopAdapter.capability` 在安装路径未检测到时回退到“运行窗口是否存在”，
+  probe 可正常报告窗口/选择器缺失（Electron composer 仍需 CDP）。
+- 实测结论：CLI Claude Code PASS；Pi 输入送达但回复未验证；ZCode/WorkBuddy/豆包/DSH/AutoClaw
+  的 UIA 找不到 composer，需以调试端口重启客户端后走 CDP；千问/OpenCode/Codex 未安装 SKIP。
+  详见 `.research/input-e2e-report-20261103.md`。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）

@@ -157,50 +157,64 @@ def inject(port: int, prompt: str, title_regex="", url_regex="",
                              {"port": port, "title_regex": title_regex})
     cdp = _CDP(target["webSocketDebuggerUrl"])
     try:
-        expression = """
+        # Framework composers (Lexical/ProseMirror/Slate) ignore a synthetic
+        # `input` event with innerText only; the send button stays disabled and
+        # Enter does nothing.  Use trusted CDP input: focus the composer, then
+        # Input.insertText (real input pipeline), then click a real send button
+        # or dispatch a trusted Enter key sequence.
+        focused = cdp.evaluate("""
 (() => {
-  const prompt = %s;
-  const idx = %s;
-  let nodes = [...document.querySelectorAll(
+  const nodes = [...document.querySelectorAll(
     'textarea, input[type="text"], input:not([type]), [contenteditable="true"]'
   )];
-  let visible = nodes.filter(el => !!(el.offsetWidth || el.offsetHeight ||
-                                    el.getClientRects().length));
-  nodes = visible.length ? visible : nodes;
-  let el = idx === null ? nodes[0] : nodes[idx];
+  const visible = nodes.filter(el => !!(el.offsetWidth || el.offsetHeight ||
+                                      el.getClientRects().length));
+  const list = visible.length ? visible : nodes;
+  const idx = %s;
+  const el = idx === null ? list[0] : list[idx];
   if (!el) return {ok:false, reason:'input-not-found'};
   el.focus();
   if (el.isContentEditable) {
-    el.innerText = prompt;
-    el.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'insertText', data:prompt}));
+    el.innerText = '';
   } else {
-    const proto = el.tagName === 'TEXTAREA'
-      ? window.HTMLTextAreaElement.prototype
-      : window.HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (setter && setter.set) setter.set.call(el, prompt);
-    else el.value = prompt;
-    el.dispatchEvent(new Event('input', {bubbles:true}));
-    el.dispatchEvent(new Event('change', {bubbles:true}));
+    el.value = '';
   }
-  // Prefer a visible enabled button near the composer; fall back to Enter.
-  const buttons = [...document.querySelectorAll(
-    'button, [role="button"], [data-testid*="send"], [aria-label*="send" i], [aria-label*="发送"]'
-  )];
-  const button = buttons.find(b => !b.disabled &&
-    (b.innerText || b.getAttribute('aria-label') || '').match(/send|发送|submit/i));
-  if (button) { button.click(); return {ok:true, mode:'button'}; }
-  el.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', code:'Enter',
-    keyCode:13, which:13, bubbles:true, cancelable:true}));
-  return {ok:true, mode:'enter'};
+  return {ok:true, contenteditable: el.isContentEditable === true};
 })()
-""" % (json.dumps(prompt), "null" if input_index is None else int(input_index))
-        result = cdp.evaluate(expression)
-        if not result or not result.get("ok"):
+""" % ("null" if input_index is None else int(input_index)))
+        if not focused or not focused.get("ok"):
             raise lib.SwarmError(
                 "INPUT_CDP_INJECT_FAILED",
-                "CDP could not find/insert into a composer: %s"
-                % (result or {}), lib.EXIT_CONFLICT, {"port": port})
-        return result
+                "CDP could not focus a composer: %s" % (focused or {}),
+                lib.EXIT_CONFLICT, {"port": port})
+        cdp.call("Input.insertText", {"text": prompt})
+        time.sleep(0.3)
+        sent = cdp.evaluate("""
+(() => {
+  const buttons = [...document.querySelectorAll('button, [role="button"]')]
+    .filter(b => !b.disabled && !!(b.offsetWidth || b.offsetHeight));
+  const button = buttons.find(b =>
+    /发送|send|submit|提交/i.test((b.getAttribute('aria-label') || '') + ' ' +
+                                 (b.getAttribute('title') || '') + ' ' +
+                                 (b.innerText || '')));
+  if (button) { button.click(); return {ok:true, mode:'button'}; }
+  return {ok:true, mode:'pending-enter'};
+})()
+""")
+        if not sent or not sent.get("ok"):
+            raise lib.SwarmError("INPUT_CDP_INJECT_FAILED",
+                                 "CDP send step failed: %s" % (sent or {}),
+                                 lib.EXIT_CONFLICT, {"port": port})
+        if sent.get("mode") == "button":
+            return {"ok": True, "mode": "button"}
+        # No labelled send button (icon-only composers like Doubao): trusted
+        # Enter key sequence is handled by the page's own key handler.
+        for phase in ("keyDown", "char", "keyUp"):
+            params = {"type": phase, "key": "Enter", "code": "Enter",
+                      "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}
+            if phase == "char":
+                params["text"] = "\r"
+            cdp.call("Input.dispatchKeyEvent", params)
+        return {"ok": True, "mode": "enter"}
     finally:
         cdp.close()

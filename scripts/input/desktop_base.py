@@ -63,9 +63,24 @@ class DesktopAdapter(InputAdapter):
                                     {"detected": detected, "cdp_port": port,
                                      "target": target.get("title")})
         if not detected.get("detected"):
-            return CapabilityReport(False, self.spec.adapter, self.kind,
-                                    "not installed or executable not found",
-                                    {"detected": detected})
+            # A running window is stronger evidence than an install-path probe:
+            # DSH ships as "DeepSeek Harness.exe" and AutoClaw as
+            # "AutoClaw2.exe", neither found by the default candidate scan.
+            if not windows_uia.available():
+                return CapabilityReport(
+                    False, self.spec.adapter, self.kind,
+                    "not installed or executable not found",
+                    {"detected": detected})
+            window = windows_uia.find_window(
+                self.window_process_names(), self.window_title_regex())
+            if window is None:
+                return CapabilityReport(
+                    False, self.spec.adapter, self.kind,
+                    "not installed or executable not found",
+                    {"detected": detected})
+            return CapabilityReport(True, self.spec.adapter, self.kind, "",
+                                    {"detected": detected,
+                                     "window": repr(window)})
         if not windows_uia.available():
             return CapabilityReport(
                 False, self.spec.adapter, self.kind,

@@ -23,7 +23,8 @@ KNOWN_ADAPTERS = {
 CLIENT_DEFAULTS = [
     {
         "id": "dsh", "display_name": "DSH", "kind": "desktop", "adapter": "dsh",
-        "process_names": ["DSH.exe", "dsh.exe"], "title_regex": "DSH",
+        "process_names": ["DeepSeek Harness.exe", "DSH.exe", "dsh.exe"],
+        "title_regex": "DeepSeek Harness|DSH",
     },
     {
         "id": "zcode", "display_name": "ZCode", "kind": "desktop", "adapter": "zcode",
@@ -40,7 +41,8 @@ CLIENT_DEFAULTS = [
     },
     {
         "id": "zhipu_autoclaw", "display_name": "智谱 AutoClaw", "kind": "desktop",
-        "adapter": "zhipu_autoclaw", "process_names": ["AutoClaw.exe"],
+        "adapter": "zhipu_autoclaw",
+        "process_names": ["AutoClaw2.exe", "AutoClaw.exe"],
         "title_regex": "AutoClaw|智谱",
     },
     {
