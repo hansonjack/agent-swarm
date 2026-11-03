@@ -145,6 +145,43 @@ def probe(port: int, title_regex="", url_regex=""):
         cdp.close()
 
 
+def click_texts(port: int, texts, title_regex="", url_regex=""):
+    """Click visible buttons/tabs whose text matches one of *texts*.
+
+    Used for clients whose composer only appears after selecting a mode
+    (Doubao: 对话 -> 工作). Best effort: missing labels are reported, never
+    treated as a successful click.
+    """
+    if not available():
+        raise dependency_error()
+    target = find_target(port, title_regex, url_regex)
+    if target is None:
+        raise lib.SwarmError("INPUT_CDP_TARGET_NOT_FOUND",
+                             "no Chromium page target matches",
+                             lib.EXIT_NOT_FOUND,
+                             {"port": port, "title_regex": title_regex})
+    conn = _CDP(target["webSocketDebuggerUrl"])
+    clicked = []
+    try:
+        for text in texts:
+            result = conn.evaluate("""
+(() => {
+  const want = %s;
+  const nodes = [...document.querySelectorAll('button,[role="tab"],[role="button"],div,span')];
+  const el = nodes.find(e => !e.disabled && !!(e.offsetWidth || e.offsetHeight) &&
+    (e.innerText || '').trim() === want);
+  if (!el) return {ok:false, reason:'label-not-found'};
+  el.click();
+  return {ok:true, tag: el.tagName};
+})()
+""" % json.dumps(str(text), ensure_ascii=False))
+            clicked.append({"text": text, "result": result})
+            time.sleep(0.6)
+        return {"clicked": clicked}
+    finally:
+        conn.close()
+
+
 def inject(port: int, prompt: str, title_regex="", url_regex="",
            input_index: int | None = None):
     if not available():

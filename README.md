@@ -224,6 +224,21 @@ v1.13.2 跨客户端输入自动化 E2E（登录态）实测修复：
   实测成功；豆包输入可注入且 AI 有回复，但不会执行 `input join`（聊天客户端，非 agent）。
 - 详细报告：`.research/input-e2e-report-20261103.md`。
 
+v1.13.3 跨客户端 E2E 全部打通（登录态 CDP + 客户端专属提示词）：
+
+- **实测 JOINED**：WorkBuddy、ZCode、智谱 AutoClaw、豆包、Pi 全部完成
+  `/agent-swarm --join` → 共享盘 join ack（Claude Code 早前也已 PASS）。
+- **豆包**：聊天客户端对 `/` 命令不友好，且需先选「工作」模式 + 工作目录；新增
+  `input.pre_click_texts`（自动点「工作」）与 `input.prompt_template`（自然语言点名
+  「使用 agent-swarm 技能」并给出 `input join` 命令），实测 JOINED。
+- **Pi**：默认 settings 的 zai/GLM 在 print 模式 401；按用户实际使用配置
+  `launch.arguments = ["--model","deepseek-flash","-p","{entry}","--approve"]`
+  后输出 `PI_OK` 并 JOINED（deepseek 503 时重试一次即可）。
+- **CDP 提示词模板**：`_dispatch_cdp` 用模板渲染后的提示词注入并在 dispatch details
+  返回实际 prompt（此前误报 entry prompt）。
+- 报告与启动器：`.research/input-e2e-report-20261103.md`、
+  `C:\Users\jack\agent-swarm-launchers\`。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）

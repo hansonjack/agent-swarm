@@ -295,7 +295,22 @@ class DesktopAdapter(InputAdapter):
                                   error="INPUT_CDP_NOT_CONFIGURED")
         title = str(self.spec.input.get("cdp_title_regex") or "")
         url = str(self.spec.input.get("cdp_url_regex") or "")
+        prompt = ctx.entry_prompt
+        template = self.spec.input.get("prompt_template")
+        if template:
+            # Doubao (and similar chat-first clients) cannot parse
+            # "/agent-swarm --join"; they need a natural-language instruction
+            # that names the skill explicitly.
+            prompt = str(template)
+            for key, value in (("{launch_id}", ctx.launch_id),
+                               ("{working_directory}", str(ctx.working_directory or "")),
+                               ("{goal_file}", str(ctx.goal_file)),
+                               ("{entry}", ctx.entry_prompt)):
+                prompt = prompt.replace(key, value)
         try:
+            pre_click = self.spec.input.get("pre_click_texts") or []
+            if pre_click:
+                cdp.click_texts(port, [str(item) for item in pre_click], title, url)
             target = cdp.find_target(port, title, url)
         except lib.SwarmError:
             target = None
@@ -311,7 +326,7 @@ class DesktopAdapter(InputAdapter):
                     break
         try:
             result = cdp.inject(
-                port, ctx.entry_prompt, title_regex=title, url_regex=url,
+                port, prompt, title_regex=title, url_regex=url,
                 input_index=self.spec.input.get("cdp_input_index"))
         except lib.SwarmError as exc:
             return DispatchResult(self.client_id, DispatchState.FAILED,
@@ -321,7 +336,7 @@ class DesktopAdapter(InputAdapter):
             self.client_id, DispatchState.SENT,
             "CDP composer submitted; waiting for shared join ack",
             details={"method": "cdp", "port": port, "cdp_result": result,
-                     "prompt": ctx.entry_prompt})
+                     "prompt": prompt})
 
     # -- optional launch -----------------------------------------------------
     def _launch_missing(self, ctx=None) -> bool:

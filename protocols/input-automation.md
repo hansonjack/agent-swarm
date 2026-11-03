@@ -88,3 +88,34 @@ CDP 模式可选依赖 `websocket-client`；它通过 DOM 找到 textarea/conten
 - 不绕过登录/验证码/权限/付费弹窗；
 - 窗口身份不匹配时拒绝注入；
 - 失败隔离，单个客户端失败不取消整体。
+
+## 6. 按客户端配置示例（实测 2026-11-03）
+
+桌面客户端统一先“完全退出 → 默认（已登录）profile + 调试端口重启”，并清掉
+`ELECTRON_RUN_AS_NODE`（DSH 会注入，Electron 会启动即退出）。现成启动器：
+`C:\Users\jack\agent-swarm-launchers\restart-*-cdp.cmd`。
+
+```json
+"workbuddy": {"input": {"method": "cdp", "cdp_port": 9333, "cdp_title_regex": "WorkBuddy"}},
+"zcode":     {"input": {"method": "cdp", "cdp_port": 9334, "cdp_title_regex": "ZCode"}},
+"doubao": {
+  "input": {
+    "method": "cdp", "cdp_port": 9335,
+    "cdp_title_regex": "豆包|Doubao", "cdp_url_regex": "doubao-chat",
+    "pre_click_texts": ["工作"],
+    "prompt_template": "请使用 agent-swarm 技能加入蜂群：读取 D:\\agent-swarm\\SKILL.md，执行 python scripts/swarm.py input join --launch {launch_id} --agent A-doubao-jack --client doubao --working-directory \"{working_directory}\" --json，完成后回复 OK。"
+  }
+},
+"zhipu_autoclaw": {"input": {"method": "cdp", "cdp_port": 9336, "cdp_title_regex": "AutoClaw|zwork"}},
+"pi": {"launch": {"command": "pi", "arguments": ["--model", "deepseek-flash", "-p", "{entry}", "--approve"], "stdin": false}}
+```
+
+注意：
+
+- 豆包是聊天客户端：要人工选「工作」模式和**工作目录**；`pre_click_texts` 只负责点「工作」。
+  提示词必须自然语言点名技能（它不解析 `/agent-swarm --join`）。
+- Pi 的默认 provider 可能与其 print 模式凭证不一致（曾 401）；用 `--model deepseek-flash`
+  显式指定你实际可用的模型。DeepSeek 503 是上游临时错误，重试即可。
+- AutoClaw 的技能路径独立：
+  `%APPDATA%\AutoClaw-official\accounts\<id>\runtime\zwork-agent\skills\agent-swarm`。
+- 历史 skill 备份不要放在任何 skills 目录内，否则会被当成另一个 skill 加载（ZCode 实测）。
