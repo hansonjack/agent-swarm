@@ -56,13 +56,13 @@ def _record_result(home, launch_id, result: DispatchResult):
 
 def _wait_acks(home, launch_id, pending, timeout):
     deadline = time.monotonic() + max(0.0, float(timeout or 0))
-    remaining = dict(pending)
+    remaining = set(pending)
     while remaining and time.monotonic() < deadline:
         for client_id in list(remaining):
             if launch_store.find_acks(home, launch_id, client_id):
                 _record(home, launch_id, client_id, DispatchState.JOINED,
                         "shared join ack observed")
-                remaining.pop(client_id, None)
+                remaining.discard(client_id)
         if remaining:
             time.sleep(0.25)
     return remaining

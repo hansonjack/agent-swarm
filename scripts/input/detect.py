@@ -88,6 +88,21 @@ def detect_client(client_id: str) -> dict:
                 return {"client_id": client_id, "detected": True, "kind": "cli",
                         "executable": path, "command": command,
                         "source": "PATH", "detail": ""}
+        # OpenCode desktop ships its CLI under %APPDATA%; detect the newest
+        # version directory instead of requiring PATH changes.
+        if client_id == "opencode":
+            appdata = os.environ.get("APPDATA")
+            if appdata:
+                base = pathlib.Path(appdata) / "ai.opencode.desktop" / "cli"
+                if base.is_dir():
+                    candidates = sorted(base.glob("*/opencode-cli.exe"),
+                                        reverse=True)
+                    if candidates:
+                        return {"client_id": client_id, "detected": True,
+                                "kind": "cli",
+                                "executable": str(candidates[0]),
+                                "command": "opencode-cli",
+                                "source": "OpenCode desktop", "detail": ""}
         return {"client_id": client_id, "detected": False, "kind": "cli",
                 "executable": "", "command": (spec.get("commands") or [""])[0],
                 "source": "", "detail": "command not found on PATH"}

@@ -7,6 +7,7 @@ input to a running desktop client; that is the explicit launch step.
 from __future__ import annotations
 
 import pathlib
+import shutil
 import sys
 
 import swarmlib as lib
@@ -25,8 +26,12 @@ def _apply_detection(cfg: dict):
             continue
         launch = value.setdefault("launch", {})
         if row.get("kind") == "cli":
-            if row.get("command") and not launch.get("command"):
-                launch["command"] = row["command"]
+            current = str(launch.get("command") or "")
+            if row.get("executable") and (
+                    not current or shutil.which(current) is None):
+                launch["command"] = row["executable"]
+            elif not current:
+                launch["command"] = row.get("command") or ""
         elif row.get("executable") and not launch.get("executable"):
             launch["executable"] = row["executable"]
         value["detected"] = bool(row.get("detected"))

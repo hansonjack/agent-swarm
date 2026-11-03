@@ -52,6 +52,8 @@ def create_launch(home, goal_file, initiator: dict,
     directory.mkdir(parents=True, exist_ok=False)
     (directory / "goal.txt").write_text(text, encoding="utf-8")
     prompt = entry_prompt or ("/agent-swarm --join %s" % launch_id)
+    prompt = (prompt.replace("{launch_id}", launch_id)
+              .replace("{goal_file}", str(directory / "goal.txt")))
     (directory / "entry.txt").write_text(prompt + "\n", encoding="utf-8")
     launch = {
         "launch_id": launch_id,

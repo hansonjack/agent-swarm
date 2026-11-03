@@ -182,6 +182,64 @@ def press_enter() -> None:
     send_keys("{ENTER}")
 
 
+def window_rect(window: WindowRef):
+    """Screen rect from the verified native window handle."""
+    if not hasattr(__import__("ctypes"), "windll"):  # pragma: no cover - non-Windows
+        return None
+    import ctypes
+    from ctypes import wintypes
+    hwnd = getattr(window.native, "NativeWindowHandle", None)
+    if not hwnd:
+        return None
+    rect = wintypes.RECT()
+    if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
+    return (rect.left, rect.top, rect.right, rect.bottom)
+
+
+def focus_window(window: WindowRef) -> bool:
+    """Bring a verified window to the foreground without changing its content."""
+    if not hasattr(__import__("ctypes"), "windll"):  # pragma: no cover
+        return False
+    import ctypes
+    hwnd = getattr(window.native, "NativeWindowHandle", None)
+    if not hwnd:
+        return False
+    user32 = ctypes.windll.user32
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    try:
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    time.sleep(0.15)
+    return user32.GetForegroundWindow() == hwnd
+
+
+def click_relative(window: WindowRef, x_ratio: float, y_ratio: float) -> bool:
+    """Click at a ratio inside the verified window (last-resort keyboard path)."""
+    rect = window_rect(window)
+    if not rect:
+        return False
+    left, top, right, bottom = rect
+    x = int(left + (right - left) * max(0.0, min(1.0, float(x_ratio))))
+    y = int(top + (bottom - top) * max(0.0, min(1.0, float(y_ratio))))
+    # uiautomation's click path is more reliable for Chromium/Electron
+    # windows than raw mouse_event, especially after focus changes.
+    try:
+        _auto.Click(x, y)
+        time.sleep(0.2)
+        return True
+    except Exception:
+        pass
+    import ctypes
+    user32 = ctypes.windll.user32
+    user32.SetCursorPos(x, y)
+    user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+    user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+    time.sleep(0.2)
+    return True
+
+
 def get_clipboard_text() -> str:
     """Read CF_UNICODETEXT; returns empty string when unavailable."""
     if not hasattr(__import__("ctypes"), "windll"):  # pragma: no cover - non-Windows
@@ -193,6 +251,11 @@ def get_clipboard_text() -> str:
     CF_UNICODETEXT = 13
     user32.OpenClipboard.argtypes = [wintypes.HWND]
     user32.OpenClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
     if not user32.OpenClipboard(None):
         return ""
     try:
@@ -222,6 +285,16 @@ def set_clipboard_text(text: str) -> bool:
     data = str(text or "")
     size = (len(data) + 1) * ctypes.sizeof(ctypes.c_wchar)
     user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalFree.argtypes = [wintypes.HANDLE]
     if not user32.OpenClipboard(None):
         return False
     try:
@@ -235,8 +308,7 @@ def set_clipboard_text(text: str) -> bool:
             kernel32.GlobalFree(handle)
             return False
         try:
-            ctypes.memmove(pointer, ctypes.create_unicode_buffer(data),
-                           size)
+            ctypes.memmove(pointer, ctypes.create_unicode_buffer(data), size)
         finally:
             kernel32.GlobalUnlock(handle)
         if not user32.SetClipboardData(CF_UNICODETEXT, handle):
@@ -250,7 +322,7 @@ def set_clipboard_text(text: str) -> bool:
 def paste_clipboard(restore_text: str | None = None) -> None:
     """Send Ctrl+V and optionally restore the previous clipboard."""
     _require()
-    send_keys("^v")
+    send_keys("{Ctrl}v")
     if restore_text is not None:
         time.sleep(0.05)
         set_clipboard_text(restore_text)

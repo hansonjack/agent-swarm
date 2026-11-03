@@ -99,7 +99,9 @@ class DesktopAdapter(InputAdapter):
                                       report.reason, error=report.reason,
                                       details=report.details)
             selectors = self.selectors()
-            if (not selectors.get("automation_ids")
+            method = str(self.spec.input.get("method") or "uia").lower()
+            if (method != "keyboard"
+                    and not selectors.get("automation_ids")
                     and not selectors.get("name_regex")
                     and not bool((self.config.get("input") or {}).get(
                         "allow_heuristic_input", False))):
@@ -125,24 +127,60 @@ class DesktopAdapter(InputAdapter):
                         self.client_id, DispatchState.FAILED,
                         "matching window not found", error="WINDOW_NOT_FOUND",
                         details={"process_names": list(self.window_process_names())})
-            control = windows_uia.find_input(window, self.selectors())
-            if control is None:
-                diagnostic = windows_uia.write_diagnostic(
-                    ctx.home, self.client_id,
-                    {"reason": "input control not found", "probe": self.probe()})
-                return DispatchResult(
-                    self.client_id, DispatchState.SKIP_UNSUPPORTED,
-                    "input control not found; selectors need probing",
-                    error="INPUT_CONTROL_NOT_FOUND",
-                    details={"diagnostic": diagnostic})
+            method = str(self.spec.input.get("method") or "uia").lower()
+            control = None
+            if method != "keyboard":
+                control = windows_uia.find_input(window, self.selectors())
+                if control is None:
+                    diagnostic = windows_uia.write_diagnostic(
+                        ctx.home, self.client_id,
+                        {"reason": "input control not found", "probe": self.probe()})
+                    return DispatchResult(
+                        self.client_id, DispatchState.SKIP_UNSUPPORTED,
+                        "input control not found; selectors need probing",
+                        error="INPUT_CONTROL_NOT_FOUND",
+                        details={"diagnostic": diagnostic})
             # Bring the verified window forward, then inject.
             try:
                 window.native.SetFocus()
             except Exception:
                 pass
-            method = str(self.spec.input.get("method") or "uia").lower()
+            focused = windows_uia.focus_window(window)
+            if not focused:
+                return DispatchResult(
+                    self.client_id, DispatchState.BLOCKED_USER_ACTION,
+                    "could not bring the verified window to the foreground",
+                    error="WINDOW_NOT_FOREGROUND")
             previous_clipboard = windows_uia.get_clipboard_text()
-            if method == "clipboard":
+            if method == "keyboard":
+                shortcut = self.spec.input.get("new_task_shortcut")
+                if shortcut:
+                    windows_uia.send_keys(str(shortcut))
+                    time.sleep(0.8)
+                points = self.spec.input.get("click_points")
+                if not points:
+                    ratio = self.spec.input.get("click_ratio") or [0.5, 0.9]
+                    points = [ratio]
+                for point in points:
+                    try:
+                        rx, ry = float(point[0]), float(point[1])
+                    except (TypeError, ValueError, IndexError):
+                        continue
+                    if not windows_uia.click_relative(window, rx, ry):
+                        return DispatchResult(self.client_id,
+                                              DispatchState.FAILED,
+                                              "could not click the input area",
+                                              error="INPUT_CLICK_FAILED")
+                if not shortcut:
+                    windows_uia.send_keys("{Ctrl}a")
+                    time.sleep(0.05)
+                    windows_uia.send_keys("{DELETE}")
+                if not windows_uia.set_clipboard_text(ctx.entry_prompt):
+                    return DispatchResult(self.client_id, DispatchState.FAILED,
+                                          "could not set clipboard",
+                                          error="CLIPBOARD_ERROR")
+                windows_uia.paste_clipboard(previous_clipboard)
+            elif method == "clipboard":
                 if not windows_uia.set_clipboard_text(ctx.entry_prompt):
                     return DispatchResult(self.client_id, DispatchState.FAILED,
                                           "could not set clipboard",

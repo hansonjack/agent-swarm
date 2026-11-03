@@ -43,7 +43,8 @@ class CliAdapter(InputAdapter):
 
     def arguments(self, ctx):
         args = (self.spec.launch or {}).get("arguments")
-        args = list(args) if isinstance(args, list) else list(self.default_arguments)
+        if not isinstance(args, list) or not args:
+            args = list(self.default_arguments)
         values = {
             "{entry}": ctx.entry_prompt,
             "{launch_id}": ctx.launch_id,
