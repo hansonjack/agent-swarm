@@ -199,10 +199,14 @@ python scripts/swarm.py duplicates --threshold 0.9 --json
 | 看状态 | `python scripts/claim_task.py status --task T-101 --json` | 返回 live claim + `expired` 标志 + holder。 |
 | 释放 | `python scripts/claim_task.py release --task T-101 --reason "handoff to T-108" --json` | fencing 匹配 → 历史 claim 记 `released`，live claim 删除，任务回 `ready`、`claim: null`。 |
 | 提交即交接 | `python scripts/validate_delivery.py submit --task T-101 --file DL.json --json` | v1.11：任务 → `review`，**自动归档 claim / `claim:null` / 释放容量槽**；验收者立刻可 verify；被拒后任务回 `ready` 无 holder，作者或他人可立即 claim。 |
-| 接管 | `python scripts/claim_task.py takeover --task T-101 --reason "holder offline > lease" --json` | 只对**已过期**的 claim 有效；新 `claim_seq = old+1`，`takeover_of = 旧 fencing`。 |
+| 接管 | `python scripts/claim_task.py takeover --task T-101 --reason "holder offline > lease" [--force] --json` | 只对**已过期**的 claim 有效；新 `claim_seq = old+1`，`takeover_of = 旧 fencing`。v1.13.8：同时回收旧持有者的并发槽；若旧持有者在租约过期**之后**仍有心跳（`last_seen > lease_until`），返回 `HOLDER_STILL_ALIVE`(exit 3)——它还活着只是在埋头干活，接管前先沟通或等它释放，确认无法等待时用 `--force` 并写明理由。 |
 
-续租节奏：`claim_renew_seconds`(默认 300s) 一次，且必须在 `lease_until` 前完成。长任务把
-`--lease` 设成剩余工作量的上限，不要为了"保险"申请超长租约（会阻塞别人接管）。
+续租节奏（v1.13.8「租约跟随活性」）：**任何一次成功的 board 触碰（任意 CLI 命令、heartbeat、claim）都会自动续租**
+剩余时间不足 `claim_renew_seconds`（默认 300s）的活租约，结果附在信封 `data.auto_renewed`。因此：
+只要 Agent 还在跑命令，租约就不会过期；租约过期 = Agent 真的停止触碰 board ≥ 一整个租约期。
+已过期的租约**不会**被自动复活——那是接管决策。长任务把 `--lease` 设成剩余工作量的上限，
+不要为了"保险"申请超长租约（会阻塞别人接管）；一次长渲染/长思考（> 租约期）前后各跑一次任意
+board 命令即可保活。`claim_task.py renew` 仍保留用于主动、显式的大幅续租（`--lease` 覆盖）。
 
 `claim_task.py renew` 只更新租约与心跳相关状态；它**不**改变任务业务状态。`start` 才改变业务
 状态（`claimed → in_progress`），且它不刷新租约——开工后仍要按节奏 `renew`。

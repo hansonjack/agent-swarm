@@ -1,6 +1,6 @@
 ---
 name: agent-swarm
-description: 跨客户端自主 Agent 蜂群协议。触发：用户输入 `/agent-swarm <目标>`，或说“用 agent-swarm / 蜂群 / 多 Agent 协作完成……”。各客户端用同一 goal 自动汇合到同一共享项目，自主分解、认领、并行执行、互相验收、接管失败任务；每个客户端 1 个协调者 + 多个 worker。也用于多 Agent 并行、任务板、去重、独立验证与长任务接力。
+description: 跨客户端自主 Agent 蜂群协议。触发：用户输入 `/agent-swarm <目标>`，或说“用 agent-swarm / 蜂群 / 多 Agent 协作完成……”。各客户端用同一 goal 自动汇合到同一共享项目，自主分解、认领、并行执行、互相验收、接管失败任务；每个客户端 1 个协调者 + 多个 worker。也用于多 Agent 并行、任务板、去重、独立验证与长任务接力。v1.13.8：租约跟随活性自动续租 + 接管护栏（拒绝接管仍存活的持有者）。
 ---
 
 # Agent Swarm Protocol
@@ -60,7 +60,7 @@ python scripts/discover_project.py enter \
 | `matched_by: goal_similarity` | 目标与已有项目高度相似，已并入 | 读那个项目的任务板再行动，不要另建项目 |
 | `wait_status: timeout` | 当前没有可领任务 | 执行返回的 `nudge`（§0.3），再 `enter --follow --claim` |
 | `PROJECT_ARCHIVED`（退出 5） | 项目已归档（重复/已合并） | 不要新建项目；读归档原因，向用户报告规范项目 |
-| `takeover_ready` 非空 | 有租约过期的任务 | 读交接记录后按 `recovery.md` 决定是否 `claim --takeover`（不要自动抢） |
+| `takeover_ready` 非空 | 有租约过期的任务 | 读交接记录后按 `recovery.md` 决定是否 `claim --takeover`（不要自动抢）。**先看持有者是否过期后仍有心跳**：`HOLDER_STILL_ALIVE` 表示持有者还活着在干活，等它或沟通，确需强抢用 `takeover --force` 并写明理由 |
 | `stalled: true` / `orphaned_claims` 非空 | 项目有未完成工作但没有活跃 Agent | 你是协调者时**必须恢复**：接管过期认领或 `release`，不要空转等待 |
 | `action: completed` / `wait_status: project_completed` | 项目已完成（或已归档） | **不要建任务/认领/提交**；结束会话并报告（重开需用户显式 `update --status active`） |
 | `approvals.active` 非空 | 已有待用户答复的审批 | **不要重复问用户**；等 holder 答复/过期，或你是 holder 时用 `approval.py answer` 落盘（§0.5） |
@@ -83,7 +83,9 @@ python scripts/discover_project.py enter --goal-file goal.txt --agent <A> --clie
 # ③ 开工
 python scripts/claim_task.py claim --project <P> --task <T> --agent <A> --client <client> --json
 python scripts/claim_task.py start --project <P> --task <T> --agent <A> --json
-# ④ 干活（产物→artifacts/，测试证据→tests/），长步骤每 ≤10 分钟续租
+# ④ 干活（产物→artifacts/，测试证据→tests/）。v1.13.8：任何 board 命令都会自动续租
+#    剩余 <300s 的活租约（信封 data.auto_renewed），长时间只跑一条外部命令（渲染/长思考）
+#    前后各跑一次任意 board 命令即可保活；需要大幅拉长租约时显式 renew
 python scripts/claim_task.py renew --project <P> --task <T> --agent <A> --json
 # ⑤ 有一条可复用结论就广播（不是进度汇报；类型/上限见 §2）
 python scripts/board.py note --project <P> --agent <A> --type FACT \
@@ -438,6 +440,7 @@ discovery 70% / design 50% / implementation 25% / integration 15%。细节以协
 | 错误码 | 动作 |
 |---|---|
 | `CLAIM_TAKEN` / `LEASE_EXPIRED` | 换任务；查产物/交接后再 `claim --takeover` |
+| `HOLDER_STILL_ALIVE` | 持有者过期后仍有心跳＝在干活不是死了：等它/沟通；确需强抢 `takeover --force` 并写明证据 |
 | `LEASE_LOST` | 立即停写，读交接记录 |
 | `VERSION_CONFLICT` | 重读最新版本后重做 |
 | `DEP_UNSATISFIED` / `DEP_CYCLE` / `DEP_FAILED` | 完成依赖/修环/重新规划 |

@@ -377,6 +377,23 @@ def read_live_claim(home, project_id, task_id):
     return read_json_file(project_dir(home, project_id) / "board" / "claims" / ("%s.json" % task_id))
 
 
+def parse_ts(value):
+    """Strict contract-timestamp parse (mirrors swarmlib.parse_ts)."""
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc)
+
+
+def now_utc_ts():
+    return datetime.now(timezone.utc)
+
+
+def claim_expired(claim, now=None):
+    until = claim.get("lease_until")
+    if not isinstance(until, str) or not TS_RE.match(until):
+        return True
+    return parse_ts(until) <= (now or now_utc_ts())
+
+
 def live_claim_files(home, project_id):
     claims = project_dir(home, project_id) / "board" / "claims"
     if not claims.is_dir():

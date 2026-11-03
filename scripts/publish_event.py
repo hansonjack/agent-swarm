@@ -288,15 +288,24 @@ def cmd_heartbeat(args, ctx):
     doc, _created = lib.ensure_agent(pdir, project["project_id"], agent,
                                      ctx.client, session_id=ctx.session_id,
                                      config=config)
-    lib.update_agent_tasks(pdir, agent)
+    # v1.13.8: heartbeat is the liveness signal, so leases follow it. First
+    # heal any current_tasks entries whose claim was retired elsewhere
+    # (takeover/verify); the liveness auto-renew itself runs once at command
+    # dispatch (lib.run) and reports through the envelope's auto_renewed.
+    healed = lib.reconcile_agent_tasks(pdir, agent)
     event = lib.emit_event(pdir, project["project_id"], agent, ctx.client,
                            ctx.session_id, "agent.heartbeat",
                            "heartbeat from %s (%s)" % (agent, ctx.client),
-                           details={"status": doc.get("status")},
+                           details={"status": doc.get("status"),
+                                    "reconciled": healed},
                            config=config)
     data = {"agent_id": agent, "event": event, "skipped": event is None,
-            "last_seen": lib.ts_str()}
+            "last_seen": lib.ts_str(),
+            "reconciled": healed}
     lines = ["heartbeat %s%s" % (agent, " (suppressed)" if event is None else "")]
+    if healed:
+        lines.append("reconciled current_tasks (no live claim): %s"
+                     % ", ".join(healed))
     return lib.Result("publish_event.heartbeat", project["project_id"], data,
                       lines)
 

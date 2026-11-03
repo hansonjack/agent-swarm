@@ -121,6 +121,14 @@ python scripts/claim_task.py takeover --task T-101 --reason "holder last_seen 41
 
 等价命令：`claim_task.py claim --task T-101 --takeover`（只对过期 claim 有效）。
 
+v1.13.8 机器强制护栏（把第 5 节的判定原则落进代码）：
+
+- 旧持有者在 `lease_until` **之后**仍有心跳（`last_seen > lease_until`）→ `HOLDER_STILL_ALIVE`
+  (exit 3)，默认拒绝接管——它活着、在干活，不是死了。确需强抢（如 holder 卡死循环刷心跳）
+  用 `--force` 并在 `--reason` 写清证据；planner 的 `transfer-gate` 不受限。
+- 接管成功的同时回收旧持有者的 `current_tasks` 并发槽；其 `release/renew` 因 `LEASE_LOST`
+  失败时，下一次 heartbeat / claim 的对账自愈也会清掉残留。
+
 内部结果（CONTRACT §6.3 第 5 条）：旧 claim 历史记录置 `expired` 并移入
 `claims/history/<task_id>.<old_seq>.json`；新 `claim_seq = old_seq + 1`；
 `takeover_of = 旧 fencing_token`；任务 CAS 更新；emit `task.taken_over`。

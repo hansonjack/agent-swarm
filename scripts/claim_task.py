@@ -173,6 +173,13 @@ def _concurrency_check(pdir, agent_id, task_id):
         return
     if task_id in (doc.get("current_tasks") or []):
         return
+    # P1-13.8: a takeover/verify elsewhere may have retired one of this
+    # agent's claims without it noticing; heal before enforcing the budget so
+    # stale bookkeeping can never deadlock the agent at max_concurrency.
+    if lib.reconcile_agent_tasks(pdir, agent_id):
+        doc = lib.read_agent(pdir, agent_id)
+        if task_id in (doc.get("current_tasks") or []):
+            return
     max_concurrency = max(int(doc.get("max_concurrency") or 1), 1)
     if len(doc.get("current_tasks") or []) >= max_concurrency:
         raise lib.SwarmError(
@@ -214,8 +221,31 @@ def _reserve_agent_capacity(pdir, agent_id, task_id):
     return True
 
 
+def _holder_last_seen(pdir, live):
+    holder_doc = lib.read_agent(pdir, live.get("agent_id") or "")
+    return (holder_doc or {}).get("last_seen")
+
+
+def _holder_alive_after_expiry(pdir, live):
+    """P1-13.8 guard: did the old holder heartbeat after its lease expired?
+
+    ``last_seen`` newer than ``lease_until`` means the holder was demonstrably
+    alive while its claim lay expired — it is slow/heads-down, not dead.
+    Taking over from it duplicates work (the exact P1-13.8 incident), so the
+    taker must confirm with ``--force`` and own the reason.
+    """
+    holder_doc = lib.read_agent(pdir, live.get("agent_id") or "")
+    if holder_doc is None:
+        return False
+    try:
+        return (lib.parse_ts(holder_doc.get("last_seen"))
+                > lib.parse_ts(live.get("lease_until")))
+    except ValueError:
+        return False
+
+
 def _claim_task(pdir, project, task_id, agent, client, session_id, config,
-                lease_seconds, takeover=False):
+                lease_seconds, takeover=False, force=False):
     """Core atomic claim/takeover. Returns ``(claim, task)``."""
     # v1.2: also guards the internal callers (discover_project enter / retries).
     lib.ensure_project_writable(project, pdir,
@@ -260,6 +290,22 @@ def _claim_task(pdir, project, task_id, agent, client, session_id, config,
                 lib.EXIT_CONFLICT,
                 {"task_id": task_id, "lease_until": live.get("lease_until")})
     _preconditions(pdir, task, project, tasks_by_id, takeover)
+    if takeover and not force:
+        live = _read_live_claim(pdir, task_id)
+        if live is not None and lib.claim_is_expired(live) \
+                and _holder_alive_after_expiry(pdir, live):
+            raise lib.SwarmError(
+                "HOLDER_STILL_ALIVE",
+                "%s lease expired at %s but holder %s was still heartbeating "
+                "after that (last_seen %s); it is working, not dead. Confirm "
+                "with --force and state why the takeover cannot wait, or wait "
+                "for the holder to release/complete"
+                % (task_id, live.get("lease_until"), live.get("agent_id"),
+                   _holder_last_seen(pdir, live)),
+                lib.EXIT_CONFLICT,
+                {"task_id": task_id, "holder": live.get("agent_id"),
+                 "lease_until": live.get("lease_until"),
+                 "holder_last_seen": _holder_last_seen(pdir, live)})
     _concurrency_check(pdir, agent, task_id)
 
     created_claim = False
@@ -347,9 +393,37 @@ def _claim_task(pdir, project, task_id, agent, client, session_id, config,
                         "%s is still held by %s" % (task_id, live.get("agent_id")),
                         lib.EXIT_CONFLICT,
                         {"task_id": task_id, "holder": live.get("agent_id")})
+                if not force and _holder_alive_after_expiry(pdir, live):
+                    raise lib.SwarmError(
+                        "HOLDER_STILL_ALIVE",
+                        "%s lease expired at %s but holder %s was still "
+                        "heartbeating after that (last_seen %s); it is "
+                        "working, not dead. Confirm with --force and state "
+                        "why the takeover cannot wait"
+                        % (task_id, live.get("lease_until"),
+                           live.get("agent_id"),
+                           _holder_last_seen(pdir, live)),
+                        lib.EXIT_CONFLICT,
+                        {"task_id": task_id, "holder": live.get("agent_id"),
+                         "lease_until": live.get("lease_until"),
+                         "holder_last_seen": _holder_last_seen(pdir, live)})
                 old_token = live.get("fencing_token")
                 lib.archive_claim(pdir, live, "expired")
                 lib.claim_path(pdir, task_id).unlink()
+                # P1-13.8: retire the old holder's concurrency slot. Without
+                # this the stale entry sits in current_tasks forever (the old
+                # holder's own release/renew fails with LEASE_LOST before it
+                # can clean up) and can deadlock the agent at
+                # max_concurrency.
+                old_holder = live.get("agent_id")
+                if old_holder and old_holder != agent:
+                    try:
+                        lib.update_agent_tasks(pdir, old_holder,
+                                               remove=task_id)
+                    except Exception:
+                        # best-effort; reconcile on the old holder's next
+                        # heartbeat/claim heals the leftover entry
+                        pass
                 claim = _build_claim(
                     task_id, project["project_id"],
                     int(live.get("claim_seq") or 0) + 1, agent, client,
@@ -435,7 +509,8 @@ def cmd_transfer_gate(args, ctx):
     lease = int(args.lease or (project.get("policy") or {}).get(
         "lease_seconds") or lib.config_get(config, "defaults.lease_seconds", 1800))
     claim, _task = _claim_task(pdir, project, task_id, agent, ctx.client,
-                               ctx.session_id, config, lease, takeover=True)
+                               ctx.session_id, config, lease, takeover=True,
+                               force=True)
     lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
                    "attention.transferred",
                    "approval gate %s transferred to planner client %s"
@@ -456,6 +531,7 @@ def cmd_claim(args, ctx):
     pdir = ctx.pdir()
     config = ctx.config
     takeover = bool(getattr(args, "takeover", False))
+    force = bool(getattr(args, "force", False))
     # v1.2: completed projects are read-only; release/handoff stay allowed.
     lib.ensure_project_writable(project, pdir,
                                 "takeover" if takeover else "claim")
@@ -489,7 +565,8 @@ def cmd_claim(args, ctx):
         raise lib.SwarmError("USAGE", "--lease must be a positive integer",
                              lib.EXIT_USAGE)
     claim, task = _claim_task(pdir, project, task_id, agent, ctx.client,
-                              ctx.session_id, config, lease, takeover=takeover)
+                              ctx.session_id, config, lease, takeover=takeover,
+                              force=force)
     # P0-2 (audit): _claim_task already recorded current_tasks inside the
     # project lock; do not update the agent doc again outside the critical
     # section (that was the racy path).
@@ -523,13 +600,21 @@ def cmd_takeover(args, ctx):
     return result
 
 
+def renew_claim(pdir, project, agent, client, session_id, task_id, lease,
+                config, token=None):
+    """Manual renew: v1.13.8 shared core in swarmlib (also drives the
+    liveness auto-renew), plus the completed-project read-only guard."""
+    lib.ensure_project_writable(project, pdir, "renew")
+    return lib.renew_live_claim(pdir, project["project_id"], agent, client,
+                                session_id, task_id, lease, config,
+                                token=token)
+
+
 def cmd_renew(args, ctx):
     agent = ctx.require_agent()
     project = ctx.load_project_doc()
     pdir = ctx.pdir()
     config = ctx.config
-    # v1.2: renewing work on a completed project would keep it alive forever.
-    lib.ensure_project_writable(project, pdir, "renew")
     task_id = args.task
     token = _fencing_token(args)
     default_lease = int((project.get("policy") or {}).get(
@@ -538,46 +623,9 @@ def cmd_renew(args, ctx):
     if lease <= 0:
         raise lib.SwarmError("USAGE", "--lease must be a positive integer",
                              lib.EXIT_USAGE)
-    with lib.lock(pdir, "task-{}".format(task_id),
-                  timeout=lib.lock_timeout_of(config),
-                  stale_seconds=lib.stale_lock_of(config)):
-        claim = _require_live_claim(pdir, task_id, agent, token)
-        now = lib.ts_str()
-        updated_claim = copy.deepcopy(claim)
-        updated_claim["renewed_at"] = now
-        updated_claim["lease_until"] = lib.ts_add(now, lease)
-        written_claim = lib.write_json_versioned(
-            lib.claim_path(pdir, task_id), updated_claim, claim.get("version"))
-        current = lib.read_task(pdir, task_id)
-        for _ in range(6):
-            if not isinstance(current.get("claim"), dict):
-                raise lib.SwarmError(
-                    "LEASE_LOST",
-                    "%s no longer carries a claim" % task_id,
-                    lib.EXIT_CONFLICT, {"task_id": task_id})
-            if current["claim"].get("fencing_token") != claim["fencing_token"]:
-                raise lib.SwarmError(
-                    "LEASE_LOST",
-                    "%s was taken over by someone else" % task_id,
-                    lib.EXIT_CONFLICT, {"task_id": task_id})
-            merged = copy.deepcopy(current)
-            merged["claim"]["lease_until"] = written_claim["lease_until"]
-            try:
-                lib.write_json_versioned(lib.task_path(pdir, task_id), merged,
-                                         current.get("version"))
-                break
-            except lib.SwarmError as exc:
-                if exc.code != "VERSION_CONFLICT":
-                    raise
-                current = lib.read_task(pdir, task_id)
-    lib.update_agent_tasks(pdir, agent)
-    lib.emit_event(pdir, project["project_id"], agent, ctx.client, ctx.session_id,
-                   "task.renewed",
-                   "renewed %s until %s" % (task_id, written_claim["lease_until"]),
-                   task_id=task_id,
-                   details={"lease_until": written_claim["lease_until"],
-                            "fencing_token": claim["fencing_token"]},
-                   config=config)
+    written_claim = renew_claim(pdir, project, agent, ctx.client,
+                                ctx.session_id, task_id, lease, config,
+                                token=token)
     data = {"claim": written_claim, "task_id": task_id, "lease_seconds": lease}
     lines = ["renewed %s until %s" % (task_id, written_claim["lease_until"])]
     return lib.Result("claim_task.renew", project["project_id"], data, lines)
@@ -906,6 +954,10 @@ def add_subcommands(subparsers, top):
     takeover.add_argument("--task", required=True)
     takeover.add_argument("--lease", type=int)
     takeover.add_argument("--reason", required=True)
+    takeover.add_argument("--force", action="store_true",
+                          dest="force",
+                          help="v1.13.8: override HOLDER_STILL_ALIVE guard "
+                               "(holder heartbeated after lease expiry)")
     takeover.set_defaults(handler=cmd_takeover)
 
     transfer_gate = lib.add_subcommand(

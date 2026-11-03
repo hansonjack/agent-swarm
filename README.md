@@ -100,7 +100,7 @@ v1.9 完成两份评审的剩余 P2/P3（共 391 个测试）：
   limit 校验、`bench` 10 万事件基线；性能冷路径未达标已如实记录。
 
 v1.10 吸收 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT，研究原型）
-的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 448 个测试）：
+的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 459 个测试）：
 
 - **dropped 报告语义**：持单者发现「无需处理」（不可复现/与已完成工作重复/已被替代）时
   `claim_task.py drop --task T --reason`：claim 归档、任务置 `dropped`、原因写进 notes 与
@@ -273,6 +273,24 @@ v1.13.7 监控视图去重（真实蜂群运行发现）：
   出现两行、任务总数虚高。现在只取最新一条 verified delivery。
 - 两个回归测试：多并发 claim 不重复 agent、多 verified delivery 不重复 task。
 - 验证：test_monitor 24/24；真实库 P-goal-68dd48d8b53c T-002 由 2 行恢复为 1 行。
+
+v1.13.8 任务池领取四大修复（真实蜂群 P1-13.8 事故：workbuddy 埋头干活租约过期，dsh-lead
+2~3 分钟内接管并用其半成品重做 T-002/T-004，重复劳动；接管还把 workbuddy 的并发槽占死）：
+
+- **租约跟随活性**：任何一次成功的 board 触碰（任意 CLI 命令）自动续租剩余 < `claim_renew_seconds`
+  （默认 300s）的**活**租约，结果附在信封 `data.auto_renewed`；已过期租约不复活（仍走接管）。
+  事故根因：agent 14:11 续租、14:28 再 claim（刷了 last_seen 但没续第一个租约）、14:41 首租约
+  过期、14:44 被接管。现在只要还在跑命令租约就不会过期；租约过期 = 真死。
+- **takeover 回收旧持有者并发槽**：接管归档旧 claim 时同步从旧持有者 `current_tasks` 移除该
+  任务。之前漏清理 → 事故后 workbuddy `current_tasks=[T-002,T-004]` 永久占满 max_concurrency=2，
+  `release/renew` 又因 LEASE_LOST 失败无法自清，Agent 被永久卡死到 BUDGET_EXCEEDED。
+- **current_tasks 对账自愈**：heartbeat 与并发检查前都会剔除没有活 claim 的 `current_tasks`
+  条目（`reconcile_agent_tasks`），陈年记账再也不能阻塞新认领。
+- **takeover 活性护栏 `HOLDER_STILL_ALIVE`**：旧持有者在租约过期后仍有心跳（`last_seen >
+  lease_until`）时接管默认拒绝（exit 3）——持有者在干活不是死了；确需强抢用 `--force` 并写明
+  理由。真死（过期后无心跳）的接管路径不变。
+- 回归测试 `tests/test_claim_guards.py` 10 例覆盖四个修复点（含事故原样时序：claim A → claim B
+  → A 租约必须被 B 的触碰自动续上）。
 
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
@@ -453,7 +471,7 @@ python scripts/swarm.py duplicates --json
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
 python scripts/swarm.py doctor                       # 全绿（13 schemas / 11 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 448 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
+python -m unittest discover -s tests -v              # 459 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -488,7 +506,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 13 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告**、监控用法、共享 OV 配置 |
-| `tests/` | 448 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
+| `tests/` | 459 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装

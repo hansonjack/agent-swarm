@@ -60,8 +60,10 @@ python scripts/claim_task.py start --task T-101 --reason "begin implementation" 
   转换），claim/fencing 不变，emit `task.updated`；
 - 之后按检查点发 `task.progress`，交付走 `validate_delivery.py submit`。
 
-记住 `fencing_token`；之后每一步写操作前确认租约仍有效。按 `claim_renew_seconds` 续租（`start`
-不刷新租约）：
+记住 `fencing_token`；之后每一步写操作前确认租约仍有效。v1.13.8「租约跟随活性」：任何一次
+board 命令都会自动续租剩余 < `claim_renew_seconds` 的**活**租约（信封 `data.auto_renewed`），
+所以正常干活租约不会过期；`start` 不刷新租约，长时间只跑一条外部命令（渲染/长思考）前后各
+跑一次任意 board 命令保活。需要大幅拉长租约时显式：
 
 ```bash
 python scripts/claim_task.py renew --task T-101 --lease 1800 --json

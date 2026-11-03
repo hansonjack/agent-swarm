@@ -988,7 +988,12 @@ class RecoveryTakeoverTests(SwarmCLITestCase):
         self.assertRegex(str(after.get("lease_until")), helpers.TS_RE)
         self.assertGreater(after.get("lease_until"), before.get("lease_until"),
                            msg="CONTRACT §6.3.6: renew extends the lease")
-        self.assertEqual(helpers.count_events(self.project_dir(), "task.renewed"), 1)
+        # v1.13.8: lease-follows-liveness may add auto renewals (details.auto)
+        # on top of this manual one; the contract pin is one *manual* renew.
+        manual_renews = [event for event in helpers.read_events(self.project_dir())
+                         if event.get("type") == "task.renewed"
+                         and not (event.get("details") or {}).get("auto")]
+        self.assertEqual(len(manual_renews), 1)
 
     def test_expired_lease_takeover_preserves_work_and_fences_old_agent(self):
         artifact = self._write_partial_artifact()

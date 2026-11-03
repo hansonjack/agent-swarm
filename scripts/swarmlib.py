@@ -225,7 +225,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.13.7"
+SKILL_VERSION = "1.13.8"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -2755,6 +2755,208 @@ def update_agent_tasks(pdir, agent_id, add=None, remove=None):
     return update_agent(pdir, agent_id, patch)
 
 
+def live_claims_of(pdir, agent_id):
+    """Live (non-expired) claims currently held by ``agent_id``.
+
+    P1-13.8: a takeover/verify/completion retires a claim without the old
+    holder being involved, so ``current_tasks`` can keep entries whose claim
+    file is gone or was re-issued to someone else. Reconcile paths need the
+    authoritative live set; the claim files are that authority.
+    """
+    held = []
+    for path in sorted((board_dir(pdir) / "claims").glob("*.json")):
+        try:
+            claim = read_json(path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(claim, dict):
+            continue
+        if claim.get("agent_id") != agent_id:
+            continue
+        if claim_is_expired(claim):
+            continue
+        held.append(claim)
+    return held
+
+
+def reconcile_agent_tasks(pdir, agent_id):
+    """Drop ``current_tasks`` entries that no longer have a live claim.
+
+    Best-effort, idempotent self-heal: every entry whose claim file is
+    missing, expired, or held by another agent is removed. Returns the list of
+    removed task ids (empty when nothing needed healing). Callers may run it
+    on heartbeat and before the concurrency check so a stale entry can never
+    deadlock an agent at its ``max_concurrency`` (P1-13.8 incident:
+    ``takeover`` left T-002/T-004 in the old holder's ``current_tasks``
+    forever; with ``max_concurrency == 2`` the agent could claim nothing).
+    """
+    doc = read_agent(pdir, agent_id)
+    if doc is None:
+        return []
+    current = list(doc.get("current_tasks") or [])
+    if not current:
+        return []
+    live_ids = {claim.get("task_id") for claim in live_claims_of(pdir, agent_id)}
+    stale = [task_id for task_id in current if task_id not in live_ids]
+    if not stale:
+        return []
+
+    def patch(agent_doc):
+        remaining = [item for item in (agent_doc.get("current_tasks") or [])
+                     if item in live_ids]
+        agent_doc["current_tasks"] = remaining
+
+    update_agent(pdir, agent_id, patch)
+    return stale
+
+
+def renew_live_claim(pdir, project_id, agent, client, session_id, task_id,
+                     lease_seconds, config, token=None, auto=False):
+    """v1.13.8 core renew path: extend a live lease held by ``agent``.
+
+    Shared by manual ``claim_task.py renew`` and the liveness-driven
+    auto-renew. Takes the task lock, CAS-writes the claim file, syncs the
+    embedded ``task.claim`` and emits ``task.renewed``. Raises SwarmError
+    (LEASE_LOST / LEASE_EXPIRED / CLAIM_TAKEN) when the claim is gone, held
+    by someone else, or already expired.
+    """
+    with lock(pdir, "task-{}".format(task_id),
+              timeout=lock_timeout_of(config),
+              stale_seconds=stale_lock_of(config)):
+        claim = read_json(claim_path(pdir, task_id)) \
+            if claim_path(pdir, task_id).is_file() else None
+        if claim is None:
+            raise SwarmError("LEASE_LOST", "%s has no live claim" % task_id,
+                             EXIT_CONFLICT, {"task_id": task_id})
+        if token and claim.get("fencing_token") != token:
+            raise SwarmError(
+                "LEASE_LOST",
+                "fencing token mismatch for %s (presented %r, live %r)"
+                % (task_id, token, claim.get("fencing_token")),
+                EXIT_CONFLICT,
+                {"task_id": task_id, "presented": token,
+                 "live": claim.get("fencing_token")})
+        if claim.get("agent_id") != agent:
+            raise SwarmError(
+                "LEASE_LOST",
+                "%s is held by %s, not %s"
+                % (task_id, claim.get("agent_id"), agent),
+                EXIT_CONFLICT,
+                {"task_id": task_id, "holder": claim.get("agent_id"),
+                 "actor": agent})
+        if claim_is_expired(claim):
+            raise SwarmError(
+                "LEASE_EXPIRED",
+                "the claim on %s expired at %s; take it over with "
+                "claim_task.py takeover --task %s --reason ..."
+                % (task_id, claim.get("lease_until"), task_id),
+                EXIT_CONFLICT,
+                {"task_id": task_id, "lease_until": claim.get("lease_until")})
+        now = ts_str()
+        updated_claim = copy.deepcopy(claim)
+        updated_claim["renewed_at"] = now
+        updated_claim["lease_until"] = ts_add(now, lease_seconds)
+        written_claim = write_json_versioned(
+            claim_path(pdir, task_id), updated_claim, claim.get("version"))
+        current = read_task(pdir, task_id)
+        for _ in range(6):
+            if not isinstance(current.get("claim"), dict):
+                raise SwarmError(
+                    "LEASE_LOST", "%s no longer carries a claim" % task_id,
+                    EXIT_CONFLICT, {"task_id": task_id})
+            if current["claim"].get("fencing_token") != claim["fencing_token"]:
+                raise SwarmError(
+                    "LEASE_LOST", "%s was taken over by someone else" % task_id,
+                    EXIT_CONFLICT, {"task_id": task_id})
+            merged = copy.deepcopy(current)
+            merged["claim"]["lease_until"] = written_claim["lease_until"]
+            try:
+                write_json_versioned(task_path(pdir, task_id), merged,
+                                     current.get("version"))
+                break
+            except SwarmError as exc:
+                if exc.code != "VERSION_CONFLICT":
+                    raise
+                current = read_task(pdir, task_id)
+    emit_event(pdir, project_id, agent, client, session_id, "task.renewed",
+               "renewed %s until %s" % (task_id, written_claim["lease_until"]),
+               task_id=task_id,
+               details={"lease_until": written_claim["lease_until"],
+                        "fencing_token": claim["fencing_token"],
+                        "auto": auto},
+               config=config)
+    return written_claim
+
+
+def auto_renew_claims(pdir, project, agent, client, session_id, config):
+    """v1.13.8 lease-follows-liveness: renew this agent's live claims that are
+    within ``defaults.claim_renew_seconds`` (default 300s) of expiry.
+
+    The P1-13.8 incident: a heads-down agent renewed at 14:11, claimed another
+    task at 14:28 (refreshing liveness but not the first lease), the first
+    lease expired at 14:41 and a coordinator took the task over at 14:44 —
+    duplicated work, and the takeover left stale ``current_tasks`` behind.
+    Hooking renewal onto every agent touch (ensure_agent/heartbeat) means any
+    observable liveness also keeps the leases alive; a genuinely dead agent
+    stops touching the board, its lease still expires, takeover still works.
+
+    Only *live* claims are extended — an expired claim is a takeover decision,
+    never a silent renewal. Returns ``(renewed, lost)`` task-id lists.
+    """
+    try:
+        ensure_project_writable(project, pdir, "renew")
+    except SwarmError:
+        return [], []
+    window = int(config_get(config, "defaults.claim_renew_seconds", 300))
+    renewed, lost = [], []
+    for claim in live_claims_of(pdir, agent):
+        task_id = claim.get("task_id")
+        try:
+            remaining = (parse_ts(claim.get("lease_until"))
+                         - now_utc()).total_seconds()
+            span = (parse_ts(claim.get("lease_until"))
+                    - parse_ts(claim.get("renewed_at"))).total_seconds()
+        except ValueError:
+            continue
+        # Trigger when half the negotiated span has decayed (capped at the
+        # renew window): an agent touching the board twice per lease period
+        # keeps its claims alive, a fresh claim is never re-written on the
+        # spot, and an explicit short --lease/--renew is respected (its span
+        # is small, so the trigger fires only near its own end).
+        if remaining >= max(min(window, span / 2.0), 1.0):
+            continue
+        # Renew to at least two windows so the post-renew lease sits a full
+        # window above any trigger — otherwise a span <= window would
+        # re-trigger on every command and spam task.renewed events.
+        lease = max(int(span), 2 * window) or int(
+            config_get(config, "defaults.lease_seconds", 1800))
+        try:
+            renew_live_claim(pdir, project.get("project_id"), agent, client,
+                             session_id, task_id, lease, config, auto=True)
+            renewed.append(task_id)
+        except SwarmError:
+            lost.append(task_id)
+    return renewed, lost
+
+
+def _liveness_auto_renew(pdir, project_id, agent_id, client, session_id,
+                         config):
+    """v1.13.8 hook: keep this agent's live leases alive while it touches the
+    board. Best-effort by design — it must never break the host command.
+    """
+    try:
+        claims_dir = board_dir(pdir) / "claims"
+        if not claims_dir.is_dir():
+            return [], []
+        project = read_json(project_json_path(pdir))
+        if not isinstance(project, dict) or not project.get("project_id"):
+            return [], []
+        return auto_renew_claims(pdir, project, agent_id, client, session_id,
+                                 config)
+    except Exception:
+        return [], []
+
+
 def claim_ref(claim):
     """The 7-field claim object embedded in ``task.claim``."""
     return {
@@ -4269,6 +4471,17 @@ def run(script, description, add_subcommands, handler, argv=None):
         result = handler(args, ctx)
         if result is None:
             result = Result(command, ctx.project_id, {}, [])
+        # v1.13.8 lease-follows-liveness: any successful board touch by this
+        # agent also renews its near-expiry live claims (best-effort; never
+        # blocks the host command). A claim at 14:11 + a claim at 14:28 used
+        # to leave the first lease expiring at 14:41 — exactly the P1-13.8
+        # duplicated-work takeover.
+        if ctx.agent_id and ctx.project_id:
+            renewed, _lost = _liveness_auto_renew(
+                ctx.pdir(), ctx.project_id, ctx.agent_id, ctx.client,
+                ctx.session_id, ctx.config)
+            if renewed and isinstance(result.data, dict):
+                result.data.setdefault("auto_renewed", renewed)
         if json_mode:
             _emit_json({
                 "ok": True,
