@@ -277,11 +277,25 @@ class DesktopAdapter(InputAdapter):
             return DispatchResult(self.client_id, DispatchState.SKIP_UNSUPPORTED,
                                   "cdp_port is not configured",
                                   error="INPUT_CDP_NOT_CONFIGURED")
+        title = str(self.spec.input.get("cdp_title_regex") or "")
+        url = str(self.spec.input.get("cdp_url_regex") or "")
+        try:
+            target = cdp.find_target(port, title, url)
+        except lib.SwarmError:
+            target = None
+        if target is None and self._launch_missing():
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                try:
+                    target = cdp.find_target(port, title, url)
+                except lib.SwarmError:
+                    target = None
+                if target is not None:
+                    break
         try:
             result = cdp.inject(
-                port, ctx.entry_prompt,
-                title_regex=str(self.spec.input.get("cdp_title_regex") or ""),
-                url_regex=str(self.spec.input.get("cdp_url_regex") or ""),
+                port, ctx.entry_prompt, title_regex=title, url_regex=url,
                 input_index=self.spec.input.get("cdp_input_index"))
         except lib.SwarmError as exc:
             return DispatchResult(self.client_id, DispatchState.FAILED,
