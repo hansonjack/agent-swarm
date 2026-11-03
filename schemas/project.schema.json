@@ -220,6 +220,11 @@
         "claude-code",
         "codex",
         "doubao",
+        "claude_code",
+        "pi",
+        "opencode",
+        "zhipu_autoclaw",
+        "qianwen_office",
         "other"
       ],
       "description": "Client name enum (CONTRACT §4.7)."

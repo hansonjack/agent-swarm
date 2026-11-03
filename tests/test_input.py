@@ -1,0 +1,119 @@
+"""Input automation layer: setup, launch descriptor, broker, adapters.
+
+Desktop UIA itself is optional (uiautomation/pywinauto may be absent); these
+tests cover the stdlib configuration/dispatch/join plumbing and the adapter
+contracts, not a live Win32 window.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+import unittest
+
+try:
+    import helpers
+except ImportError:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import helpers
+
+SCRIPTS = pathlib.Path(__file__).resolve().parent.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+
+class InputTests(helpers.SwarmTestCase):
+    def setUp(self):
+        super().setUp()
+        self.assert_ok(self.cli("init_swarm.py", "init", "--no-input-setup",
+                                project=False), "init_swarm")
+        self.goal = self.home / "goal.txt"
+        self.goal.write_text("build an input automation smoke project",
+                             encoding="utf-8")
+
+    def input_cli(self, *args, **kwargs):
+        return self.cli("swarm.py", "input", *args, **kwargs)
+
+    def setup(self, *args):
+        body = self.assert_ok(self.input_cli(
+            "setup", "--home", self.home, "--yes", "--json", *args, project=False),
+            "swarm")
+        return body
+
+    def test_setup_writes_ten_clients_and_is_editable(self):
+        body = self.setup("--enable", "dsh,zcode,codex")
+        self.assertEqual(set(body["data"]["enabled"]), {"dsh", "zcode", "codex"})
+        path = self.home / "input" / "clients.json"
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(len(cfg["clients"]), 10)
+        self.assertTrue(cfg["clients"]["dsh"]["enabled"])
+        # manual delete/disable is respected by the next read
+        cfg["clients"]["zcode"]["enabled"] = False
+        cfg["clients"].pop("codex")
+        path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        listed = self.assert_ok(self.input_cli(
+            "list", "--home", self.home, "--json", project=False), "swarm")
+        rows = {row["client_id"]: row for row in listed["data"]["clients"]}
+        self.assertFalse(rows["zcode"]["enabled"])
+        self.assertNotIn("codex", rows)
+
+    def test_launch_excludes_initiator_and_dry_runs(self):
+        self.setup("--enable", "dsh,zcode,claude_code")
+        body = self.assert_ok(self.cli(
+            "swarm.py", "launch", "--home", self.home, "--client", "dsh",
+            "--agent", "A-dsh-host", "--goal-file", str(self.goal),
+            "--targets", "dsh,zcode,claude_code", "--dry-run", "--json",
+            project=False), "swarm")
+        launch_id = body["data"]["launch_id"]
+        self.assertNotIn("dsh", body["data"]["states"])
+        self.assertEqual(body["data"]["states"]["zcode"], "DRY_RUN")
+        launch = json.loads((self.home / "input" / "launches" / launch_id /
+                             "launch.json").read_text(encoding="utf-8"))
+        self.assertEqual(launch["initiator"]["client"], "dsh")
+        self.assertTrue(launch["entry_prompt"].startswith("/agent-swarm --join "))
+        self.assertTrue(launch["goal_sha256"].startswith("sha256:"))
+
+    def test_join_writes_raw_client_ack_and_dispatch_sees_it(self):
+        self.setup("--enable", "dsh,claude_code")
+        body = self.assert_ok(self.cli(
+            "swarm.py", "launch", "--home", self.home, "--client", "dsh",
+            "--agent", "A-dsh-host", "--goal-file", str(self.goal),
+            "--targets", "claude_code", "--dry-run", "--json",
+            project=False), "swarm")
+        launch_id = body["data"]["launch_id"]
+        joined = self.assert_ok(self.input_cli(
+            "join", "--home", self.home, "--launch", launch_id,
+            "--agent", "A-claude-host", "--client", "claude_code", "--json",
+            project=False), "swarm")
+        self.assertEqual(joined["data"]["ack"]["client_id"], "claude_code")
+        dispatched = self.assert_ok(self.input_cli(
+            "dispatch", "--home", self.home, "--launch", launch_id,
+            "--no-verify", "--json", project=False), "swarm")
+        self.assertEqual(dispatched["data"]["states"]["claude_code"], "JOINED")
+
+    def test_validate_rejects_unknown_adapter(self):
+        self.setup("--enable", "dsh")
+        path = self.home / "input" / "clients.json"
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg["clients"]["dsh"]["adapter"] = "not_a_client"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        result = self.input_cli("validate", "--home", self.home, "--json",
+                                project=False)
+        body = self.assert_failure(result, code="INPUT_CONFIG_INVALID",
+                                   exit_code=2)
+        self.assertTrue(body["error"]["details"]["errors"])
+
+    def test_adapters_expose_capability_and_unknown_client_errors(self):
+        body = self.setup("--enable", "dsh,claude_code")
+        probe = self.assert_ok(self.input_cli(
+            "probe", "--home", self.home, "--client", "claude_code", "--json",
+            project=False), "swarm")
+        self.assertEqual(probe["data"]["client_id"], "claude_code")
+        self.assertIn("capability", probe["data"])
+        bad = self.input_cli("probe", "--home", self.home, "--client",
+                             "no_such_client", "--json", project=False)
+        self.assert_failure(bad, code="INPUT_CLIENT_NOT_FOUND", exit_code=4)
+
+
+if __name__ == "__main__":
+    unittest.main()

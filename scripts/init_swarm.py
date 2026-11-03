@@ -56,6 +56,30 @@ def cmd_init(args, ctx):
     lines = ["swarm home: %s%s" % (home, "" if existed else " (created)")]
     if config_created:
         lines.append("wrote %s" % config_path)
+    # v1.13 install-time input setup.  Only prompt on a real terminal and only
+    # when no input config exists; non-interactive/CI installs stay silent.
+    try:
+        from input import registry as input_registry, setup as input_setup
+        should_prompt = (not getattr(args, "no_input_setup", False)
+                         and sys.stdin.isatty()
+                         and not os.environ.get("AGENT_SWARM_NO_INPUT_SETUP")
+                         and not input_registry.config_exists(home))
+        if should_prompt:
+            try:
+                input_setup.configure(home)
+                lines.append("input clients configured (see %s)"
+                             % input_registry.config_path(home))
+            except Exception as exc:  # never fail init because a wizard failed
+                lines.append("input setup skipped: %s" % exc)
+    except Exception:
+        pass
+    try:
+        from input import registry as input_registry
+        if not input_registry.config_exists(home):
+            lines.append("input automation not configured; run "
+                         "`python scripts/swarm.py input setup` to choose clients")
+    except Exception:
+        pass
     return lib.Result("init_swarm.init", None, data, lines)
 
 
@@ -226,6 +250,9 @@ def cmd_check(args, ctx):
 def add_subcommands(subparsers, top):
     init = lib.add_subcommand(subparsers, "init",
                               "create the swarm home (idempotent)")
+    init.add_argument("--no-input-setup", dest="no_input_setup",
+                      action="store_true",
+                      help="do not prompt for client input configuration")
     init.set_defaults(handler=cmd_init)
     check = lib.add_subcommand(subparsers, "check",
                                "verify the swarm home layout and schemas")

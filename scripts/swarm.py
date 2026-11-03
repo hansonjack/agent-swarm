@@ -622,6 +622,129 @@ def cmd_election(args, ctx):
                          lib.EXIT_USAGE)
 
 
+def cmd_input(args, ctx):
+    """Input automation configuration/dispatch/join commands."""
+    from input import broker, launch_store, registry, setup as input_setup
+    lib.require_home(ctx.home)
+    home = pathlib.Path(ctx.home)
+    action = getattr(args, "input_command", None) or "list"
+    if action == "setup":
+        cfg = input_setup.configure(
+            home, enable=getattr(args, "enable", None),
+            disable=getattr(args, "disable", None),
+            yes=bool(getattr(args, "yes", False)),
+            force=bool(getattr(args, "force", False)),
+            non_interactive=bool(getattr(args, "non_interactive", False)))
+        data = {"config": str(registry.config_path(home)),
+                "enabled": [cid for cid, value in (cfg.get("clients") or {}).items()
+                            if isinstance(value, dict) and value.get("enabled")]}
+        return lib.Result("swarm.input.setup", None, data,
+                          ["input configured: %s" % data["config"]])
+    if action in ("list", "status"):
+        if action == "status" and getattr(args, "launch", None):
+            from input import launch_store
+            launch_id = args.launch
+            launch = launch_store.load_launch(home, launch_id)
+            rows = launch_store.read_dispatch(home, launch_id)
+            data = {"launch": launch, "dispatch": rows}
+            lines = ["launch %s status=%s" % (launch_id,
+                                               launch.get("status"))]
+            lines.extend("%s: %s" % (row.get("client_id"), row.get("state"))
+                         for row in rows[-20:])
+            return lib.Result("swarm.input.status", None, data, lines)
+        rows = input_setup.status(home)
+        data = {"clients": rows, "config": str(registry.config_path(home))}
+        lines = ["%s %-14s %-7s enabled=%s"
+                 % ("*" if row.get("enabled") else " ", row.get("client_id"),
+                    row.get("kind"), row.get("enabled")) for row in rows]
+        return lib.Result("swarm.input.list", None, data, lines)
+    if action == "validate":
+        cfg = registry.load_config(home)
+        errors = registry.validate_config(cfg)
+        if errors:
+            raise lib.SwarmError("INPUT_CONFIG_INVALID",
+                                 "input config has %d error(s)" % len(errors),
+                                 lib.EXIT_USAGE, {"errors": errors})
+        return lib.Result("swarm.input.validate", None,
+                          {"config": str(registry.config_path(home)),
+                           "clients": len(cfg.get("clients") or {})},
+                          ["input config valid"])
+    if action in ("probe", "test"):
+        client_id = getattr(args, "client", None)
+        if not client_id:
+            raise lib.SwarmError("USAGE", "--client is required",
+                                 lib.EXIT_USAGE)
+        cfg = registry.load_config(home)
+        data = broker.probe(home, cfg, client_id)
+        return lib.Result("swarm.input.probe", None, data,
+                          ["probe %s: %s" % (client_id, data.get("capability"))])
+    if action == "join":
+        agent = ctx.require_agent()
+        launch_id = getattr(args, "launch", None)
+        if not launch_id:
+            raise lib.SwarmError("USAGE", "--launch is required",
+                                 lib.EXIT_USAGE)
+        # Input client ids include claude_code/opencode etc., which the core
+        # swarm client normalizer may map to "other".  Use the raw --client for
+        # the input ack; the core enter command still receives the same flag.
+        input_client = (getattr(args, "client", None)
+                        or getattr(ctx, "_client_flag", None)
+                        or ctx.client)
+        extra = []
+        if getattr(args, "follow", None):
+            extra.extend(["--follow", str(args.follow)])
+        if getattr(args, "claim", False):
+            extra.append("--claim")
+        data = broker.join_launch(home, launch_id, agent, input_client,
+                                  ctx.session_id or "", extra_args=extra)
+        return lib.Result("swarm.input.join", data.get("project_id"), data,
+                          ["joined launch %s" % launch_id])
+    if action == "dispatch":
+        launch_id = getattr(args, "launch", None)
+        if not launch_id:
+            raise lib.SwarmError("USAGE", "--launch is required",
+                                 lib.EXIT_USAGE)
+        cfg = registry.load_config(home)
+        data = broker.dispatch_launch(
+            home, launch_id, cfg, dry_run=bool(getattr(args, "dry_run", False)),
+            verify=not bool(getattr(args, "no_verify", False)),
+            verify_timeout=getattr(args, "verify_timeout", None))
+        return lib.Result("swarm.input.dispatch", None, data,
+                          ["launch %s: %s" % (launch_id, data.get("status"))])
+    raise lib.SwarmError("USAGE", "unknown input command %r" % action,
+                         lib.EXIT_USAGE)
+
+
+def cmd_launch(args, ctx):
+    """Create a launch descriptor from goal and dispatch it to clients."""
+    from input import broker, launch_store, registry
+    lib.require_home(ctx.home)
+    home = pathlib.Path(ctx.home)
+    goal_file = pathlib.Path(args.goal_file)
+    initiator_client = (getattr(args, "client", None)
+                        or getattr(ctx, "_client_flag", None)
+                        or ctx.client)
+    initiator = {
+        "client": initiator_client,
+        "agent_id": ctx.agent_id or args.agent or "",
+        "session_id": ctx.session_id or "",
+    }
+    targets = [item.strip() for item in (args.targets or "").split(",")
+               if item.strip()]
+    launch = launch_store.create_launch(
+        home, goal_file, initiator, project_id=args.project,
+        targets=targets or None, entry_prompt=args.entry_prompt)
+    cfg = registry.load_config(home)
+    data = broker.dispatch_launch(
+        home, launch["launch_id"], cfg,
+        dry_run=bool(args.dry_run), verify=not bool(args.no_verify),
+        verify_timeout=args.verify_timeout)
+    data["launch"] = launch
+    return lib.Result("swarm.launch", args.project, data,
+                      ["launch %s: %s" % (launch["launch_id"],
+                                          data.get("status"))])
+
+
 def cmd_status(args, ctx):
     lib.require_home(ctx.home)
     config = ctx.config
@@ -1320,6 +1443,60 @@ def add_subcommands(subparsers, top):
     el_finish.add_argument("--absorption")
     el_finish.set_defaults(handler=cmd_election)
     election.set_defaults(handler=cmd_election)
+    launch = lib.add_subcommand(
+        subparsers, "launch",
+        "one-input launch: create launch descriptor and dispatch to clients")
+    launch.add_argument("--goal-file", dest="goal_file", required=True)
+    launch.add_argument("--targets", default="")
+    launch.add_argument("--entry-prompt", dest="entry_prompt")
+    launch.add_argument("--dry-run", dest="dry_run", action="store_true")
+    launch.add_argument("--no-verify", dest="no_verify", action="store_true")
+    launch.add_argument("--verify-timeout", dest="verify_timeout", type=float)
+    launch.set_defaults(handler=cmd_launch)
+
+    input_cmd = lib.add_subcommand(
+        subparsers, "input",
+        "input automation setup, client probe, launch dispatch, join")
+    input_sub = input_cmd.add_subparsers(dest="input_command")
+    in_setup = input_sub.add_parser("setup", parents=[lib.common_parent_parser()],
+                                    help="configure enabled clients")
+    in_setup.add_argument("--enable")
+    in_setup.add_argument("--disable")
+    in_setup.add_argument("--yes", action="store_true")
+    in_setup.add_argument("--force", action="store_true")
+    in_setup.add_argument("--non-interactive", dest="non_interactive",
+                          action="store_true")
+    in_setup.set_defaults(handler=cmd_input)
+    in_list = input_sub.add_parser("list", parents=[lib.common_parent_parser()],
+                                   help="list configured clients")
+    in_list.set_defaults(handler=cmd_input)
+    in_status = input_sub.add_parser("status", parents=[lib.common_parent_parser()],
+                                     help="list configured clients or inspect a launch")
+    in_status.add_argument("--launch")
+    in_status.set_defaults(handler=cmd_input)
+    in_validate = input_sub.add_parser("validate", parents=[lib.common_parent_parser()],
+                                       help="validate input config")
+    in_validate.set_defaults(handler=cmd_input)
+    in_probe = input_sub.add_parser("probe", parents=[lib.common_parent_parser()],
+                                    help="probe one client window/command")
+    in_probe.set_defaults(handler=cmd_input)
+    in_test = input_sub.add_parser("test", parents=[lib.common_parent_parser()],
+                                   help="alias of probe")
+    in_test.set_defaults(handler=cmd_input)
+    in_join = input_sub.add_parser("join", parents=[lib.common_parent_parser()],
+                                   help="join a launch from its goal file")
+    in_join.add_argument("--launch", required=True)
+    in_join.add_argument("--follow", type=float, default=0.0)
+    in_join.add_argument("--claim", action="store_true")
+    in_join.set_defaults(handler=cmd_input)
+    in_dispatch = input_sub.add_parser("dispatch", parents=[lib.common_parent_parser()],
+                                       help="re-dispatch an existing launch")
+    in_dispatch.add_argument("--launch", required=True)
+    in_dispatch.add_argument("--dry-run", dest="dry_run", action="store_true")
+    in_dispatch.add_argument("--no-verify", dest="no_verify", action="store_true")
+    in_dispatch.add_argument("--verify-timeout", dest="verify_timeout", type=float)
+    in_dispatch.set_defaults(handler=cmd_input)
+    input_cmd.set_defaults(handler=cmd_input)
     status = lib.add_subcommand(subparsers, "status", "board summary")
     status.set_defaults(handler=cmd_status)
     recover = lib.add_subcommand(

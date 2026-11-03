@@ -1,0 +1,67 @@
+# 跨客户端输入自动化（v1.13）
+
+> 设计稿见根目录 `input-ui-automation-design-20261103.md`。本协议只描述可执行入口；
+> 任务板/选举/交付协议不变。
+
+## 1. 配置
+
+安装后第一次 `init_swarm.py init` 在交互终端会提示选择客户端；配置写入：
+
+```text
+~/.agent-swarm/input/clients.json
+```
+
+非交互配置：
+
+```bash
+python scripts/swarm.py input setup --enable dsh,zcode,codex --yes
+python scripts/swarm.py input validate
+```
+
+之后可手工增删/禁用 `clients` 中的客户端；下次 launch 直接读取，无需重启。
+
+## 2. 入口客户端
+
+入口客户端先按正常流程 `enter`，然后创建 launch：
+
+```bash
+python scripts/swarm.py launch --goal-file <goal.txt> \
+  --client <client> --agent A-<client>-<host> --project <P> --json
+```
+
+- 排除 initiator，只向配置中 `enabled: true` 的目标分发；
+- 桌面目标：短指令 `/agent-swarm --join L-...`；
+- CLI 目标：后台启动并传短指令；
+- 输出含每个客户端状态：`SENT / JOINED / INPUT_UNCERTAIN / FAILED / SKIP_UNSUPPORTED`。
+
+## 3. 被邀请客户端
+
+收到 `/agent-swarm --join L-...` 后执行：
+
+```bash
+python scripts/swarm.py input join --launch L-... \
+  --agent A-<client>-<host> --client <client> --json
+```
+
+它会读取 launch 的 `goal.txt`，调用现有 `enter --goal-file` 加入同一项目，并写 join ack。
+**只有 join ack 才算成功**；UI 输入框清空/进程启动都不算。
+
+## 4. 查看/排障
+
+```bash
+python scripts/swarm.py input list
+python scripts/swarm.py input probe --client dsh
+python scripts/swarm.py input status
+python scripts/swarm.py input dispatch --launch L-... --dry-run
+```
+
+桌面 UI Automation 依赖可选 `uiautomation`；缺失时桌面 adapter 返回
+`SKIP_UNSUPPORTED`，不会阻塞 CLI 或其他客户端。不要手工重复注入已 JOINED 的客户端。
+
+## 5. 安全
+
+- 只使用本机配置中的 allowlist；
+- 不把完整目标写入剪贴板/日志（只传 launch id）；
+- 不绕过登录/验证码/权限/付费弹窗；
+- 窗口身份不匹配时拒绝注入；
+- 失败隔离，单个客户端失败不取消整体。

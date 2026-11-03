@@ -1,0 +1,201 @@
+"""Shared desktop UI Automation adapter flow.
+
+Client modules only declare stable identity/defaults.  Window discovery,
+foreground handling, input injection, blocker detection and diagnostics are
+shared here so a client fix does not fork the whole automation pipeline.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import subprocess
+import time
+
+import swarmlib as lib
+from .contract import (
+    CapabilityReport, ClientKind, DispatchResult, DispatchState, InputAdapter,
+)
+from . import detect, launch_store, windows_uia
+
+
+class DesktopAdapter(InputAdapter):
+    kind = ClientKind.DESKTOP
+    default_process_names = ()
+    default_title_regex = ""
+    default_control_types = ("Edit", "Document")
+    default_input_name_regex = ""
+
+    # -- capability ---------------------------------------------------------
+    def capability(self) -> CapabilityReport:
+        detected = detect.detect_client(self.client_id)
+        if not detected.get("detected"):
+            return CapabilityReport(False, self.spec.adapter, self.kind,
+                                    "not installed or executable not found",
+                                    {"detected": detected})
+        if not windows_uia.available():
+            return CapabilityReport(
+                False, self.spec.adapter, self.kind,
+                "UI Automation dependency missing (install uiautomation)",
+                {"detected": detected, "dependency": "uiautomation"})
+        window = windows_uia.find_window(
+            self.window_process_names(), self.window_title_regex())
+        if window is None:
+            return CapabilityReport(
+                False, self.spec.adapter, self.kind,
+                "no matching window is currently open",
+                {"detected": detected})
+        return CapabilityReport(True, self.spec.adapter, self.kind, "",
+                                {"detected": detected, "window": repr(window)})
+
+    def window_process_names(self):
+        return tuple(self.spec.window.get("process_names")
+                     or self.default_process_names)
+
+    def window_title_regex(self):
+        return str(self.spec.window.get("title_regex")
+                   or self.default_title_regex)
+
+    def selectors(self):
+        value = dict(self.spec.input.get("selectors") or {})
+        value.setdefault("control_types", list(self.default_control_types))
+        if self.default_input_name_regex:
+            value.setdefault("name_regex", self.default_input_name_regex)
+        return value
+
+    # -- probe --------------------------------------------------------------
+    def probe(self) -> dict:
+        report = self.capability()
+        data = {"client_id": self.client_id, "kind": self.kind,
+                "capability": report.to_dict()}
+        if not report.available:
+            return data
+        try:
+            window = windows_uia.find_window(
+                self.window_process_names(), self.window_title_regex())
+            control = windows_uia.find_input(window, self.selectors())
+            data["window"] = {"title": window.title, "pid": window.process_id,
+                              "process": window.process_name,
+                              "exe": window.executable}
+            data["input_control"] = (repr(control) if control is not None
+                                     else None)
+            data["tree"] = windows_uia.tree_dump(window, limit=120)
+        except lib.SwarmError as exc:
+            data["error"] = {"code": exc.code, "message": exc.message}
+        return data
+
+    # -- dispatch -----------------------------------------------------------
+    def dispatch(self, ctx) -> DispatchResult:
+        if ctx.dry_run:
+            return DispatchResult(self.client_id, DispatchState.DRY_RUN,
+                                  "dry-run: entry prompt not sent",
+                                  details={"prompt": ctx.entry_prompt})
+        try:
+            report = self.capability()
+            if not report.available:
+                # A missing dependency / closed window is a per-client skip,
+                # never a broker-wide failure.
+                return DispatchResult(self.client_id, DispatchState.SKIP_UNSUPPORTED,
+                                      report.reason, error=report.reason,
+                                      details=report.details)
+            selectors = self.selectors()
+            if (not selectors.get("automation_ids")
+                    and not selectors.get("name_regex")
+                    and not bool((self.config.get("input") or {}).get(
+                        "allow_heuristic_input", False))):
+                return DispatchResult(
+                    self.client_id, DispatchState.SKIP_UNSUPPORTED,
+                    "input selectors are not configured; run probe and set "
+                    "input.selectors.automation_ids/name_regex",
+                    error="INPUT_SELECTOR_REQUIRED")
+            window = windows_uia.find_window(
+                self.window_process_names(), self.window_title_regex())
+            if window is None:
+                launched = self._launch_missing()
+                if launched:
+                    deadline = time.monotonic() + 20
+                    while time.monotonic() < deadline:
+                        time.sleep(0.5)
+                        window = windows_uia.find_window(
+                            self.window_process_names(), self.window_title_regex())
+                        if window:
+                            break
+                if window is None:
+                    return DispatchResult(
+                        self.client_id, DispatchState.FAILED,
+                        "matching window not found", error="WINDOW_NOT_FOUND",
+                        details={"process_names": list(self.window_process_names())})
+            control = windows_uia.find_input(window, self.selectors())
+            if control is None:
+                diagnostic = windows_uia.write_diagnostic(
+                    ctx.home, self.client_id,
+                    {"reason": "input control not found", "probe": self.probe()})
+                return DispatchResult(
+                    self.client_id, DispatchState.SKIP_UNSUPPORTED,
+                    "input control not found; selectors need probing",
+                    error="INPUT_CONTROL_NOT_FOUND",
+                    details={"diagnostic": diagnostic})
+            # Bring the verified window forward, then inject.
+            try:
+                window.native.SetFocus()
+            except Exception:
+                pass
+            method = str(self.spec.input.get("method") or "uia").lower()
+            previous_clipboard = windows_uia.get_clipboard_text()
+            if method == "clipboard":
+                if not windows_uia.set_clipboard_text(ctx.entry_prompt):
+                    return DispatchResult(self.client_id, DispatchState.FAILED,
+                                          "could not set clipboard",
+                                          error="CLIPBOARD_ERROR")
+                windows_uia.paste_clipboard(previous_clipboard)
+            else:
+                try:
+                    windows_uia.set_text(control, ctx.entry_prompt)
+                except lib.SwarmError:
+                    if not windows_uia.set_clipboard_text(ctx.entry_prompt):
+                        raise
+                    windows_uia.paste_clipboard(previous_clipboard)
+            windows_uia.press_enter()
+            return DispatchResult(
+                self.client_id, DispatchState.SENT,
+                "entry prompt submitted; waiting for shared join ack",
+                details={"method": method, "window": repr(window),
+                         "prompt": ctx.entry_prompt})
+        except lib.SwarmError as exc:
+            diagnostic = None
+            try:
+                diagnostic = windows_uia.write_diagnostic(
+                    ctx.home, self.client_id,
+                    {"error": {"code": exc.code, "message": exc.message}})
+            except Exception:
+                pass
+            return DispatchResult(self.client_id, DispatchState.FAILED,
+                                  exc.message, error=exc.code,
+                                  details=dict(exc.details or {},
+                                               diagnostic=diagnostic))
+        except Exception as exc:  # never let one client crash the broker
+            return DispatchResult(self.client_id, DispatchState.FAILED,
+                                  "%s: %s" % (type(exc).__name__, exc),
+                                  error="INPUT_INTERNAL")
+
+    # -- verification -------------------------------------------------------
+    def verify(self, ctx, timeout=None):
+        seconds = float(timeout or self.spec.verify.get("timeout_seconds") or 0)
+        ack = launch_store.wait_ack(ctx.home, ctx.launch_id, self.client_id,
+                                    timeout=seconds)
+        return DispatchState.JOINED if ack else DispatchState.INPUT_UNCERTAIN
+
+    # -- optional launch -----------------------------------------------------
+    def _launch_missing(self) -> bool:
+        if not bool(self.spec.raw.get("launch_missing")
+                    or (self.spec.launch or {}).get("launch_missing")):
+            return False
+        executable = str((self.spec.launch or {}).get("executable") or "")
+        if not executable or not pathlib.Path(executable).is_file():
+            return False
+        args = [str(item) for item in (self.spec.launch or {}).get("arguments") or []]
+        try:
+            subprocess.Popen([executable] + args, close_fds=True)
+            return True
+        except OSError:
+            return False

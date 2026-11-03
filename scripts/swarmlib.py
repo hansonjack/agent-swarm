@@ -225,7 +225,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.12.0"
+SKILL_VERSION = "1.13.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -269,7 +269,8 @@ TASK_TYPES = [
 RISK_LEVELS = ["low", "medium", "high"]
 CLAIM_STATUSES = ["active", "released", "expired", "taken_over", "completed"]
 CLIENTS = [
-    "dsh", "zcode", "workbuddy", "qwen", "claude-code", "codex", "doubao", "other",
+    "dsh", "zcode", "workbuddy", "qwen", "claude-code", "codex", "doubao",
+    "claude_code", "pi", "opencode", "zhipu_autoclaw", "qianwen_office", "other",
 ]
 APPROVAL_STATUSES = ["asked", "approved", "rejected", "cancelled", "expired"]
 APPROVAL_DECISIONS = ["approve", "reject"]

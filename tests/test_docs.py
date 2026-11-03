@@ -150,7 +150,7 @@ def doc_command_sites():
                     tail = line[match.end():]
                     # v1.12: `swarm.py election <sub>` has one more real
                     # dispatcher level; docs spell `election platform --file`.
-                    if script == "swarm.py" and sub == "election":
+                    if script == "swarm.py" and sub in ("election", "input"):
                         nested = re.match(r"\s+([a-z][a-z0-9-]*)", tail)
                         if nested:
                             sub = nested.group(1)

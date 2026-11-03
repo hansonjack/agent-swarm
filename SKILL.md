@@ -28,6 +28,9 @@ description: >
   v1.12 内置「预规划竞选制」：空项目先开 campaign，各客户端交 platform，coordinator 一客户端
   一票选出 planner；当选者吸收各 platform 后 `election finish` 才进入 execution。竞选期不建任务；
   人工 gate 只路由到 planner client，支持 fallback 与 `transfer-gate`。
+  v1.13 内置「一次输入自动分发」：入口客户端 `swarm.py launch` 创建 launch；桌面 UIA/CLI 自动
+  注入短 join 指令，其他客户端 `input join` 加入同一 goal；安装后 `init` 提示选择启用客户端，
+  配置可手工增删。
   不要用普通待办清单式项目管理替代它——那不会让多个 Agent 形成可验证的蜂群。
 license: Apache-2.0
 ---
@@ -259,6 +262,41 @@ python scripts/validate_task.py split --project <P> --task T-010 --file children
 
 竞选期 `validate_task.py create` / `update --goal-file` 返回 `ELECTION_IN_PROGRESS` 是协议门，
 不是故障；不要绕过。详细规则见 `protocols/planner-election.md`。
+
+### 0.9 一次输入自动分发（v1.13）
+
+安装后第一次运行 `init_swarm.py init` 会提示选择要参与的客户端（非交互安装可加
+`--no-input-setup`）；配置写在 `~/.agent-swarm/input/clients.json`，之后可手工增删/禁用客户端，
+运行 `python scripts/swarm.py input validate` 校验。
+
+入口客户端完成自己的 `enter` 后，可以创建 launch 并分发（goal 文件必须是用户原文）：
+
+```bash
+python scripts/swarm.py launch --goal-file <goal.txt> --client <client> \
+  --agent A-<client>-<host> --project <P> --json
+```
+
+已启用的桌面客户端由 Input Broker 通过 UI Automation 注入短指令
+`/agent-swarm --join L-...`；CLI 客户端直接启动并传短指令。其他客户端 Agent 收到 join 后执行：
+
+```bash
+python scripts/swarm.py input join --launch L-... --agent A-<client>-<host> \
+  --client <client> --json
+```
+
+它会读取 launch 的 `goal.txt`、调用现有 `enter --goal-file` 并写 join ack。查看/测试：
+
+```bash
+python scripts/swarm.py input list
+python scripts/swarm.py input probe --client dsh
+python scripts/swarm.py input status
+```
+
+查看某次 launch 的逐客户端状态用 `input status --launch <L>`；`dispatch` 可重试未加入目标。
+
+桌面注入依赖可选 `uiautomation` 包（`pip install uiautomation`）；未安装时桌面客户端显示
+`SKIP_UNSUPPORTED`，不影响 CLI 和手动输入。发送成功不等于加入成功：只有共享盘出现 join ack
+才算 `JOINED`；不要重复注入已 JOINED 的客户端。
 
 ## 1. 为什么"同样的输入"能自动汇合
 

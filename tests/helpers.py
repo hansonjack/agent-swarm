@@ -461,6 +461,9 @@ def subprocess_env(extra=None):
     # v1.12: legacy acceptance tests predate the election; the new election
     # tests opt in explicitly with AGENT_SWARM_ELECTION=on.
     env["AGENT_SWARM_ELECTION"] = "off"
+    # Never let a non-interactive test run fall into the install-time input
+    # wizard; test_input exercises setup explicitly.
+    env["AGENT_SWARM_NO_INPUT_SETUP"] = "1"
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})
     return env
