@@ -286,6 +286,9 @@ python scripts/swarm.py input join --launch L-... --agent A-<client>-<host> \
 
 它会读取 launch 的 `goal.txt`、调用现有 `enter --goal-file` 并写 join ack。查看/测试：
 
+> agent id 只能用字母/数字/连字符（如 `A-claude-host`）；不要用 client id 的下划线，
+> 否则核心 `AGENT_ID_RE` 会拒绝。入口 prompt 生成时把 `claude_code` 转成 `claude-code`。
+
 ```bash
 python scripts/swarm.py input list
 python scripts/swarm.py input probe --client dsh
