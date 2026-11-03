@@ -58,6 +58,23 @@ python scripts/swarm.py input dispatch --launch L-... --dry-run
 桌面 UI Automation 依赖可选 `uiautomation`；缺失时桌面 adapter 返回
 `SKIP_UNSUPPORTED`，不会阻塞 CLI 或其他客户端。不要手工重复注入已 JOINED 的客户端。
 
+### Chromium/Electron 客户端：CDP 模式
+
+对于 UIA 只暴露 `RootWebArea` 的客户端（Electron/Chromium），可让客户端以
+`--remote-debugging-port=<port>` 启动，然后配置：
+
+```json
+"input": {
+  "method": "cdp",
+  "cdp_port": 9333,
+  "cdp_title_regex": "WorkBuddy"
+}
+```
+
+CDP 模式可选依赖 `websocket-client`；它通过 DOM 找到 textarea/contenteditable，
+设置输入并点击发送。没有 remote debugging 端口时会明确返回
+`INPUT_CDP_UNAVAILABLE`/`SKIP_UNSUPPORTED`，不会假装成功。
+
 ## 5. 安全
 
 - 只使用本机配置中的 allowlist；

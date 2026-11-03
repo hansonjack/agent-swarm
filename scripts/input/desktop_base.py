@@ -16,7 +16,7 @@ import swarmlib as lib
 from .contract import (
     CapabilityReport, ClientKind, DispatchResult, DispatchState, InputAdapter,
 )
-from . import detect, launch_store, windows_uia
+from . import cdp, detect, launch_store, windows_uia
 
 
 class DesktopAdapter(InputAdapter):
@@ -26,9 +26,42 @@ class DesktopAdapter(InputAdapter):
     default_control_types = ("Edit", "Document")
     default_input_name_regex = ""
 
+    def method(self):
+        return str(self.spec.input.get("method") or "uia").lower()
+
+    def cdp_port(self):
+        value = self.spec.input.get("cdp_port")
+        try:
+            return int(value) if value else None
+        except (TypeError, ValueError):
+            return None
+
     # -- capability ---------------------------------------------------------
     def capability(self) -> CapabilityReport:
         detected = detect.detect_client(self.client_id)
+        if self.method() == "cdp":
+            if not cdp.available():
+                return CapabilityReport(False, self.spec.adapter, self.kind,
+                                        "CDP dependency missing (websocket-client)",
+                                        {"detected": detected})
+            port = self.cdp_port()
+            if not port:
+                return CapabilityReport(False, self.spec.adapter, self.kind,
+                                        "cdp_port is not configured",
+                                        {"detected": detected})
+            try:
+                target = cdp.find_target(
+                    port, str(self.spec.input.get("cdp_title_regex") or ""))
+            except lib.SwarmError as exc:
+                return CapabilityReport(False, self.spec.adapter, self.kind,
+                                        exc.message, {"detected": detected})
+            if target is None:
+                return CapabilityReport(False, self.spec.adapter, self.kind,
+                                        "no matching CDP page target",
+                                        {"detected": detected, "port": port})
+            return CapabilityReport(True, self.spec.adapter, self.kind, "",
+                                    {"detected": detected, "cdp_port": port,
+                                     "target": target.get("title")})
         if not detected.get("detected"):
             return CapabilityReport(False, self.spec.adapter, self.kind,
                                     "not installed or executable not found",
@@ -70,6 +103,15 @@ class DesktopAdapter(InputAdapter):
                 "capability": report.to_dict()}
         if not report.available:
             return data
+        if self.method() == "cdp":
+            port = self.cdp_port()
+            try:
+                data["cdp"] = cdp.probe(
+                    port, str(self.spec.input.get("cdp_title_regex") or ""),
+                    str(self.spec.input.get("cdp_url_regex") or ""))
+            except lib.SwarmError as exc:
+                data["error"] = {"code": exc.code, "message": exc.message}
+            return data
         try:
             window = windows_uia.find_window(
                 self.window_process_names(), self.window_title_regex())
@@ -90,6 +132,8 @@ class DesktopAdapter(InputAdapter):
             return DispatchResult(self.client_id, DispatchState.DRY_RUN,
                                   "dry-run: entry prompt not sent",
                                   details={"prompt": ctx.entry_prompt})
+        if self.method() == "cdp":
+            return self._dispatch_cdp(ctx)
         try:
             report = self.capability()
             if not report.available:
@@ -222,6 +266,32 @@ class DesktopAdapter(InputAdapter):
         ack = launch_store.wait_ack(ctx.home, ctx.launch_id, self.client_id,
                                     timeout=seconds)
         return DispatchState.JOINED if ack else DispatchState.INPUT_UNCERTAIN
+
+    def _dispatch_cdp(self, ctx) -> DispatchResult:
+        if not cdp.available():
+            return DispatchResult(self.client_id, DispatchState.SKIP_UNSUPPORTED,
+                                  "CDP dependency missing (websocket-client)",
+                                  error="INPUT_DEPENDENCY_MISSING")
+        port = self.cdp_port()
+        if not port:
+            return DispatchResult(self.client_id, DispatchState.SKIP_UNSUPPORTED,
+                                  "cdp_port is not configured",
+                                  error="INPUT_CDP_NOT_CONFIGURED")
+        try:
+            result = cdp.inject(
+                port, ctx.entry_prompt,
+                title_regex=str(self.spec.input.get("cdp_title_regex") or ""),
+                url_regex=str(self.spec.input.get("cdp_url_regex") or ""),
+                input_index=self.spec.input.get("cdp_input_index"))
+        except lib.SwarmError as exc:
+            return DispatchResult(self.client_id, DispatchState.FAILED,
+                                  exc.message, error=exc.code,
+                                  details=dict(exc.details or {}))
+        return DispatchResult(
+            self.client_id, DispatchState.SENT,
+            "CDP composer submitted; waiting for shared join ack",
+            details={"method": "cdp", "port": port, "cdp_result": result,
+                     "prompt": ctx.entry_prompt})
 
     # -- optional launch -----------------------------------------------------
     def _launch_missing(self) -> bool:

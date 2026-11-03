@@ -114,6 +114,22 @@ class InputTests(helpers.SwarmTestCase):
                              "no_such_client", "--json", project=False)
         self.assert_failure(bad, code="INPUT_CLIENT_NOT_FOUND", exit_code=4)
 
+    def test_cdp_target_discovery_is_testable_without_live_chromium(self):
+        from input import cdp
+        original = cdp._http_json
+        try:
+            cdp._http_json = lambda port, path, timeout=3.0: [
+                {"id": "1", "type": "page", "title": "WorkBuddy",
+                 "url": "app://workbuddy", "webSocketDebuggerUrl": "ws://x/1"},
+                {"id": "2", "type": "page", "title": "Other",
+                 "url": "app://other", "webSocketDebuggerUrl": "ws://x/2"},
+            ]
+            target = cdp.find_target(9333, "WorkBuddy")
+            self.assertEqual(target["id"], "1")
+            self.assertIsNone(cdp.find_target(9333, "does-not-exist"))
+        finally:
+            cdp._http_json = original
+
 
 if __name__ == "__main__":
     unittest.main()
