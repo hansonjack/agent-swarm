@@ -1306,7 +1306,7 @@ def cmd_lint(args, ctx):
             delivered.add(entry.get("criterion"))
             if task is not None and entry.get("criterion") not in criteria:
                 _append(warnings, "ACCEPTANCE_UNKNOWN_CRITERION",
-                        "delivery/%s.json" % path.name,
+                        "delivery/%s" % path.name,
                         "criterion %r is not on the task"
                         % (entry.get("criterion"),))
         if task is not None and delivered != criteria:
@@ -1319,7 +1319,7 @@ def cmd_lint(args, ctx):
             # record (and its lint warnings about acceptance) but do not fail
             # the project for a delivery nobody is claiming is current.
             for entry in delivery.get("artifacts") or []:
-                _check_artifact(errors, pdir, entry, "delivery/%s.json" % path.name,
+                _check_artifact(errors, pdir, entry, "delivery/%s" % path.name,
                                 "ARTIFACT_MISSING", "ARTIFACT_HASH_MISMATCH")
 
     agents = _validate_dir_docs(errors, pdir / "agents", "A-*.json", "agent",
