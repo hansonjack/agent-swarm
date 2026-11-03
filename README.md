@@ -100,7 +100,7 @@ v1.9 完成两份评审的剩余 P2/P3（共 391 个测试）：
   limit 校验、`bench` 10 万事件基线；性能冷路径未达标已如实记录。
 
 v1.10 吸收 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT，研究原型）
-的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 445 个测试）：
+的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 446 个测试）：
 
 - **dropped 报告语义**：持单者发现「无需处理」（不可复现/与已完成工作重复/已被替代）时
   `claim_task.py drop --task T --reason`：claim 归档、任务置 `dropped`、原因写进 notes 与
@@ -251,6 +251,16 @@ v1.13.4 修复真实蜂群运行暴露的 schema/lint 缺陷（WorkBuddy 实测�
   join 消息留在输入框并打开 Git 面板）。现在排除 `提交/commit`，只认 `发送/send/submit`。
 - `.gitignore` 忽略客户端把本仓库当工作区时生成的 `.workbuddy/` 与 `artifacts/`。
 - 真实 WorkBuddy 会话的 `lint` 修复后为 `ok=true, errors=[], warnings=[]`。
+
+v1.13.5 自动输入改为转发用户原始 goal（真实使用反馈）：
+
+- **内容一致性**：`launch` 默认注入的 entry prompt 从 `/agent-swarm --join L-...` 改为
+  `/agent-swarm <用户原始 goal 文本>`。之前客户端里看到的合成 join 令牌与用户实际输入不一致，
+  预规划/竞选的依据也因此看起来不对。现在目标文本原样转发（空白折叠为单行）。
+- **JOINED 判据**：客户端按同一 goal 正常 `enter` 后，broker 读取项目 `agent.joined` 事件
+  （client 匹配、时间晚于 launch 创建）即判定 JOINED；显式 `input join` 写 ack 的旧路径仍兼容。
+- `--entry-prompt` 仍可自定义（豆包等需要自然语言模板的客户端不受影响）。
+- tests/test_input.py 增加「无 ack、仅项目 join 事件也算 JOINED」用例。
 
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
@@ -431,7 +441,7 @@ python scripts/swarm.py duplicates --json
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
 python scripts/swarm.py doctor                       # 全绿（13 schemas / 11 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 445 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
+python -m unittest discover -s tests -v              # 446 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -466,7 +476,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 13 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告**、监控用法、共享 OV 配置 |
-| `tests/` | 445 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
+| `tests/` | 446 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装

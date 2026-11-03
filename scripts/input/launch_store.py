@@ -61,8 +61,10 @@ def create_launch(home, goal_file, initiator: dict,
     directory = launch_dir(home, launch_id)
     directory.mkdir(parents=True, exist_ok=False)
     (directory / "goal.txt").write_text(text, encoding="utf-8")
-    prompt = entry_prompt or ('/agent-swarm --join %s --workdir "%s"'
-                              % (launch_id, workdir))
+    # The auto-input must carry the user's original goal text, not a synthetic
+    # join token: clients should see the same instruction the user typed, and
+    # entering with the same goal deterministically joins the same project.
+    prompt = entry_prompt or ("/agent-swarm " + " ".join(text.split()))
     prompt = (prompt.replace("{launch_id}", launch_id)
               .replace("{goal_file}", str(directory / "goal.txt"))
               .replace("{working_directory}", str(workdir))

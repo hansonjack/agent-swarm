@@ -70,8 +70,32 @@ class InputTests(helpers.SwarmTestCase):
         launch = json.loads((self.home / "input" / "launches" / launch_id /
                              "launch.json").read_text(encoding="utf-8"))
         self.assertEqual(launch["initiator"]["client"], "dsh")
-        self.assertTrue(launch["entry_prompt"].startswith("/agent-swarm --join "))
+        # v1.13.5: the injected prompt forwards the user's original goal text,
+        # not a synthetic join token.
+        self.assertTrue(launch["entry_prompt"].startswith("/agent-swarm "))
+        self.assertIn(self.goal.read_text(encoding="utf-8").split()[0],
+                      launch["entry_prompt"])
+        self.assertNotIn("--join", launch["entry_prompt"])
         self.assertTrue(launch["goal_sha256"].startswith("sha256:"))
+
+    def test_project_join_event_counts_as_joined_without_ack(self):
+        self.setup("--enable", "dsh,claude_code")
+        body = self.assert_ok(self.cli(
+            "swarm.py", "launch", "--home", self.home, "--client", "dsh",
+            "--agent", "A-dsh-host", "--goal-file", str(self.goal),
+            "--targets", "claude_code", "--dry-run", "--json",
+            project=False), "swarm")
+        launch_id = body["data"]["launch_id"]
+        # Simulate a goal-forwarding client: the normal enter flow, no ack.
+        self.assert_ok(self.cli(
+            "discover_project.py", "enter", "--home", self.home,
+            "--goal-file", str(self.goal), "--agent", "A-claude-host",
+            "--client", "claude_code", "--json", project=False),
+            "discover_project")
+        dispatched = self.assert_ok(self.input_cli(
+            "dispatch", "--home", self.home, "--launch", launch_id,
+            "--no-verify", "--json", project=False), "swarm")
+        self.assertEqual(dispatched["data"]["states"]["claude_code"], "JOINED")
 
     def test_join_writes_raw_client_ack_and_dispatch_sees_it(self):
         self.setup("--enable", "dsh,claude_code")

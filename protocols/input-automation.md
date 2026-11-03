@@ -33,14 +33,16 @@ python scripts/swarm.py launch --goal-file <goal.txt> \
 ```
 
 - 排除 initiator，只向配置中 `enabled: true` 的目标分发；
-- 桌面目标：短指令 `/agent-swarm --join L-...`；
-- CLI 目标：后台启动并传短指令；
+- 桌面目标：注入 `/agent-swarm <用户原始 goal 文本>`（与用户手输内容一致）；
+- CLI 目标：后台启动并传同一段 goal；
 - `--working-directory` 生成到 launch；CI/桌面进程/join 都使用同一目录；
 - 输出含每个客户端状态：`SENT / JOINED / INPUT_UNCERTAIN / FAILED / SKIP_UNSUPPORTED`。
 
 ## 3. 被邀请客户端
 
-收到 `/agent-swarm --join L-...` 后执行：
+收到 `/agent-swarm <goal>` 后按正常技能流程 `enter` 同一 goal（确定性 goal_key）即可；
+broker 以项目里的 `agent.joined` 事件（client 匹配、时间晚于 launch 创建）判定 JOINED。
+兼容旧流程：客户端也可以显式执行下面的 join 命令写 ack：
 
 ```bash
 python scripts/swarm.py input join --launch L-... \
@@ -50,7 +52,7 @@ python scripts/swarm.py input join --launch L-... \
 
 它会读取 launch 的 `goal.txt`，调用现有 `enter --goal-file` 加入同一项目，并写 join ack。
 `--working-directory` 必须与 launch 一致；否则返回 `INPUT_WORKDIR_MISMATCH`。
-**只有 join ack 才算成功**；UI 输入框清空/进程启动都不算。
+**成功判据是 join ack 或项目 `agent.joined` 事件二者之一**；UI 输入框清空/进程启动都不算。
 
 ## 4. 查看/排障
 

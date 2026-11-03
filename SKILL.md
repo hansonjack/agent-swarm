@@ -29,7 +29,8 @@ description: >
   一票选出 planner；当选者吸收各 platform 后 `election finish` 才进入 execution。竞选期不建任务；
   人工 gate 只路由到 planner client，支持 fallback 与 `transfer-gate`。
   v1.13 内置「一次输入自动分发」：入口客户端 `swarm.py launch` 创建 launch；桌面 UIA/CLI 自动
-  注入短 join 指令，其他客户端 `input join` 加入同一 goal；安装后 `init` 提示选择启用客户端，
+  把**用户原始 goal 文本**注入其他客户端（`/agent-swarm <goal>`，不是合成的 join 令牌），
+  各客户端按同一 goal 进入同一项目并参与预规划/竞选；安装后 `init` 提示选择启用客户端，
   配置可手工增删。
   不要用普通待办清单式项目管理替代它——那不会让多个 Agent 形成可验证的蜂群。
 license: Apache-2.0
@@ -281,15 +282,13 @@ python scripts/swarm.py launch --goal-file <goal.txt> --client <client> \
   --working-directory "<当前项目/工作目录>" --json
 ```
 
-已启用的桌面客户端由 Input Broker 通过 UI Automation 注入短指令
-`/agent-swarm --join L-...`；CLI 客户端直接启动并传短指令。其他客户端 Agent 收到 join 后执行：
+已启用的桌面客户端由 Input Broker 通过 UI Automation 注入 **用户原始 goal**（前缀
+`/agent-swarm `，与用户手输完全一致）；CLI 客户端直接启动并传同一段 goal。各客户端按 goal
+进入同一项目，broker 以项目里的 `agent.joined` 事件（或显式 join ack）判定 JOINED。
 
-```bash
-python scripts/swarm.py input join --launch L-... --agent A-<client>-<host> \
-  --client <client> --working-directory "<launch 的工作目录>" --json
-```
-
-它会读取 launch 的 `goal.txt`、调用现有 `enter --goal-file` 并写 join ack。查看/测试：
+> 旧版本注入的是 `/agent-swarm --join L-...` 短令牌；v1.13.5 起默认改为转发 goal 原文——
+> 否则客户端里看到的输入内容与用户输入不一致，预规划/竞选依据也会失真。
+> 兼容路径：客户端仍可显式执行 `input join` 写 ack（`--entry-prompt` 可自定义）。
 
 > agent id 只能用字母/数字/连字符（如 `A-claude-host`）；不要用 client id 的下划线，
 > 否则核心 `AGENT_ID_RE` 会拒绝。入口 prompt 生成时把 `claude_code` 转成 `claude-code`。

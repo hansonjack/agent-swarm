@@ -55,6 +55,46 @@ def _record_result(home, launch_id, result: DispatchResult):
                    result.message, result.error, result.details)
 
 
+def _project_join_seen(home, launch, client_id):
+    """True when the client entered the launch's project after it was created.
+
+    With the goal-forwarding entry prompt the client runs the normal
+    ``/agent-swarm <goal>`` flow instead of an explicit ``input join``; the
+    project's ``agent.joined`` event is the equivalent, non-forgeable evidence.
+    """
+    project_id = launch.get("project_id")
+    if not project_id:
+        try:
+            text = pathlib.Path(str(launch.get("goal_file") or "")).read_text(
+                encoding="utf-8")
+        except OSError:
+            return False
+        project_id = lib.deterministic_project_id(text)
+    pdir = lib.project_dir(pathlib.Path(home), project_id)
+    events_dir = pdir / "board" / "events"
+    if not events_dir.is_dir():
+        return False
+    created = str(launch.get("created_at") or "")
+    for path in sorted(events_dir.glob("*.jsonl")):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("type") != "agent.joined":
+                continue
+            if str(event.get("client") or "") != str(client_id):
+                continue
+            if created and str(event.get("ts") or "") < created:
+                continue
+            return True
+    return False
+
+
 def _wait_acks(home, launch_id, pending, timeout):
     launch = launch_store.load_launch(home, launch_id)
     expected = launch.get("working_directory")
@@ -64,6 +104,10 @@ def _wait_acks(home, launch_id, pending, timeout):
         for client_id in list(remaining):
             acks = launch_store.find_acks(home, launch_id, client_id)
             if not acks:
+                if _project_join_seen(home, launch, client_id):
+                    _record(home, launch_id, client_id, DispatchState.JOINED,
+                            "project join event observed (goal forwarded)")
+                    remaining.discard(client_id)
                 continue
             ack = acks[-1]
             actual = ack.get("working_directory")
@@ -113,7 +157,8 @@ def dispatch_launch(home, launch_id: str, cfg: dict | None = None,
                     DispatchState.SKIP_UNSUPPORTED, "no adapter registered",
                     "ADAPTER_NOT_FOUND")
             continue
-        if launch_store.find_acks(home, launch_id, spec.client_id):
+        if (launch_store.find_acks(home, launch_id, spec.client_id)
+                or _project_join_seen(home, launch, spec.client_id)):
             _record(home, launch_id, spec.client_id, DispatchState.JOINED,
                     "already joined")
             continue
