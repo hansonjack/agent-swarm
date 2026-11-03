@@ -26,12 +26,14 @@ python scripts/swarm.py input validate
 
 ```bash
 python scripts/swarm.py launch --goal-file <goal.txt> \
-  --client <client> --agent A-<client>-<host> --project <P> --json
+  --client <client> --agent A-<client>-<host> --project <P> \
+  --working-directory "<项目工作目录>" --json
 ```
 
 - 排除 initiator，只向配置中 `enabled: true` 的目标分发；
 - 桌面目标：短指令 `/agent-swarm --join L-...`；
 - CLI 目标：后台启动并传短指令；
+- `--working-directory` 生成到 launch；CI/桌面进程/join 都使用同一目录；
 - 输出含每个客户端状态：`SENT / JOINED / INPUT_UNCERTAIN / FAILED / SKIP_UNSUPPORTED`。
 
 ## 3. 被邀请客户端
@@ -40,10 +42,12 @@ python scripts/swarm.py launch --goal-file <goal.txt> \
 
 ```bash
 python scripts/swarm.py input join --launch L-... \
-  --agent A-<client>-<host> --client <client> --json
+  --agent A-<client>-<host> --client <client> \
+  --working-directory "<launch 的工作目录>" --json
 ```
 
 它会读取 launch 的 `goal.txt`，调用现有 `enter --goal-file` 加入同一项目，并写 join ack。
+`--working-directory` 必须与 launch 一致；否则返回 `INPUT_WORKDIR_MISMATCH`。
 **只有 join ack 才算成功**；UI 输入框清空/进程启动都不算。
 
 ## 4. 查看/排障

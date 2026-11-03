@@ -63,12 +63,23 @@ class CliAdapter(InputAdapter):
         return {"client_id": self.client_id, "kind": self.kind,
                 "capability": report.to_dict()}
 
+    def working_directory(self, ctx):
+        value = (self.spec.launch or {}).get("working_directory")
+        if value:
+            value = str(value).replace("${PROJECT_ROOT}", str(ctx.working_directory or ""))
+            value = value.replace("{working_directory}", str(ctx.working_directory or ""))
+            value = value.replace("{goal_file}", str(ctx.goal_file))
+        if not value and ctx.working_directory:
+            value = str(ctx.working_directory)
+        return str(value or ctx.home)
+
     def dispatch(self, ctx) -> DispatchResult:
         if ctx.dry_run:
             return DispatchResult(self.client_id, DispatchState.DRY_RUN,
                                   "dry-run: process not started",
                                   details={"command": self.command(),
-                                           "arguments": self.arguments(ctx)})
+                                           "arguments": self.arguments(ctx),
+                                           "working_directory": self.working_directory(ctx)})
         report = self.capability()
         if not report.available:
             return DispatchResult(self.client_id, DispatchState.SKIP_UNSUPPORTED,
@@ -90,6 +101,7 @@ class CliAdapter(InputAdapter):
             "AGENT_SWARM_GOAL_FILE": str(ctx.goal_file),
             "AGENT_SWARM_ENTRY_PROMPT": ctx.entry_prompt,
             "AGENT_SWARM_PROJECT": str(launch.get("project_id") or ""),
+            "AGENT_SWARM_WORKDIR": self.working_directory(ctx),
         })
         log_path = ctx.launch_dir / ("stdout-%s.log" % self.client_id)
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -99,7 +111,7 @@ class CliAdapter(InputAdapter):
             log_handle = log_path.open("ab")
             process = subprocess.Popen(
                 command,
-                cwd=str(self.spec.launch.get("working_directory") or ctx.home),
+                cwd=self.working_directory(ctx),
                 env=env,
                 stdin=stdin_mode,
                 stdout=log_handle,

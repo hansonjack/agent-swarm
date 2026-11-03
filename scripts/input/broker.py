@@ -55,14 +55,33 @@ def _record_result(home, launch_id, result: DispatchResult):
 
 
 def _wait_acks(home, launch_id, pending, timeout):
+    launch = launch_store.load_launch(home, launch_id)
+    expected = launch.get("working_directory")
     deadline = time.monotonic() + max(0.0, float(timeout or 0))
     remaining = set(pending)
     while remaining and time.monotonic() < deadline:
         for client_id in list(remaining):
-            if launch_store.find_acks(home, launch_id, client_id):
-                _record(home, launch_id, client_id, DispatchState.JOINED,
-                        "shared join ack observed")
-                remaining.discard(client_id)
+            acks = launch_store.find_acks(home, launch_id, client_id)
+            if not acks:
+                continue
+            ack = acks[-1]
+            actual = ack.get("working_directory")
+            if expected and actual:
+                try:
+                    same = pathlib.Path(actual).resolve() == pathlib.Path(expected).resolve()
+                except OSError:
+                    same = False
+                if not same:
+                    _record(home, launch_id, client_id,
+                            DispatchState.FAILED,
+                            "joined from a different working directory",
+                            "INPUT_WORKDIR_MISMATCH",
+                            {"expected": expected, "actual": actual})
+                    remaining.discard(client_id)
+                    continue
+            _record(home, launch_id, client_id, DispatchState.JOINED,
+                    "shared join ack observed")
+            remaining.discard(client_id)
         if remaining:
             time.sleep(0.25)
     return remaining
@@ -149,7 +168,8 @@ def probe(home, cfg, client_id: str):
 
 
 def join_launch(home, launch_id: str, agent_id: str, client: str,
-                session_id: str = "", extra_args=None) -> dict:
+                session_id: str = "", extra_args=None,
+                working_directory: str | None = None) -> dict:
     """Resolve a launch and enter the shared project, then write a join ack."""
     home = pathlib.Path(home)
     launch = launch_store.load_launch(home, launch_id)
@@ -158,6 +178,23 @@ def join_launch(home, launch_id: str, agent_id: str, client: str,
         raise lib.SwarmError("INPUT_LAUNCH_INVALID",
                              "launch goal file is missing",
                              lib.EXIT_NOT_FOUND)
+    expected = pathlib.Path(launch.get("working_directory") or "").resolve() \
+        if launch.get("working_directory") else None
+    requested = pathlib.Path(working_directory).expanduser().resolve() \
+        if working_directory else expected
+    if expected is not None and requested is not None and requested != expected:
+        raise lib.SwarmError(
+            "INPUT_WORKDIR_MISMATCH",
+            "join working directory %s does not match launch directory %s"
+            % (requested, expected),
+            lib.EXIT_CONFLICT,
+            {"working_directory": str(requested), "expected": str(expected)})
+    workdir = requested or pathlib.Path.cwd()
+    if not workdir.is_dir():
+        raise lib.SwarmError("INPUT_WORKDIR_INVALID",
+                             "working directory does not exist: %s" % workdir,
+                             lib.EXIT_USAGE,
+                             {"working_directory": str(workdir)})
     script = pathlib.Path(__file__).resolve().parent.parent / "discover_project.py"
     argv = [sys.executable, str(script), "enter", "--goal-file", str(goal_file),
             "--agent", agent_id, "--client", client,
@@ -167,7 +204,7 @@ def join_launch(home, launch_id: str, agent_id: str, client: str,
     argv.extend([str(item) for item in (extra_args or [])])
     proc = subprocess.run(
         argv,
-        cwd=str(pathlib.Path(__file__).resolve().parent.parent.parent),
+        cwd=str(workdir),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8")
     if proc.returncode != 0:
@@ -186,6 +223,7 @@ def join_launch(home, launch_id: str, agent_id: str, client: str,
     project_id = data.get("project_id") or launch.get("project_id")
     ack = launch_store.write_ack(home, launch_id, client, agent_id,
                                  project_id=project_id,
-                                 extra={"enter": data})
-    return {"launch_id": launch_id, "project_id": project_id, "ack": ack,
-            "enter": data}
+                                 extra={"enter": data,
+                                        "working_directory": str(workdir)})
+    return {"launch_id": launch_id, "project_id": project_id,
+            "working_directory": str(workdir), "ack": ack, "enter": data}

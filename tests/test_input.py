@@ -91,6 +91,40 @@ class InputTests(helpers.SwarmTestCase):
             "--no-verify", "--json", project=False), "swarm")
         self.assertEqual(dispatched["data"]["states"]["claude_code"], "JOINED")
 
+    def test_join_requires_matching_working_directory(self):
+        self.setup("--enable", "dsh,claude_code")
+        project = self.home / "project"
+        project.mkdir()
+        goal = project / "goal.txt"
+        goal.write_text("working directory test", encoding="utf-8")
+        body = self.assert_ok(self.cli(
+            "swarm.py", "launch", "--home", self.home, "--client", "dsh",
+            "--agent", "A-dsh-host", "--goal-file", str(goal),
+            "--working-directory", str(project),
+            "--targets", "claude_code", "--dry-run", "--json",
+            project=False), "swarm")
+        launch_id = body["data"]["launch_id"]
+        launch = json.loads((self.home / "input" / "launches" / launch_id /
+                             "launch.json").read_text(encoding="utf-8"))
+        self.assertEqual(pathlib.Path(launch["working_directory"]).resolve(),
+                         project.resolve())
+        wrong = self.input_cli(
+            "join", "--home", self.home, "--launch", launch_id,
+            "--agent", "A-claude-host", "--client", "claude_code",
+            "--working-directory", str(self.home), "--json", project=False)
+        self.assert_failure(wrong, code="INPUT_WORKDIR_MISMATCH", exit_code=3)
+        joined = self.assert_ok(self.input_cli(
+            "join", "--home", self.home, "--launch", launch_id,
+            "--agent", "A-claude-host", "--client", "claude_code",
+            "--working-directory", str(project), "--json", project=False),
+            "swarm")
+        self.assertEqual(pathlib.Path(joined["data"]["working_directory"]).resolve(),
+                         project.resolve())
+        dispatched = self.assert_ok(self.input_cli(
+            "dispatch", "--home", self.home, "--launch", launch_id,
+            "--no-verify", "--json", project=False), "swarm")
+        self.assertEqual(dispatched["data"]["states"]["claude_code"], "JOINED")
+
     def test_validate_rejects_unknown_adapter(self):
         self.setup("--enable", "dsh")
         path = self.home / "input" / "clients.json"

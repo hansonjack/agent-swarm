@@ -273,7 +273,8 @@ python scripts/validate_task.py split --project <P> --task T-010 --file children
 
 ```bash
 python scripts/swarm.py launch --goal-file <goal.txt> --client <client> \
-  --agent A-<client>-<host> --project <P> --json
+  --agent A-<client>-<host> --project <P> \
+  --working-directory "<当前项目/工作目录>" --json
 ```
 
 已启用的桌面客户端由 Input Broker 通过 UI Automation 注入短指令
@@ -281,13 +282,15 @@ python scripts/swarm.py launch --goal-file <goal.txt> --client <client> \
 
 ```bash
 python scripts/swarm.py input join --launch L-... --agent A-<client>-<host> \
-  --client <client> --json
+  --client <client> --working-directory "<launch 的工作目录>" --json
 ```
 
 它会读取 launch 的 `goal.txt`、调用现有 `enter --goal-file` 并写 join ack。查看/测试：
 
 > agent id 只能用字母/数字/连字符（如 `A-claude-host`）；不要用 client id 的下划线，
 > 否则核心 `AGENT_ID_RE` 会拒绝。入口 prompt 生成时把 `claude_code` 转成 `claude-code`。
+> `--working-directory` 必须与 launch 记录一致（通常是当前项目根目录）；broker 会拒绝
+> `INPUT_WORKDIR_MISMATCH`，避免客户端在错误目录里加入。
 
 ```bash
 python scripts/swarm.py input list

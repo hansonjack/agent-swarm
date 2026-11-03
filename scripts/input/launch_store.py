@@ -38,7 +38,8 @@ def new_launch_id() -> str:
 def create_launch(home, goal_file, initiator: dict,
                   project_id: str | None = None,
                   targets: list[str] | None = None,
-                  entry_prompt: str | None = None) -> dict:
+                  entry_prompt: str | None = None,
+                  working_directory: str | None = None) -> dict:
     goal_path = pathlib.Path(goal_file)
     if not goal_path.is_file():
         raise lib.SwarmError("USAGE", "goal file not found: %s" % goal_path,
@@ -47,19 +48,32 @@ def create_launch(home, goal_file, initiator: dict,
     if not text.strip():
         raise lib.SwarmError("USAGE", "goal file is empty: %s" % goal_path,
                              lib.EXIT_USAGE, {"goal_file": str(goal_path)})
+    workdir = pathlib.Path(working_directory or pathlib.Path.cwd())
+    try:
+        workdir = workdir.expanduser().resolve()
+    except OSError:
+        workdir = pathlib.Path.cwd()
+    if not workdir.is_dir():
+        raise lib.SwarmError("USAGE",
+                             "working directory does not exist: %s" % workdir,
+                             lib.EXIT_USAGE, {"working_directory": str(workdir)})
     launch_id = new_launch_id()
     directory = launch_dir(home, launch_id)
     directory.mkdir(parents=True, exist_ok=False)
     (directory / "goal.txt").write_text(text, encoding="utf-8")
-    prompt = entry_prompt or ("/agent-swarm --join %s" % launch_id)
+    prompt = entry_prompt or ('/agent-swarm --join %s --workdir "%s"'
+                              % (launch_id, workdir))
     prompt = (prompt.replace("{launch_id}", launch_id)
-              .replace("{goal_file}", str(directory / "goal.txt")))
+              .replace("{goal_file}", str(directory / "goal.txt"))
+              .replace("{working_directory}", str(workdir))
+              .replace("${PROJECT_ROOT}", str(workdir)))
     (directory / "entry.txt").write_text(prompt + "\n", encoding="utf-8")
     launch = {
         "launch_id": launch_id,
         "goal_file": str(directory / "goal.txt"),
         "goal_sha256": "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest(),
         "goal_key": lib.goal_key(text),
+        "working_directory": str(workdir),
         "project_id": project_id,
         "initiator": dict(initiator or {}),
         "targets": list(targets or []),
@@ -107,12 +121,14 @@ def list_launches(home):
 
 def context(home, launch: dict, *, dry_run=False) -> LaunchContext:
     goal = pathlib.Path(launch.get("goal_file") or "")
+    workdir = launch.get("working_directory")
     return LaunchContext(
         home=pathlib.Path(home),
         launch_id=str(launch.get("launch_id") or ""),
         launch=launch,
         goal_file=goal,
         entry_prompt=str(launch.get("entry_prompt") or ""),
+        working_directory=pathlib.Path(workdir) if workdir else None,
         initiator=dict(launch.get("initiator") or {}),
         dry_run=bool(dry_run),
     )

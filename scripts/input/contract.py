@@ -94,6 +94,7 @@ class LaunchContext:
     launch: dict
     goal_file: pathlib.Path
     entry_prompt: str
+    working_directory: pathlib.Path | None = None
     initiator: dict = field(default_factory=dict)
     dry_run: bool = False
     timeout_seconds: float = 90.0

@@ -695,10 +695,13 @@ def cmd_input(args, ctx):
             extra.extend(["--follow", str(args.follow)])
         if getattr(args, "claim", False):
             extra.append("--claim")
-        data = broker.join_launch(home, launch_id, agent, input_client,
-                                  ctx.session_id or "", extra_args=extra)
+        data = broker.join_launch(
+            home, launch_id, agent, input_client, ctx.session_id or "",
+            extra_args=extra,
+            working_directory=getattr(args, "working_directory", None))
         return lib.Result("swarm.input.join", data.get("project_id"), data,
-                          ["joined launch %s" % launch_id])
+                          ["joined launch %s (workdir %s)"
+                           % (launch_id, data.get("working_directory"))])
     if action == "dispatch":
         launch_id = getattr(args, "launch", None)
         if not launch_id:
@@ -733,7 +736,8 @@ def cmd_launch(args, ctx):
                if item.strip()]
     launch = launch_store.create_launch(
         home, goal_file, initiator, project_id=args.project,
-        targets=targets or None, entry_prompt=args.entry_prompt)
+        targets=targets or None, entry_prompt=args.entry_prompt,
+        working_directory=getattr(args, "working_directory", None))
     cfg = registry.load_config(home)
     data = broker.dispatch_launch(
         home, launch["launch_id"], cfg,
@@ -1447,6 +1451,8 @@ def add_subcommands(subparsers, top):
         subparsers, "launch",
         "one-input launch: create launch descriptor and dispatch to clients")
     launch.add_argument("--goal-file", dest="goal_file", required=True)
+    launch.add_argument("--working-directory", dest="working_directory",
+                        help="project/client working directory (default: cwd)")
     launch.add_argument("--targets", default="")
     launch.add_argument("--entry-prompt", dest="entry_prompt")
     launch.add_argument("--dry-run", dest="dry_run", action="store_true")
@@ -1486,6 +1492,8 @@ def add_subcommands(subparsers, top):
     in_join = input_sub.add_parser("join", parents=[lib.common_parent_parser()],
                                    help="join a launch from its goal file")
     in_join.add_argument("--launch", required=True)
+    in_join.add_argument("--working-directory", dest="working_directory",
+                         help="must match the launch working directory")
     in_join.add_argument("--follow", type=float, default=0.0)
     in_join.add_argument("--claim", action="store_true")
     in_join.set_defaults(handler=cmd_input)

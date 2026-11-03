@@ -157,7 +157,7 @@ class DesktopAdapter(InputAdapter):
             window = windows_uia.find_window(
                 self.window_process_names(), self.window_title_regex())
             if window is None:
-                launched = self._launch_missing()
+                launched = self._launch_missing(ctx)
                 if launched:
                     deadline = time.monotonic() + 20
                     while time.monotonic() < deadline:
@@ -283,7 +283,7 @@ class DesktopAdapter(InputAdapter):
             target = cdp.find_target(port, title, url)
         except lib.SwarmError:
             target = None
-        if target is None and self._launch_missing():
+        if target is None and self._launch_missing(ctx):
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 time.sleep(0.5)
@@ -308,7 +308,7 @@ class DesktopAdapter(InputAdapter):
                      "prompt": ctx.entry_prompt})
 
     # -- optional launch -----------------------------------------------------
-    def _launch_missing(self) -> bool:
+    def _launch_missing(self, ctx=None) -> bool:
         if not bool(self.spec.raw.get("launch_missing")
                     or (self.spec.launch or {}).get("launch_missing")):
             return False
@@ -316,8 +316,28 @@ class DesktopAdapter(InputAdapter):
         if not executable or not pathlib.Path(executable).is_file():
             return False
         args = [str(item) for item in (self.spec.launch or {}).get("arguments") or []]
+        if ctx is not None:
+            values = {
+                "{working_directory}": str(ctx.working_directory or ""),
+                "${PROJECT_ROOT}": str(ctx.working_directory or ""),
+                "{goal_file}": str(ctx.goal_file),
+                "{launch_id}": ctx.launch_id,
+            }
+            replaced = []
+            for item in args:
+                for key, value in values.items():
+                    item = item.replace(key, value)
+                replaced.append(item)
+            args = replaced
+            cwd = (self.spec.launch or {}).get("working_directory")
+            cwd = str(cwd or ctx.working_directory or ctx.home)
+            cwd = (cwd.replace("${PROJECT_ROOT}", str(ctx.working_directory or ""))
+                   .replace("{working_directory}", str(ctx.working_directory or "")))
+        else:
+            cwd = str((self.spec.launch or {}).get("working_directory") or "")
         try:
-            subprocess.Popen([executable] + args, close_fds=True)
+            subprocess.Popen([executable] + args, cwd=cwd or None,
+                             close_fds=True)
             return True
         except OSError:
             return False
