@@ -1,39 +1,6 @@
 ---
 name: agent-swarm
-description: >
-  跨客户端自主 Agent 蜂群协议。触发于：用户输入 `/agent-swarm <目标>` 或在任意客户端说
-  "用 agent-swarm / 蜂群 / 多 Agent 协作完成 <目标>"。每个客户端输入同一条目标文本后，各客户端
-  的 Agent 用一条入场命令自动汇合到同一个共享项目，自主分解任务、随机领任务、原子认领、并行执行、
-  互相验收、接管失败任务并沉淀经验；**每个客户端用 1 个协调者 + 多个子 Agent（worker）扇出**，
-  worker 也是独立蜂群成员（自己的 agent id、认领、租约、交付），所以 N 个客户端可形成 N×M 个
-  Agent 的蜂群。客户端可以先后陆续入场、随时领取新任务，不要求同时在线。**本机开箱即用（零配置）**；
-  跨机器为可选/预留能力（共享网络盘 + verify-share）。
-  也用于多 Agent 并行 / 任务板 / 去重 / 独立验证 / 长任务接力等场景。
-  v1.1 内置：短共享上下文（board.py：发现/失败教训/在做什么）、截止期三档降级、交付证据质量门。
-  v1.2 内置：项目完成门（PROJECT_NOT_COMPLETE）、完成后只读（PROJECT_COMPLETED）、
-  会话结束硬门（swarm.py session-guard）、stalled/orphaned 检测。
-  v1.3 内置「先入后出」：项目 created_by（首个入群者）必须最后退出，其他 Agent 退出后才允许收口。
-  v1.4 内置「审批门单点化」：approval.py 一次一问 + 可合并审批，任何 Agent 问用户前必须先登记。
-  v1.5 内置「任务原子性 + 拆任务 + 审批任务原子归属」：非原子任务不能发布/开工，先拆；
-  人工审核/发布等 gate 任务必须被某个 Agent claim 后，才由它独占向用户提问。
-  v1.6 起 OpenViking 改为**共享记忆层**：一个蜂群一个 OV 服务/租户，各客户端共享经验/研究索引/
-  轻量 presence；仍禁止用 OV 当任务板/锁（last-write-wins）。
-  v1.7 内置**只读监控**：`swarm_monitor.py sync/serve/eval` 采集到本机 SQLite，提供大屏
-  （客户端/蜂群/Agent/任务池/归属/进度）与功能闸门评分卡；监控不参与 claim/verify。
-  v1.8 按评审修复：goal 身份/路径校验/原子版本写、完成门与交付状态锁内复查、split 继承 risk、
-  gate-claim lint 对齐、`--relay` 留痕；监控 schema 迁移/XSS/token 修复。
-  v1.9 完成评审剩余 P2/P3：锁判活/事件索引/board 恢复、goal-file/follow/claim_errors、
-  verify-share 硬链接、交付证据门收紧与自验限制、监控对账/缓存/空数据评估；低中危自验需
-  `--allow-self-verify`，证据门拒绝 TODO/裸 `/`/非零 exit。
-  v1.12 内置「预规划竞选制」：空项目先开 campaign，各客户端交 platform，coordinator 一客户端
-  一票选出 planner；当选者吸收各 platform 后 `election finish` 才进入 execution。竞选期不建任务；
-  人工 gate 只路由到 planner client，支持 fallback 与 `transfer-gate`。
-  v1.13 内置「一次输入自动分发」：入口客户端 `swarm.py launch` 创建 launch；桌面 UIA/CLI 自动
-  把**用户原始 goal 文本**注入其他客户端（`/agent-swarm <goal>`，不是合成的 join 令牌），
-  各客户端按同一 goal 进入同一项目并参与预规划/竞选；安装后 `init` 提示选择启用客户端，
-  配置可手工增删。
-  不要用普通待办清单式项目管理替代它——那不会让多个 Agent 形成可验证的蜂群。
-license: Apache-2.0
+description: 跨客户端自主 Agent 蜂群协议。触发：用户输入 `/agent-swarm <目标>`，或说“用 agent-swarm / 蜂群 / 多 Agent 协作完成……”。各客户端用同一 goal 自动汇合到同一共享项目，自主分解、认领、并行执行、互相验收、接管失败任务；每个客户端 1 个协调者 + 多个 worker。也用于多 Agent 并行、任务板、去重、独立验证与长任务接力。
 ---
 
 # Agent Swarm Protocol
