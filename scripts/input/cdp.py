@@ -167,12 +167,18 @@ def click_texts(port: int, texts, title_regex="", url_regex=""):
             result = conn.evaluate("""
 (() => {
   const want = %s;
-  const nodes = [...document.querySelectorAll('button,[role="tab"],[role="button"],div,span')];
-  const el = nodes.find(e => !e.disabled && !!(e.offsetWidth || e.offsetHeight) &&
+  const nodes = [...document.querySelectorAll('button,[role="tab"],[role="button"],[role="menuitem"],[role="menuitemradio"],li,div,span')];
+  const matches = nodes.filter(e => !e.disabled && !!(e.offsetWidth || e.offsetHeight) &&
     (e.innerText || '').trim() === want);
-  if (!el) return {ok:false, reason:'label-not-found'};
+  if (!matches.length) return {ok:false, reason:'label-not-found'};
+  // Prefer the actionable ancestor (li/menuitemradio/button) over the inner
+  // label span: clicking a span inside a dropdown item does not select it.
+  const actionable = matches.filter(e => /^(BUTTON|LI|A)$/.test(e.tagName) ||
+    e.getAttribute('role'));
+  const el = actionable.length ? actionable[actionable.length - 1]
+                               : matches[matches.length - 1];
   el.click();
-  return {ok:true, tag: el.tagName};
+  return {ok:true, tag: el.tagName, role: el.getAttribute('role') || ''};
 })()
 """ % json.dumps(str(text), ensure_ascii=False))
             clicked.append({"text": text, "result": result})

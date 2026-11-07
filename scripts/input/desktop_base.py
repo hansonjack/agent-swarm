@@ -324,6 +324,15 @@ class DesktopAdapter(InputAdapter):
                     target = None
                 if target is not None:
                     break
+        pre_inject = self.spec.input.get("pre_inject_texts") or []
+        if pre_inject:
+            # Some clients restore the last artifact/session view on startup;
+            # clicking "新建任务" first guarantees a writable composer.
+            try:
+                cdp.click_texts(port, [str(item) for item in pre_inject], title, url)
+                time.sleep(1.5)
+            except lib.SwarmError:
+                pass
         try:
             result = cdp.inject(
                 port, prompt, title_regex=title, url_regex=url,

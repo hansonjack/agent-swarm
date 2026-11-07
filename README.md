@@ -305,6 +305,16 @@ v1.13.8 真正的一次输入自动分发（用户实测反馈：DSH 输入后�
 - 实测：DSH `enter` 后自动拉起 ZCode(9334)/WorkBuddy(9333) 并注入，Pi/WorkBuddy 均产生
   `agent.joined`；ZCode 模型思考较慢，注入后延迟入场（自动分发不阻塞等待）。
 
+v1.13.9 WorkBuddy 注入恢复（用户实测：ZCode 进入、WorkBuddy 看不到输入）：
+
+- WorkBuddy 的 Slate composer 会进入「DOM 有文本但 React 没启用发送按钮」的脏状态
+  （多次失败注入后尤其明显），此时 Enter/点击都不会提交，但 broker 却报 SENT。
+- adapters/workbuddy.py：注入前先确认工作区并点「新建任务」；注入后检查 composer 是否
+  仍卡着（有文本且发送按钮 disabled），是则 `location.reload()` 重置（工作区选择在 SQLite
+  里保留）、重新准备并重试一次。
+- cdp.click_texts：下拉项改为优先点击最后一个 actionable 元素（li/menuitemradio），
+  避免点到内层 span 导致工作区没真正选中。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）
