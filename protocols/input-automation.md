@@ -33,7 +33,11 @@ python scripts/swarm.py launch --goal-file <goal.txt> \
 ```
 
 - 排除 initiator，只向配置中 `enabled: true` 的目标分发；
+- 首个创建项目的 `enter` 会自动分发（配置 `input.auto_dispatch`，默认开），
+  用 `board/auto-dispatch.json` 保证每个项目只分发一次；`auto_dispatch_targets` 可限定目标；
 - 桌面目标：注入 `/agent-swarm <用户原始 goal 文本>`（与用户手输内容一致）；
+- 客户端已在运行但无 CDP 时，`launch.launch_missing` + `launch.restart_existing`
+  会先重启再注入；composer 未挂载时注入会轮询等待；
 - CLI 目标：后台启动并传同一段 goal；
 - `--working-directory` 生成到 launch；CI/桌面进程/join 都使用同一目录；
 - 输出含每个客户端状态：`SENT / JOINED / INPUT_UNCERTAIN / FAILED / SKIP_UNSUPPORTED`。

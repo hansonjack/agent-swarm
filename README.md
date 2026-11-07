@@ -292,6 +292,19 @@ v1.13.8 任务池领取四大修复（真实蜂群 P1-13.8 事故：workbuddy �
 - 回归测试 `tests/test_claim_guards.py` 10 例覆盖四个修复点（含事故原样时序：claim A → claim B
   → A 租约必须被 B 的触碰自动续上）。
 
+v1.13.8 真正的一次输入自动分发（用户实测反馈：DSH 输入后其它客户端没动）：
+
+- `discover_project.py enter`：**首个创建项目的入口客户端自动执行 launch**，把用户 goal
+  原文转发给所有其他 enabled 客户端；用 `board/auto-dispatch.json` O_EXCL 标记保证只分发一次，
+  后入场的客户端不会再次 fan-out。`input.auto_dispatch=false` 可关闭，
+  `input.auto_dispatch_targets=[...]` 可限定目标。
+- `input/desktop_base.py`：新增 `launch.restart_existing`——客户端已在运行但没带 CDP 时，
+  先 taskkill 再带 `--remote-debugging-port` 重启（否则 probe 永远失败）。
+- `input/cdp.py`：刚启动的 Electron 客户端 composer 尚未挂载时，注入现在会轮询等待
+  （默认 20s），不再一次 `input-not-found` 直接 FAILED。
+- 实测：DSH `enter` 后自动拉起 ZCode(9334)/WorkBuddy(9333) 并注入，Pi/WorkBuddy 均产生
+  `agent.joined`；ZCode 模型思考较慢，注入后延迟入场（自动分发不阻塞等待）。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）

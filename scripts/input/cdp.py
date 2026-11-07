@@ -183,7 +183,7 @@ def click_texts(port: int, texts, title_regex="", url_regex=""):
 
 
 def inject(port: int, prompt: str, title_regex="", url_regex="",
-           input_index: int | None = None):
+           input_index: int | None = None, focus_timeout: float = 20.0):
     if not available():
         raise dependency_error()
     target = find_target(port, title_regex, url_regex)
@@ -199,7 +199,12 @@ def inject(port: int, prompt: str, title_regex="", url_regex="",
         # Enter does nothing.  Use trusted CDP input: focus the composer, then
         # Input.insertText (real input pipeline), then click a real send button
         # or dispatch a trusted Enter key sequence.
-        focused = cdp.evaluate("""
+        # A just-launched Electron client may still be booting when the first
+        # injection attempt runs (composer not mounted yet). Poll for it instead
+        # of failing immediately.
+        deadline = time.monotonic() + max(0.0, float(focus_timeout))
+        while True:
+            focused = cdp.evaluate("""
 (() => {
   const nodes = [...document.querySelectorAll(
     'textarea, input[type="text"], input:not([type]), [contenteditable="true"]'
@@ -219,11 +224,14 @@ def inject(port: int, prompt: str, title_regex="", url_regex="",
   return {ok:true, contenteditable: el.isContentEditable === true};
 })()
 """ % ("null" if input_index is None else int(input_index)))
-        if not focused or not focused.get("ok"):
-            raise lib.SwarmError(
-                "INPUT_CDP_INJECT_FAILED",
-                "CDP could not focus a composer: %s" % (focused or {}),
-                lib.EXIT_CONFLICT, {"port": port})
+            if focused and focused.get("ok"):
+                break
+            if time.monotonic() >= deadline:
+                raise lib.SwarmError(
+                    "INPUT_CDP_INJECT_FAILED",
+                    "CDP could not focus a composer: %s" % (focused or {}),
+                    lib.EXIT_CONFLICT, {"port": port})
+            time.sleep(0.5)
         cdp.call("Input.insertText", {"text": prompt})
         time.sleep(0.3)
         sent = cdp.evaluate("""

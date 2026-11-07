@@ -347,6 +347,15 @@ class DesktopAdapter(InputAdapter):
         if not executable or not pathlib.Path(executable).is_file():
             return False
         args = [str(item) for item in (self.spec.launch or {}).get("arguments") or []]
+        if bool((self.spec.launch or {}).get("restart_existing")):
+            # A client started without --remote-debugging-port cannot be
+            # injected into; restart it with the configured CDP args.
+            window = (self.spec.raw or {}).get("window") or {}
+            for name in window.get("process_names") or []:
+                subprocess.run(["taskkill", "/IM", str(name), "/T", "/F"],
+                               capture_output=True, text=True,
+                               errors="replace")
+            time.sleep(2.0)
         if ctx is not None:
             values = {
                 "{working_directory}": str(ctx.working_directory or ""),

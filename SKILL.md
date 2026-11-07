@@ -243,7 +243,9 @@ python scripts/validate_task.py split --project <P> --task T-010 --file children
 `launch --working-directory` 必须与客户端打开的项目目录一致，join 会校验，否则
 `INPUT_WORKDIR_MISMATCH`。
 
-入口客户端完成自己的 `enter` 后，可以创建 launch 并分发（goal 文件必须是用户原文）：
+入口客户端**创建项目后自动**创建 launch 并分发（v1.13.8 起默认开启，无需手工执行
+`launch`；`input.auto_dispatch=false` 可关闭，`input.auto_dispatch_targets=[...]` 可限定目标）。
+手动 launch 仍可用于重试/定向分发（goal 文件必须是用户原文）：
 
 ```bash
 python scripts/swarm.py launch --goal-file <goal.txt> --client <client> \

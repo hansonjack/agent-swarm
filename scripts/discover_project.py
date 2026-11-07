@@ -1808,6 +1808,82 @@ def _enter_election_state(home, pdir, project, agent, ctx, config, tasks_count):
     return {"active": False, "phase": phase or None}
 
 
+def _auto_dispatch_on_enter(home, pdir, project_id, agent, ctx, raw_goal,
+                            action, config):
+    """v1.13.8: the first entrant auto-forwards the goal to other clients.
+
+    This is what makes one typed `/agent-swarm <goal>` in DSH fan out to the
+    configured clients without an extra manual `swarm.py launch`. It runs only
+    for the agent that created the project, exactly once (O_EXCL marker), so
+    clients that later enter the same project never fan out again.
+    """
+    if action != "created":
+        return None
+    input_cfg = config.get("input") or {}
+    if input_cfg.get("auto_dispatch") is False:
+        return None
+    try:
+        from input import broker, launch_store, registry
+    except ImportError:
+        return {"status": "SKIPPED", "reason": "input layer not importable"}
+    try:
+        clients_cfg = registry.load_config(home)
+    except Exception as exc:  # noqa: BLE001 - never fail the entry
+        return {"status": "SKIPPED", "reason": "clients config: %s" % exc}
+    other_enabled = [cid for cid, cfg in (clients_cfg.get("clients") or {}).items()
+                     if (cfg or {}).get("enabled") and cid != ctx.client]
+    if not other_enabled:
+        return {"status": "SKIPPED", "reason": "no other enabled clients"}
+    configured_targets = input_cfg.get("auto_dispatch_targets")
+    if isinstance(configured_targets, str):
+        configured_targets = [item.strip() for item in configured_targets.split(",")
+                              if item.strip()]
+    if configured_targets:
+        other_enabled = [cid for cid in other_enabled if cid in configured_targets]
+        if not other_enabled:
+            return {"status": "SKIPPED", "reason": "auto_dispatch_targets matched none"}
+    marker = pdir / "board" / "auto-dispatch.json"
+    try:
+        fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError:
+        return {"status": "SKIPPED", "reason": "already auto-dispatched"}
+    workdir = pathlib.Path(os.environ.get("AGENT_SWARM_WORKDIR")
+                           or pathlib.Path.cwd())
+    try:
+        workdir = workdir.resolve()
+    except OSError:
+        workdir = pathlib.Path.cwd()
+    goal_dir = home / "input" / "auto-goals"
+    goal_dir.mkdir(parents=True, exist_ok=True)
+    goal_path = goal_dir / ("%s.txt" % lib.goal_key(raw_goal))
+    goal_path.write_text(raw_goal, encoding="utf-8")
+    try:
+        launch = launch_store.create_launch(
+            home, goal_path, {"client": ctx.client, "agent": agent},
+            project_id=project_id, working_directory=str(workdir))
+        dispatched = broker.dispatch_launch(
+            home, launch["launch_id"], clients_cfg, verify=False)
+        result = {"status": "DISPATCHED", "launch_id": launch["launch_id"],
+                  "working_directory": str(workdir),
+                  "targets": list(dispatched.get("states") or {}),
+                  "states": dict(dispatched.get("states") or {})}
+    except Exception as exc:  # noqa: BLE001 - entry itself must still succeed
+        result = {"status": "FAILED", "error": str(exc)[:300]}
+    marker.write_text(json.dumps(result, ensure_ascii=False, indent=2),
+                      encoding="utf-8")
+    try:
+        lib.emit_event(
+            pdir, project_id, agent, ctx.client, ctx.session_id,
+            "project.updated",
+            "auto-dispatch goal to %s (launch %s)"
+            % (",".join(other_enabled), result.get("launch_id", "-")),
+            details={"auto_dispatch": result}, config=config)
+    except lib.SwarmError:
+        pass
+    return result
+
+
 def cmd_enter(args, ctx):
     """A15.2/A16.2/A16.3: one-command entry, async follow, random pickup."""
     agent = ctx.require_agent()
@@ -2196,6 +2272,19 @@ def cmd_enter(args, ctx):
         lines.append("nudge (%s, %ss idle): %s"
                      % (nudge["kind"], nudge["since_seconds"],
                         nudge["text"].splitlines()[0]))
+    # v1.13.8: first entrant fans the user's goal out to the other configured
+    # clients automatically; no separate manual launch step.
+    try:
+        auto_dispatch = _auto_dispatch_on_enter(
+            home, pdir, project_id, agent, ctx, raw_goal, action, config)
+    except Exception as exc:  # noqa: BLE001 - auto-dispatch must never block entry
+        auto_dispatch = {"status": "FAILED", "error": str(exc)[:300]}
+    if auto_dispatch:
+        data["auto_dispatch"] = auto_dispatch
+        lines.append("auto-dispatch: %s %s"
+                     % (auto_dispatch.get("status"),
+                        auto_dispatch.get("launch_id")
+                        or auto_dispatch.get("reason") or ""))
     return lib.Result("discover_project.enter", project_id, data, lines)
 
 
