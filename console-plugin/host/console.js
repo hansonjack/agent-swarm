@@ -78,7 +78,13 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
   const wanted = explicitTargets
     ? [...new Set(targets.map(String))]
     : enabledClients(config).map((client) => client.id).filter((id) => id !== initiator)
-  const prompt = `/agent-swarm ${goal.trim().replace(/\s+/g, ' ')}`
+  // 注入的文本不是用户手动敲的斜杠命令，部分客户端 Agent 会把
+  // "/agent-swarm ..." 当普通聊天/代码审查处理，甚至完全不加载技能。
+  // 直接给出可执行的 enter 命令，任何有 shell 的客户端都能确定性地入群。
+  let skillRoot = null
+  try { skillRoot = await findSkillRoot() } catch { /* fallback below */ }
+  const goalDir = path.join(dataDir(), 'console-goals')
+  if (!dryRun) await fs.mkdir(goalDir, { recursive: true })
   const trace = traceId()
   const startedAt = Date.now()
   const stepFile = path.join(dataDir(), 'steps', `${trace}.jsonl`)
@@ -88,6 +94,28 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
     const client = config.clients[clientId]
     if (!client) { states[clientId] = { state: 'FAILED', reason: 'UNKNOWN_CLIENT' }; continue }
     if (!client.enabled) { states[clientId] = { state: 'SKIPPED', reason: 'DISABLED' }; continue }
+    const normalizedGoal = goal.trim().replace(/\s+/g, ' ')
+    let prompt = `/agent-swarm ${normalizedGoal}`
+    if (!dryRun && skillRoot) {
+      const goalFile = path.join(goalDir, `${trace}-${clientId}.txt`)
+      await fs.writeFile(goalFile, goal.trim(), 'utf8')
+      const safeClient = String(clientId).replace(/[^A-Za-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+      const agentId = `A-${safeClient}-console`
+      const swarmPy = path.join(skillRoot, 'scripts', 'swarm.py')
+      if (client.method === 'cli') {
+        // CLI clients are spawned through a Windows shell; multiline prompts with
+        // nested quotes get mangled there. Give them one unquoted single-line
+        // command instead (our usual paths contain no spaces).
+        prompt = `立即执行命令加入 agent-swarm，不要先做分析：python ${swarmPy} enter --home ${resolveHome()} --goal-file ${goalFile} --agent ${agentId} --client ${clientId} --json`
+      } else {
+        prompt = [
+          '请立即执行下面这条命令加入 agent-swarm 蜂群（不要先做业务分析或代码审查）：',
+          `python "${swarmPy}" enter --home "${resolveHome()}" --goal-file "${goalFile}" --agent ${agentId} --client ${clientId} --json`,
+          '执行成功后只回复：JOINED',
+        ].join('\n')
+      }
+    }
     if (dryRun) { states[clientId] = { state: 'DRY_RUN', prompt }; continue }
 
     const attemptId = 'A1'
@@ -120,29 +148,53 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
 
   if (!dryRun) {
     const verifyUntil = Date.now() + Number(config.console.verify_timeout_seconds) * 1000
+    // All clients must land in the SAME project. The first real agent.joined
+    // event after this dispatch defines the canonical project; heartbeats from
+    // old projects must not count (Pi was once reported JOINED from a stale
+    // heartbeat in a different project).
+    let canonicalProject = null
     while (Date.now() < verifyUntil) {
       const pending = Object.entries(states).filter(([, value]) => value.state === 'SENT')
       if (!pending.length) break
       const joins = await recentJoins(home, startedAt - 2000)
-      for (const [clientId, value] of pending) {
-        // A client's own agent runs `enter` from its own cwd, so a differing cwd is
-        // reported as a warning - not a silent verification timeout.
-        const match = joins.find((join) => join.client === clientId)
-        if (match) {
-          const joinedCwd = match.details?.cwd || null
-          let cwdOk = null
-          if (joinedCwd && checkedWorkdir) {
-            try { cwdOk = path.resolve(joinedCwd) === path.resolve(checkedWorkdir) } catch { cwdOk = null }
+      if (!canonicalProject) {
+        // Pick the project that the most wanted clients touched after this
+        // dispatch. A single stale client in an older project must not steal
+        // the canonical id (Pi was once reported JOINED in an unrelated one).
+        const byProject = new Map()
+        for (const join of joins) {
+          if (!wanted.includes(join.client)) continue
+          if (!byProject.has(join.project_id)) byProject.set(join.project_id, new Set())
+          byProject.get(join.project_id).add(join.client)
+        }
+        let best = null
+        for (const [projectId, clients] of byProject) {
+          if (!best || clients.size > best.size) best = { projectId, size: clients.size }
+        }
+        if (best) canonicalProject = best.projectId
+      }
+      if (canonicalProject) {
+        for (const [clientId, value] of pending) {
+          // A client's own agent runs `enter` from its own cwd, so a differing cwd is
+          // reported as a warning - not a silent verification timeout.
+          const match = joins.find((join) => join.client === clientId &&
+            join.project_id === canonicalProject)
+          if (match) {
+            const joinedCwd = match.details?.cwd || null
+            let cwdOk = null
+            if (joinedCwd && checkedWorkdir) {
+              try { cwdOk = path.resolve(joinedCwd) === path.resolve(checkedWorkdir) } catch { cwdOk = null }
+            }
+            value.state = 'JOINED'
+            value.project_id = canonicalProject
+            value.event_id = match.event_id
+            value.cwd = joinedCwd
+            value.cwd_ok = cwdOk
+            if (cwdOk === false) value.warning = 'WORKDIR_MISMATCH'
+            await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
+              ts: nowIso(), step: 'verify', status: 'ok', event_id: match.event_id,
+              project_id: canonicalProject, cwd: joinedCwd, cwd_ok: cwdOk })
           }
-          value.state = 'JOINED'
-          value.project_id = match.project_id
-          value.event_id = match.event_id
-          value.cwd = joinedCwd
-          value.cwd_ok = cwdOk
-          if (cwdOk === false) value.warning = 'WORKDIR_MISMATCH'
-          await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
-            ts: nowIso(), step: 'verify', status: 'ok', event_id: match.event_id,
-            cwd: joinedCwd, cwd_ok: cwdOk })
         }
       }
       await sleep(1500)
@@ -160,7 +212,8 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
   const failed = Object.entries(states)
     .filter(([, v]) => ['FAILED', 'INPUT_UNCERTAIN'].includes(v.state)).map(([k]) => k)
   return {
-    trace_id: trace, prompt, workdir: checkedWorkdir || null, dry_run: dryRun,
+    trace_id: trace, prompt: `/agent-swarm ${goal.trim().replace(/\s+/g, ' ')}`,
+    workdir: checkedWorkdir || null, dry_run: dryRun,
     states, joined, failed,
     status: failed.length ? (joined.length ? 'PARTIAL' : 'FAILED') : 'COMPLETED',
     steps_file: stepFile,

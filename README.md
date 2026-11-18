@@ -334,6 +334,18 @@ v1.14 让位与续接（LLM 限流/欠费时任务不烂在手里）：
   新 schema：`checkpoint` / `handover`；新脚本 `scripts/handover.py`，协议见
   [protocols/handover.md](protocols/handover.md)；测试 +11（全量 470 项）。
 
+v1.15.1 控制台插件联调修复（真实分发失败排查）：
+
+- `_auto_dispatch_on_enter` 读错配置：`auto_dispatch` 开关实际在 input clients 配置，
+  之前读的是 swarm 核心配置，导致 `auto_dispatch=false` 被忽略（控制台没勾 ZCode 仍被 DSH
+  二次分发拉起）。已改为读取 `~/.agent-swarm/input/clients.json`。
+- 控制台注入改为**显式 enter 命令**（不再只发 `/agent-swarm` 斜杠文本）：DSH/WorkBuddy/Pi
+  都能确定执行；CLI（.CMD）在 Windows 改为单条命令行 spawn，修复 Pi 提示词被 shell 引号吞掉。
+- 验证改为按「同一 canonical project」校验；支持 agent 重新入场的 heartbeat；避免 Pi 在旧项目
+  的 stale 事件被误判 JOINED。
+- `verify_timeout_seconds` 120s；DSH/WorkBuddy/Pi 实测三方 JOINED 同一项目。
+- 控制台输入页保持挂载：切换 tab 不再丢失「分发中…」状态。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）

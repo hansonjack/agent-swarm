@@ -1819,9 +1819,6 @@ def _auto_dispatch_on_enter(home, pdir, project_id, agent, ctx, raw_goal,
     """
     if action != "created":
         return None
-    input_cfg = config.get("input") or {}
-    if input_cfg.get("auto_dispatch") is False:
-        return None
     try:
         from input import broker, launch_store, registry
     except ImportError:
@@ -1830,6 +1827,12 @@ def _auto_dispatch_on_enter(home, pdir, project_id, agent, ctx, raw_goal,
         clients_cfg = registry.load_config(home)
     except Exception as exc:  # noqa: BLE001 - never fail the entry
         return {"status": "SKIPPED", "reason": "clients config: %s" % exc}
+    # v1.13.10: the switch lives in the input clients config, not in the core
+    # swarm config. Reading core config here silently ignored auto_dispatch=false
+    # (and DSH opened ZCode/WorkBuddy even when the console did not select them).
+    input_cfg = clients_cfg.get("input") or {}
+    if input_cfg.get("auto_dispatch") is False:
+        return None
     other_enabled = [cid for cid, cfg in (clients_cfg.get("clients") or {}).items()
                      if (cfg or {}).get("enabled") and cid != ctx.client]
     if not other_enabled:

@@ -102,7 +102,7 @@ export function defaultClients() {
     },
     pi: {
       display_name: 'Pi', method: 'cli', enabled: true,
-      launch: { command: 'pi', arguments: ['-p', '{prompt}'] },
+      launch: { command: 'pi', arguments: ['--model', 'deepseek-flash', '-p', '{prompt}'] },
       // 全部权限：信任项目本地文件（pi 的 --approve）
       permission: { args: ['--approve'] },
     },
@@ -174,9 +174,9 @@ export function normalizeConfig(raw) {
   return {
     version: CONFIG_VERSION,
     console: {
-      inject_timeout_seconds: 30,
-      confirm_timeout_seconds: 20,
-      verify_timeout_seconds: 90,
+      inject_timeout_seconds: 20,
+      confirm_timeout_seconds: 15,
+      verify_timeout_seconds: 120,
       serial_per_client: true,
       ...(raw && raw.console ? raw.console : {}),
     },

@@ -855,12 +855,25 @@ export async function injectViaCli(client, prompt, options = {}) {
   const rendered = mergedArgs.map((item) => String(item)
     .replaceAll('{prompt}', prompt)
     .replaceAll('{workdir}', options.workdir || process.cwd()))
-  const child = spawn(command, rendered, {
+  const spawnOptions = {
     detached: true, stdio: 'ignore', shell: process.platform === 'win32', windowsHide: true,
     // CLI clients take their working directory from the process cwd.
     cwd: options.workdir || undefined,
     env: { ...process.env, AGENT_SWARM_ENTRY_PROMPT: prompt, AGENT_SWARM_WORKDIR: options.workdir || '' },
-  })
+  }
+  let child
+  if (process.platform === 'win32') {
+    // .CMD shims (pi/claude/codex …) through Node's shell-array quoting mangle
+    // prompts with CJK/quote/path characters; a single command line is reliable.
+    const quote = (value) => {
+      const text = String(value)
+      if (!/[\s"&|<>^]/.test(text)) return text
+      return '"' + text.replace(/"/g, '\\"') + '"'
+    }
+    child = spawn([command, ...rendered].map(quote).join(' '), [], spawnOptions)
+  } else {
+    child = spawn(command, rendered, spawnOptions)
+  }
   child.unref()
   return { steps: [{ step: 'cli-spawn', status: 'ok', pid: child.pid }], confirmed: true, pid: child.pid }
 }

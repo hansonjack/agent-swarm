@@ -458,7 +458,11 @@ window.__ModuleLoader__.load({
         h('div', { style: styles.tabs }, TABS.map(([key, label]) =>
           h('div', { key, style: styles.tab(tab === key), onClick: () => setTab(key) }, label))),
         error ? h('div', { style: { color: '#b3261e' } }, error) : null,
-        tab === 'input' ? h(InputTab, { enabled }) : null,
+        // Keep InputTab mounted while switching tabs: otherwise its local busy
+        // state is lost and the button shows "分发" again while a dispatch is
+        // still running (and a second click starts a duplicate dispatch).
+        h('div', { style: { display: tab === 'input' ? 'block' : 'none' } },
+          h(InputTab, { enabled })),
         tab === 'config' ? h(ConfigTab, { config, reload }) : null,
         tab === 'lists' ? h(ListsTab, null) : null,
         tab === 'health' ? h(HealthTab, null) : null,

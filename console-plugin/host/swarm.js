@@ -136,10 +136,12 @@ export async function recentJoins(home, sinceEpochMs, limit = 400) {
       let text = ''
       try { text = await fs.readFile(path.join(eventsDir, file), 'utf8') } catch { continue }
       for (const line of text.split(/\r?\n/)) {
-        if (!line.includes('agent.joined')) continue
+        if (!line.includes('agent.joined') && !line.includes('re-entered')) continue
         try {
           const event = JSON.parse(line)
-          if (event.type !== 'agent.joined') continue
+          const reentered = event.type === 'agent.heartbeat' &&
+            /re-entered|following the board/.test(String(event.summary || ''))
+          if (event.type !== 'agent.joined' && !reentered) continue
           const ts = Date.parse(event.ts)
           if (Number.isFinite(ts) && ts < sinceEpochMs) continue
           joins.push({ project_id: projectId, ...event })
