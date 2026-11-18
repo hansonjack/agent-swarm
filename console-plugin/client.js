@@ -394,6 +394,44 @@ window.__ModuleLoader__.load({
       )
     }
 
+        function SwarmIcon({ size = 16 }) {
+          const id = React.useId ? React.useId().replace(/[:]/g, '') : 'asc'
+          return h('svg', {
+            width: size, height: size, viewBox: '0 0 64 64', 'aria-hidden': true,
+            style: { display: 'block', flex: '0 0 auto' },
+          },
+          h('defs', null,
+            h('linearGradient', { id: `ascBg-${id}`, x1: '0', y1: '0', x2: '1', y2: '1' },
+              h('stop', { offset: '0', stopColor: '#0b1220' }),
+              h('stop', { offset: '0.55', stopColor: '#122238' }),
+              h('stop', { offset: '1', stopColor: '#1b2f4f' })),
+            h('linearGradient', { id: `ascHub-${id}`, x1: '0.1', y1: '0', x2: '0.9', y2: '1' },
+              h('stop', { offset: '0', stopColor: '#7dd3fc' }),
+              h('stop', { offset: '0.45', stopColor: '#38bdf8' }),
+              h('stop', { offset: '1', stopColor: '#818cf8' }))),
+          h('rect', { width: 64, height: 64, rx: 15, fill: `url(#ascBg-${id})` }),
+          h('g', { stroke: '#7dd3fc', strokeOpacity: 0.5, strokeWidth: 2.6, strokeLinecap: 'round' },
+            h('path', { d: 'M32 32 L32 13 M32 32 L48.5 23 M32 32 L48.5 41 M32 32 L32 51 M32 32 L15.5 41 M32 32 L15.5 23' })),
+          h('path', {
+            d: 'M41 32 L36.5 39.8 L27.5 39.8 L23 32 L27.5 24.2 L36.5 24.2 Z',
+            fill: `url(#ascHub-${id})`, stroke: '#e0f2fe', strokeOpacity: 0.85, strokeWidth: 2,
+            strokeLinejoin: 'round',
+          }),
+          h('g', { fill: '#0b1220', fillOpacity: 0.75 },
+            h('circle', { cx: 32, cy: 31.4, r: 2.4 }),
+            h('circle', { cx: 28.8, cy: 35.6, r: 2.4 }),
+            h('circle', { cx: 35.2, cy: 35.6, r: 2.4 })),
+          h('g', { fill: '#7dd3fc' },
+            h('circle', { cx: 32, cy: 13, r: 4.2 }),
+            h('circle', { cx: 48.5, cy: 23, r: 4.2 }),
+            h('circle', { cx: 48.5, cy: 41, r: 4.2 }),
+            h('circle', { cx: 32, cy: 51, r: 4.2 }),
+            h('circle', { cx: 15.5, cy: 41, r: 4.2 }),
+            h('circle', { cx: 15.5, cy: 23, r: 4.2 })),
+          h('g', { fill: '#6ee7b7' },
+            h('circle', { cx: 32, cy: 13, r: 4.2 }),
+            h('circle', { cx: 15.5, cy: 41, r: 4.2 })))
+        }
     function Console() {
       const [tab, setTab] = useState('input')
       const [config, setConfig] = useState(null)
@@ -445,44 +483,6 @@ window.__ModuleLoader__.load({
             h(Console, null))
         }))
         // 入口图标：与 icon.svg 同款（蜂巢中枢 + 环绕节点），内联 SVG 便于在侧栏/标题里直接用。
-        function SwarmIcon({ size = 16 }) {
-          const id = React.useId ? React.useId().replace(/[:]/g, '') : 'asc'
-          return h('svg', {
-            width: size, height: size, viewBox: '0 0 64 64', 'aria-hidden': true,
-            style: { display: 'block', flex: '0 0 auto' },
-          },
-          h('defs', null,
-            h('linearGradient', { id: `ascBg-${id}`, x1: '0', y1: '0', x2: '1', y2: '1' },
-              h('stop', { offset: '0', stopColor: '#0b1220' }),
-              h('stop', { offset: '0.55', stopColor: '#122238' }),
-              h('stop', { offset: '1', stopColor: '#1b2f4f' })),
-            h('linearGradient', { id: `ascHub-${id}`, x1: '0.1', y1: '0', x2: '0.9', y2: '1' },
-              h('stop', { offset: '0', stopColor: '#7dd3fc' }),
-              h('stop', { offset: '0.45', stopColor: '#38bdf8' }),
-              h('stop', { offset: '1', stopColor: '#818cf8' }))),
-          h('rect', { width: 64, height: 64, rx: 15, fill: `url(#ascBg-${id})` }),
-          h('g', { stroke: '#7dd3fc', strokeOpacity: 0.5, strokeWidth: 2.6, strokeLinecap: 'round' },
-            h('path', { d: 'M32 32 L32 13 M32 32 L48.5 23 M32 32 L48.5 41 M32 32 L32 51 M32 32 L15.5 41 M32 32 L15.5 23' })),
-          h('path', {
-            d: 'M41 32 L36.5 39.8 L27.5 39.8 L23 32 L27.5 24.2 L36.5 24.2 Z',
-            fill: `url(#ascHub-${id})`, stroke: '#e0f2fe', strokeOpacity: 0.85, strokeWidth: 2,
-            strokeLinejoin: 'round',
-          }),
-          h('g', { fill: '#0b1220', fillOpacity: 0.75 },
-            h('circle', { cx: 32, cy: 31.4, r: 2.4 }),
-            h('circle', { cx: 28.8, cy: 35.6, r: 2.4 }),
-            h('circle', { cx: 35.2, cy: 35.6, r: 2.4 })),
-          h('g', { fill: '#7dd3fc' },
-            h('circle', { cx: 32, cy: 13, r: 4.2 }),
-            h('circle', { cx: 48.5, cy: 23, r: 4.2 }),
-            h('circle', { cx: 48.5, cy: 41, r: 4.2 }),
-            h('circle', { cx: 32, cy: 51, r: 4.2 }),
-            h('circle', { cx: 15.5, cy: 41, r: 4.2 }),
-            h('circle', { cx: 15.5, cy: 23, r: 4.2 })),
-          h('g', { fill: '#6ee7b7' },
-            h('circle', { cx: 32, cy: 13, r: 4.2 }),
-            h('circle', { cx: 15.5, cy: 41, r: 4.2 })))
-        }
 
         // Entry row: under 自动化任务 in the sidebar panel list.
         slots.inject('sidebar.panellist', () => slots.register({
