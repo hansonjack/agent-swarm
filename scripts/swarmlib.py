@@ -225,7 +225,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.13.9"
+SKILL_VERSION = "1.14.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -305,6 +305,9 @@ EVENT_TYPES = [
     "election.fallback", "election.reelected", "planner.transferred",
     "closure.transferred", "plan.integrated", "attention.fallback",
     "attention.transferred",
+    # v1.14 handover / checkpoint
+    "task.checkpoint", "task.yielded", "task.resumed", "task.at_risk",
+    "agent.fatigued",
 ]
 PHEROMONE_KINDS = [
     "success_path", "failure_path", "knowledge_reuse", "collaboration_need",
@@ -312,6 +315,8 @@ PHEROMONE_KINDS = [
 ]
 EVENT_RATE_EXEMPT = {
     "task.completed", "task.failed", "delivery.verified", "error.reported",
+    "task.checkpoint", "task.yielded", "task.resumed", "task.at_risk",
+    "agent.fatigued",
     "election.opened", "election.platform_submitted", "election.vote_opened",
     "election.vote_cast", "election.sealed", "election.acclaimed",
     "election.fallback", "election.reelected", "planner.transferred",
@@ -405,8 +410,9 @@ DEFAULT_CONFIG = {
 
 PROJECT_DIRS = [
     "board/tasks", "board/claims/history", "board/events", "board/pheromone",
-    "board/pheromone/archive", "agents", "research", "decisions", "handoffs",
-    "artifacts", "tests", "delivery", ".lock",
+    "board/pheromone/archive", "board/checkpoints", "agents", "research",
+    "decisions", "handoffs", "handovers", "artifacts", "tests", "delivery",
+    ".lock",
 ]
 
 STOPWORDS = {
@@ -4287,6 +4293,531 @@ class _Parser(argparse.ArgumentParser):
 
     def error(self, message):
         raise SwarmError("USAGE", message, EXIT_USAGE)
+
+
+# --------------------------------------------------------------------------- #
+# v1.14 handover: checkpoints, yield/resume, fatigue (skill optimization)
+#
+# Rationale: an Agent's compute is an LLM. When that LLM is rate limited or out
+# of balance the Agent dies holding an ``in_progress`` task and a live lease,
+# and whoever takes over restarts from zero. This layer records structured
+# progress/context every lease cycle, and lets a task be yielded (voluntarily or
+# by a watchdog) together with a resume bundle the next Agent can act on.
+# --------------------------------------------------------------------------- #
+
+HANDOVER_REASONS = (
+    "rate_limited", "quota_exhausted", "model_error", "inferred_stale", "other",
+)
+WATCHDOG_ACTOR = "system:watchdog"
+CHECKPOINT_REQUIRED_FIELDS = (
+    "task_id", "agent_id", "seq", "ts", "done", "remaining", "next_step",
+    "workspace",
+)
+
+
+def checkpoints_root(pdir):
+    return pathlib.Path(pdir) / "board" / "checkpoints"
+
+
+def checkpoint_dir(pdir, task_id):
+    return checkpoints_root(pdir) / require_id(task_id, TASK_ID_RE, "task")
+
+
+def checkpoint_files(pdir, task_id):
+    directory = checkpoint_dir(pdir, task_id)
+    if not directory.is_dir():
+        return []
+    return sorted(path for path in directory.glob("*.json") if path.is_file())
+
+
+def checkpoint_path(pdir, task_id, seq):
+    return checkpoint_dir(pdir, task_id) / ("%04d.json" % int(seq))
+
+
+def next_checkpoint_seq(pdir, task_id):
+    files = checkpoint_files(pdir, task_id)
+    if not files:
+        return 1
+    try:
+        return int(files[-1].stem) + 1
+    except (TypeError, ValueError):
+        return len(files) + 1
+
+
+def latest_checkpoint(pdir, task_id):
+    files = checkpoint_files(pdir, task_id)
+    for path in reversed(files):
+        try:
+            return read_json(path)
+        except SwarmError:
+            continue
+    return None
+
+
+def latest_checkpoint_path(pdir, task_id):
+    files = checkpoint_files(pdir, task_id)
+    return files[-1] if files else None
+
+
+def checkpoint_age_seconds(pdir, task_id, now=None):
+    doc = latest_checkpoint(pdir, task_id)
+    if not doc:
+        return None
+    try:
+        moment = parse_ts(doc.get("ts"))
+    except (TypeError, ValueError):
+        return None
+    current = now or now_utc()
+    return max(0.0, (current - moment).total_seconds())
+
+
+def handovers_root(pdir):
+    return pathlib.Path(pdir) / "handovers"
+
+
+def handover_bundle_dir(pdir, task_id):
+    return handovers_root(pdir) / require_id(task_id, TASK_ID_RE, "task")
+
+
+def handover_bundles(pdir, task_id):
+    directory = handover_bundle_dir(pdir, task_id)
+    if not directory.is_dir():
+        return []
+    return sorted(path for path in directory.glob("*.json") if path.is_file())
+
+
+def latest_handover(pdir, task_id):
+    for path in reversed(handover_bundles(pdir, task_id)):
+        try:
+            return read_json(path)
+        except SwarmError:
+            continue
+    return None
+
+
+def handover_attempt(pdir, task_id):
+    """1-based attempt counter: the number of previous yields plus one."""
+    return len(handover_bundles(pdir, task_id)) + 1
+
+
+def checkpoint_problems(doc):
+    """Required-field check for a checkpoint document (empty list == valid)."""
+    if not isinstance(doc, dict):
+        return ["checkpoint must be a JSON object"]
+    problems = []
+    for key in CHECKPOINT_REQUIRED_FIELDS:
+        if key not in doc:
+            problems.append("missing %s" % key)
+            continue
+        value = doc.get(key)
+        if value is None or value == "":
+            problems.append("empty %s" % key)
+        elif isinstance(value, (list, dict)) and not value:
+            problems.append("empty %s" % key)
+    if doc.get("done") is not None and not isinstance(doc.get("done"), list):
+        problems.append("done must be a list")
+    if doc.get("remaining") is not None and not isinstance(doc.get("remaining"), list):
+        problems.append("remaining must be a list")
+    workspace = doc.get("workspace")
+    if workspace is not None and not isinstance(workspace, dict):
+        problems.append("workspace must be an object")
+    return problems
+
+
+def build_resume_brief(doc, max_chars=300):
+    """A <=max_chars brief that lets the next Agent start at the next step."""
+    if not isinstance(doc, dict):
+        return ""
+    parts = []
+    done = [str(item) for item in (doc.get("done") or [])][:4]
+    remaining = [str(item) for item in (doc.get("remaining") or [])][:4]
+    if done:
+        parts.append("done: " + "; ".join(done))
+    if remaining:
+        parts.append("remaining: " + "; ".join(remaining))
+    next_step = doc.get("next_step")
+    if next_step:
+        parts.append("next: " + str(next_step))
+    do_not_redo = [str(item) for item in (doc.get("do_not_redo") or [])][:3]
+    if do_not_redo:
+        parts.append("do-not-redo: " + "; ".join(do_not_redo))
+    text = " | ".join(parts).strip()
+    try:
+        limit = max(60, int(max_chars or 300))
+    except (TypeError, ValueError):
+        limit = 300
+    if len(text) > limit:
+        text = text[: limit - 1] + "..."
+    return text
+
+
+def policy_of(project):
+    value = (project or {}).get("policy")
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def checkpoint_settings(project, config):
+    """Resolved checkpoint/handover policy for one project."""
+    policy = policy_of(project)
+
+    def as_int(key, fallback):
+        raw = policy.get(key)
+        if raw is None:
+            raw = config_get(config, "defaults." + key, fallback)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return int(fallback)
+
+    required = policy.get("require_checkpoint")
+    if required is None:
+        required = config_get(config, "defaults.require_checkpoint", True)
+    return {
+        "required": bool(required),
+        "interval": as_int("checkpoint_interval_seconds", 600),
+        "stale": as_int("checkpoint_stale_seconds", 600),
+        "max_missing": as_int("max_checkpoint_misses", 3),
+        "max_yields": as_int("max_yields_per_task", 2),
+        "brief_chars": as_int("resume_brief_max_chars", 300),
+    }
+
+
+def write_checkpoint(pdir, project, agent, task_id, doc, config,
+                     client="", session_id="", renew_lease=0, token=None):
+    """Validate, number and persist one checkpoint; optionally renew the lease."""
+    task = read_task(pdir, task_id)
+    settings = checkpoint_settings(project, config)
+    document = dict(doc or {})
+    document["task_id"] = task_id
+    document["agent_id"] = agent
+    document["seq"] = next_checkpoint_seq(pdir, task_id)
+    document["ts"] = ts_str()
+    if client and not document.get("client"):
+        document["client"] = client
+    if not document.get("attempt"):
+        document["attempt"] = handover_attempt(pdir, task_id)
+    if not document.get("status"):
+        document["status"] = task.get("status") or "in_progress"
+    problems = checkpoint_problems(document)
+    if problems:
+        raise SwarmError(
+            "CHECKPOINT_INCOMPLETE",
+            "checkpoint for %s is missing required fields: %s"
+            % (task_id, "; ".join(problems)),
+            EXIT_USAGE,
+            {"task_id": task_id, "problems": problems})
+    validate_doc("checkpoint", document)
+    path = checkpoint_path(pdir, task_id, document["seq"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(path, document)
+    emit_event(
+        pdir, project["project_id"], agent, client, session_id,
+        "task.checkpoint",
+        "checkpoint %s#%d" % (task_id, document["seq"]),
+        task_id=task_id,
+        details={"seq": document["seq"],
+                 "attempt": document.get("attempt"),
+                 "next_step": str(document.get("next_step") or "")[:200],
+                 "workspace": str((document.get("workspace") or {}).get("path") or "")[:200]},
+        config=config)
+    result = {"checkpoint": document,
+              "path": str(path.relative_to(pathlib.Path(pdir))).replace("\\", "/"),
+              "interval_seconds": settings["interval"]}
+    if renew_lease:
+        result["claim"] = renew_live_claim(
+            pdir, project["project_id"], agent, client, session_id, task_id,
+            int(renew_lease), config, token=token)
+    return result
+
+
+def checkpoint_misses(pdir, task_id):
+    """Consecutive renews without a checkpoint (derived from the event log)."""
+    count = 0
+    for event in iter_events(pdir):
+        if event.get("task_id") != task_id:
+            continue
+        event_type = event.get("type")
+        if event_type == "task.checkpoint":
+            count = 0
+        elif event_type == "task.progress" and (event.get("details") or {}).get(
+                "checkpoint_missing"):
+            count += 1
+    return count
+
+
+def renew_with_checkpoint(pdir, project, agent, client, session_id, task_id,
+                          lease_seconds, config, token=None,
+                          checkpoint_doc=None):
+    """v1.14 renew: a renew is also a progress record (or it is flagged)."""
+    if checkpoint_doc:
+        written = write_checkpoint(pdir, project, agent, task_id,
+                                   checkpoint_doc, config, client=client,
+                                   session_id=session_id)
+        claim = renew_live_claim(pdir, project["project_id"], agent, client,
+                                 session_id, task_id, lease_seconds, config,
+                                 token=token)
+        return {"claim": claim, "checkpoint": written["checkpoint"],
+                "checkpoint_missing": False, "misses": 0,
+                "required": True}
+
+    settings = checkpoint_settings(project, config)
+    claim = renew_live_claim(pdir, project["project_id"], agent, client,
+                             session_id, task_id, lease_seconds, config,
+                             token=token)
+    if not settings["required"]:
+        return {"claim": claim, "checkpoint_missing": False, "misses": 0,
+                "required": False}
+
+    misses = checkpoint_misses(pdir, task_id) + 1
+    if misses >= settings["max_missing"]:
+        raise SwarmError(
+            "CHECKPOINT_REQUIRED",
+            "%s has been renewed %d times without a checkpoint; run "
+            "handover.py checkpoint --task %s --file <ckpt.json> first"
+            % (task_id, misses, task_id),
+            EXIT_POLICY,
+            {"task_id": task_id, "misses": misses,
+             "max_misses": settings["max_missing"]})
+    emit_event(
+        pdir, project["project_id"], agent, client, session_id,
+        "task.progress",
+        "renewed %s without a checkpoint (%d/%d)"
+        % (task_id, misses, settings["max_missing"]),
+        task_id=task_id,
+        details={"checkpoint_missing": True, "misses": misses,
+                 "max_misses": settings["max_missing"]},
+        config=config)
+    return {"claim": claim, "checkpoint_missing": True, "misses": misses,
+            "required": True}
+
+
+def yield_task(pdir, project, agent, client, session_id, task_id, reason,
+               config, token=None, resume_after=None, by=None, force=False,
+               checkpoint_doc=None):
+    """Hand a held task back to the pool with a resume bundle (v1.14)."""
+    reason = str(reason or "").strip()
+    if reason not in HANDOVER_REASONS:
+        raise SwarmError(
+            "USAGE", "unknown handover reason %r" % reason, EXIT_USAGE,
+            {"allowed": list(HANDOVER_REASONS)})
+    settings = checkpoint_settings(project, config)
+    actor = by or agent
+    project_id = project["project_id"]
+    claim_file = claim_path(pdir, task_id)
+    if not claim_file.is_file():
+        raise SwarmError("LEASE_LOST", "%s has no live claim" % task_id,
+                         EXIT_CONFLICT, {"task_id": task_id})
+    task = read_task(pdir, task_id)
+    with lock(pdir, "task-{}".format(task_id),
+              timeout=lock_timeout_of(config),
+              stale_seconds=stale_lock_of(config)):
+        claim = read_json(claim_file)
+        if token and claim.get("fencing_token") != token:
+            raise SwarmError(
+                "LEASE_LOST",
+                "fencing token mismatch for %s (presented %r, live %r)"
+                % (task_id, token, claim.get("fencing_token")),
+                EXIT_CONFLICT,
+                {"task_id": task_id, "presented": token,
+                 "live": claim.get("fencing_token")})
+        holder = claim.get("agent_id")
+        if not force and holder != agent:
+            raise SwarmError(
+                "CLAIM_TAKEN", "%s is held by %s, not %s"
+                % (task_id, holder, agent),
+                EXIT_CONFLICT,
+                {"task_id": task_id, "holder": holder, "actor": agent})
+        status = task.get("status")
+        if status not in ("claimed", "in_progress"):
+            raise SwarmError(
+                "TASK_NOT_YIELDABLE",
+                "cannot yield %s while it is %r" % (task_id, status),
+                EXIT_USAGE, {"task_id": task_id, "status": status})
+        yields_so_far = len(handover_bundles(pdir, task_id))
+        if yields_so_far >= settings["max_yields"] and not force:
+            raise SwarmError(
+                "YIELD_LIMIT_REACHED",
+                "%s has already been yielded %d time(s); split it or ask a "
+                "human (validate_task.py split)" % (task_id, yields_so_far),
+                EXIT_POLICY,
+                {"task_id": task_id, "yields": yields_so_far,
+                 "max_yields": settings["max_yields"]})
+        if checkpoint_doc:
+            write_checkpoint(pdir, project, holder, task_id, checkpoint_doc,
+                             config, client=claim.get("client") or client,
+                             session_id=session_id)
+        latest = latest_checkpoint(pdir, task_id)
+        if latest is None and not force:
+            raise SwarmError(
+                "HANDOVER_INCOMPLETE",
+                "refusing to yield %s without a checkpoint; run "
+                "handover.py checkpoint --task %s --file <ckpt.json> first"
+                % (task_id, task_id),
+                EXIT_USAGE, {"task_id": task_id})
+        attempt = yields_so_far + 1
+        brief = build_resume_brief(latest or {}, settings["brief_chars"])
+        yielded_at = ts_str()
+        bundle = {
+            "task_id": task_id,
+            "project_id": project_id,
+            "from_agent": holder,
+            "from_client": claim.get("client") or client,
+            "yielded_by": actor,
+            "reason": reason,
+            "yielded_at": yielded_at,
+            "attempt": attempt,
+            "resume_brief": brief,
+            "checkpoint": latest or {},
+            "workspace": (latest or {}).get("workspace") or {},
+            "do_not_redo": (latest or {}).get("do_not_redo") or [],
+            "open_questions": (latest or {}).get("open_questions") or [],
+            "context_handles": (latest or {}).get("context_handles") or {},
+            "resume_after": (ts_add(yielded_at, resume_after)
+                             if resume_after else None),
+        }
+        validate_doc("handover", bundle)
+        bundle_dir = handover_bundle_dir(pdir, task_id)
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        stamp = yielded_at.replace("-", "").replace(":", "")
+        # attempt in the name: two yields inside one second must not overwrite
+        bundle_path = bundle_dir / ("%s-a%d.json" % (stamp, attempt))
+        write_json(bundle_path, bundle)
+        archived = copy.deepcopy(claim)
+        archived["yield_reason"] = reason
+        archived["yielded_by"] = actor
+        archive_claim(pdir, archived, "yielded")
+        claim_file.unlink()
+        merged = copy.deepcopy(task)
+        merged["status"] = "ready"
+        merged["claim"] = None
+        write_json_versioned(task_path(pdir, task_id), merged,
+                             task.get("version"))
+    update_agent_tasks(pdir, holder, remove=task_id)
+    emit_event(
+        pdir, project_id, holder, claim.get("client") or client, session_id,
+        "task.yielded",
+        "yielded %s: %s" % (task_id, reason),
+        task_id=task_id,
+        details={"reason": reason, "yielded_by": actor,
+                 "from_agent": holder, "attempt": attempt,
+                 "fencing_token": claim.get("fencing_token"),
+                 "resume_after": bundle["resume_after"],
+                 "resume_brief": brief},
+        config=config)
+    if actor == WATCHDOG_ACTOR:
+        emit_event(
+            pdir, project_id, holder, claim.get("client") or client, session_id,
+            "agent.fatigued",
+            "%s inferred stale: no checkpoint within %ds"
+            % (holder, settings["stale"]),
+            task_id=task_id,
+            details={"client": claim.get("client") or client,
+                     "agent_id": holder, "reason": reason,
+                     "inferred": True,
+                     "stale_seconds": settings["stale"]},
+            config=config)
+    if attempt >= settings["max_yields"]:
+        emit_event(
+            pdir, project_id, holder, claim.get("client") or client, session_id,
+            "task.at_risk",
+            "%s has been yielded %d times; split it or ask a human"
+            % (task_id, attempt - 1),
+            task_id=task_id,
+            details={"task_id": task_id, "yields": attempt - 1},
+            config=config)
+    return {"task_id": task_id, "from": status, "to": "ready",
+            "reason": reason, "yielded_by": actor,
+            "attempt": attempt, "resume_brief": brief,
+            "bundle": bundle_path.name,
+            "resume_after": bundle["resume_after"]}
+
+
+def resume_bundle(pdir, task_id):
+    """The bundle an incoming Agent should read before touching the task."""
+    bundle = latest_handover(pdir, task_id)
+    if bundle is None:
+        return None
+    resumed = {
+        "task_id": task_id,
+        "from_agent": bundle.get("from_agent"),
+        "reason": bundle.get("reason"),
+        "attempt": (bundle.get("attempt") or 1) + 1,
+        "resume_brief": bundle.get("resume_brief") or "",
+        "next_step": (bundle.get("checkpoint") or {}).get("next_step"),
+        "workspace": bundle.get("workspace") or {},
+        "do_not_redo": bundle.get("do_not_redo") or [],
+        "open_questions": bundle.get("open_questions") or [],
+        "context_handles": bundle.get("context_handles") or {},
+    }
+    return resumed
+
+
+def task_handover_state(pdir, task_id, config=None, now=None):
+    """Compact handover status for one task (used by ``handover status``)."""
+    settings = checkpoint_settings({}, config or {})
+    age = checkpoint_age_seconds(pdir, task_id, now)
+    latest = latest_checkpoint(pdir, task_id)
+    return {
+        "task_id": task_id,
+        "checkpoint_seq": (latest or {}).get("seq"),
+        "checkpoint_age_seconds": (None if age is None else round(age, 1)),
+        "checkpoint_stale": (None if age is None else age > settings["stale"]),
+        "attempt": handover_attempt(pdir, task_id),
+        "yields": len(handover_bundles(pdir, task_id)),
+        "next_step": (latest or {}).get("next_step"),
+    }
+
+
+def watchdog_scan(pdir, project, config, dry_run=False, now=None,
+                  stale_seconds=None):
+    """Yield tasks whose holder stopped checkpointing (v1.14 watchdog)."""
+    settings = checkpoint_settings(project, config)
+    threshold = int(stale_seconds or settings["stale"])
+    current = now or now_utc()
+    actions = []
+    claims = list(live_claims(pdir))
+    for claim in claims:
+        task_id = claim.get("task_id")
+        if not task_id:
+            continue
+        try:
+            task = read_task(pdir, task_id)
+        except SwarmError:
+            continue
+        if task.get("status") not in ("claimed", "in_progress"):
+            continue
+        age = checkpoint_age_seconds(pdir, task_id, current)
+        if age is None:
+            claimed_at = claim.get("claimed_at") or claim.get("ts")
+            try:
+                age = max(0.0, (current - parse_ts(claimed_at)).total_seconds())
+            except (TypeError, ValueError):
+                age = threshold + 1
+        if age <= threshold:
+            continue
+        action = {"task_id": task_id, "agent_id": claim.get("agent_id"),
+                  "client": claim.get("client"),
+                  "checkpoint_age_seconds": round(age, 1),
+                  "threshold_seconds": threshold}
+        if dry_run:
+            action["action"] = "would-yield"
+        else:
+            try:
+                result = yield_task(
+                    pdir, project, claim.get("agent_id"), claim.get("client"),
+                    "", task_id, "inferred_stale", config,
+                    by=WATCHDOG_ACTOR, force=True)
+                action["action"] = "yielded"
+                action["attempt"] = result.get("attempt")
+            except SwarmError as error:
+                action["action"] = "skipped"
+                action["error"] = {"code": error.code,
+                                   "message": error.message}
+        actions.append(action)
+    return {"project_id": project.get("project_id"),
+            "threshold_seconds": threshold,
+            "checked": len(claims),
+            "actions": actions}
 
 
 def add_common_args(parser, suppressed=False):

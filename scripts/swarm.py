@@ -58,6 +58,7 @@ sys.exit(9)
 SCHEMA_NAMES = [
     "project", "task", "event", "claim", "delivery",
     "agent", "handoff", "decision", "pheromone", "config", "note",
+    "checkpoint", "handover",
     "approval", "platform",
 ]
 TEMPLATE_FILES = [
@@ -1400,6 +1401,72 @@ def cmd_version(args, ctx):
 # CLI
 # --------------------------------------------------------------------------- #
 
+def cmd_watchdog(args, ctx):
+    """v1.14: yield tasks whose holder stopped checkpointing.
+
+    An Agent whose LLM hit a rate limit or ran out of balance cannot report its
+    own failure - it is that LLM. This watchdog is the external observer: any
+    live claim whose checkpoint is older than ``checkpoint_stale_seconds`` is
+    handed back to the pool (``yielded_by=system:watchdog``) with the resume
+    bundle the previous holder left behind.
+    """
+    lib.require_home(ctx.home)
+    config = ctx.config
+    if ctx.project_id:
+        projects = [ctx.load_project_doc()]
+    else:
+        projects = list(_scan_projects(ctx.home))
+    interval = float(getattr(args, "interval", 0) or 0)
+    loop = interval > 0 and not getattr(args, "once", False)
+    rounds = []
+    try:
+        while True:
+            rows = []
+            yielded = 0
+            for project in projects:
+                if project.get("status") and project["status"] != "active":
+                    continue
+                pdir = lib.project_dir(ctx.home, project["project_id"])
+                try:
+                    row = lib.watchdog_scan(
+                        pdir, project, config,
+                        dry_run=bool(getattr(args, "dry_run", False)),
+                        stale_seconds=getattr(args, "stale_seconds", None))
+                except lib.SwarmError as error:
+                    row = {"project_id": project.get("project_id"),
+                           "error": {"code": error.code,
+                                     "message": error.message}}
+                yielded += len([item for item in row.get("actions") or []
+                                if item.get("action") == "yielded"])
+                rows.append(row)
+            rounds = rows
+            if not loop:
+                break
+            sys.stderr.write("watchdog: %d yielded; sleeping %ss\n"
+                             % (yielded, interval))
+            sys.stderr.flush()
+            time.sleep(interval)
+    except KeyboardInterrupt:  # pragma: no cover - long running mode only
+        pass
+    actions = [action for row in rounds for action in row.get("actions") or []]
+    data = {"projects": rounds,
+            "checked": sum(row.get("checked") or 0 for row in rounds),
+            "yielded": len([item for item in actions
+                            if item.get("action") == "yielded"]),
+            "would_yield": len([item for item in actions
+                                if item.get("action") == "would-yield"]),
+            "dry_run": bool(getattr(args, "dry_run", False))}
+    lines = ["watchdog: %d claim(s) checked, %d yielded"
+             % (data["checked"], data["yielded"])]
+    for row in rounds:
+        for action in row.get("actions") or []:
+            lines.append("%s %s agent=%s ckpt_age=%ss"
+                         % (action.get("action"), action.get("task_id"),
+                            action.get("agent_id"),
+                            action.get("checkpoint_age_seconds")))
+    return lib.Result("swarm.watchdog", ctx.project_id, data, lines)
+
+
 def add_subcommands(subparsers, top):
     import discover_project as discover_mod
 
@@ -1510,6 +1577,18 @@ def add_subcommands(subparsers, top):
     input_cmd.set_defaults(handler=cmd_input)
     status = lib.add_subcommand(subparsers, "status", "board summary")
     status.set_defaults(handler=cmd_status)
+
+    watchdog = lib.add_subcommand(
+        subparsers, "watchdog",
+        "v1.14: yield tasks whose holder stopped checkpointing")
+    watchdog.add_argument("--dry-run", dest="dry_run", action="store_true")
+    watchdog.add_argument("--interval", type=float, default=0.0,
+                          help="seconds between scans (0 = single pass)")
+    watchdog.add_argument("--once", action="store_true",
+                          help="single pass even with --interval")
+    watchdog.add_argument("--stale-seconds", dest="stale_seconds", type=int,
+                          help="override checkpoint_stale_seconds")
+    watchdog.set_defaults(handler=cmd_watchdog)
     recover = lib.add_subcommand(
         subparsers, "recover",
         "resolve crashed multi-step commands (.pending intents, v1.10)")

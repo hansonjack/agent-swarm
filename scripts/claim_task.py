@@ -15,6 +15,7 @@ available  [--limit N]
 from __future__ import annotations
 
 import copy
+import json
 import pathlib
 import sys
 
@@ -31,6 +32,29 @@ def _read_live_claim(pdir, task_id):
     if not path.is_file():
         return None
     return lib.read_json(path)
+
+
+def _read_checkpoint_file(path):
+    """v1.14: read a checkpoint JSON document for ``renew --checkpoint-file``."""
+    target = pathlib.Path(path)
+    if str(path) == "-":
+        text = sys.stdin.read()
+    elif target.is_file():
+        text = target.read_text(encoding="utf-8-sig")
+    else:
+        raise lib.SwarmError("USAGE",
+                             "checkpoint file not found: %s" % target,
+                             lib.EXIT_USAGE)
+    try:
+        doc = json.loads(text)
+    except ValueError as error:
+        raise lib.SwarmError("USAGE",
+                             "checkpoint file is not valid JSON: %s" % error,
+                             lib.EXIT_USAGE)
+    if not isinstance(doc, dict):
+        raise lib.SwarmError("USAGE", "checkpoint file must contain an object",
+                             lib.EXIT_USAGE)
+    return doc
 
 
 def _fencing_token(args):
@@ -623,11 +647,25 @@ def cmd_renew(args, ctx):
     if lease <= 0:
         raise lib.SwarmError("USAGE", "--lease must be a positive integer",
                              lib.EXIT_USAGE)
-    written_claim = renew_claim(pdir, project, agent, ctx.client,
-                                ctx.session_id, task_id, lease, config,
-                                token=token)
-    data = {"claim": written_claim, "task_id": task_id, "lease_seconds": lease}
+    checkpoint_doc = None
+    checkpoint_file = getattr(args, "checkpoint_file", None)
+    if checkpoint_file:
+        checkpoint_doc = _read_checkpoint_file(checkpoint_file)
+    lib.ensure_project_writable(project, pdir, "renew")
+    renewed = lib.renew_with_checkpoint(
+        pdir, project, agent, ctx.client, ctx.session_id, task_id, lease,
+        config, token=token, checkpoint_doc=checkpoint_doc)
+    written_claim = renewed["claim"]
+    data = {"claim": written_claim, "task_id": task_id,
+            "lease_seconds": lease,
+            "checkpoint_missing": renewed["checkpoint_missing"],
+            "checkpoint_misses": renewed["misses"]}
+    if renewed.get("checkpoint"):
+        data["checkpoint_seq"] = renewed["checkpoint"].get("seq")
     lines = ["renewed %s until %s" % (task_id, written_claim["lease_until"])]
+    if renewed["checkpoint_missing"]:
+        lines.append("WARNING: no checkpoint recorded (%d consecutive); "
+                     "pass --checkpoint-file" % renewed["misses"])
     return lib.Result("claim_task.renew", project["project_id"], data, lines)
 
 
@@ -971,6 +1009,9 @@ def add_subcommands(subparsers, top):
     renew = lib.add_subcommand(subparsers, "renew", "extend a live lease")
     renew.add_argument("--task", required=True)
     renew.add_argument("--lease", type=int)
+    renew.add_argument("--checkpoint-file", dest="checkpoint_file",
+                       help="v1.14: progress+context JSON (renew is also a "
+                            "progress record); - reads stdin")
     renew.add_argument("--fencing-token", dest="fencing_token")
     renew.set_defaults(handler=cmd_renew)
 

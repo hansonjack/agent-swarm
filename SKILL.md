@@ -278,6 +278,35 @@ python scripts/swarm.py input status
 `SKIP_UNSUPPORTED`，不影响 CLI 和手动输入。发送成功不等于加入成功：只有共享盘出现 join ack
 才算 `JOINED`；不要重复注入已 JOINED 的客户端。
 
+### 0.10 让位与续接（v1.14）
+
+**你的算力是 LLM。** 被限流（429）或余额耗尽（402）时你会直接停下，但任务和租约还在你手里。
+所以有三条硬规则：
+
+1. **续租即检查点**：`claim_task.py renew --task T --checkpoint-file ckpt.json`。
+   不带检查点的 renew 会被标记，连续 3 次直接 `CHECKPOINT_REQUIRED` 拒绝。
+   检查点必须能让别人**不问你**就继续：`done` / `remaining` / `next_step`（带文件:行）/
+   `workspace` / `do_not_redo`。
+2. **状态不行就让位**（不要硬撑到租约过期）：
+   ```bash
+   python scripts/handover.py yield --project P --task T --agent A \\
+     --reason rate_limited|quota_exhausted|model_error [--file ckpt.json]
+   ```
+   没有检查点不让位（`HANDOVER_INCOMPLETE`）。`rate_limited` 可用 `--resume-after 600`
+   保留优先回抢权。
+3. **接手就续做**：
+   ```bash
+   python scripts/handover.py take --project P --task T --agent B
+   ```
+   返回 `resume_brief` / `next_step` / `workspace.dirty_files` / `do_not_redo`，
+   按 `next_step` 直接干，**不要重跑 `done` 里的事**；接手第一件事是写自己的检查点。
+
+协调者：每轮 `enter --follow` 时顺手跑一次 `swarm.py watchdog`（或 `--dry-run` 先看），
+把"检查点过期的活 claim"代抛出去——**余额耗尽的 Agent 自己报不了，必须有人代抛**。
+
+同任务被让位 2 次会记 `task.at_risk`，第 3 次返回 `YIELD_LIMIT_REACHED`：先拆任务，不要再弹。
+细节与不变量 I11–I15 见 `protocols/handover.md`。
+
 ## 1. 为什么"同样的输入"能自动汇合
 
 ```
@@ -407,6 +436,7 @@ delivery 与 final 同为 300s、final 优先，因此**短任务实际只经历
 | 9 完成与沉淀 | 验收→交付索引→经验沉淀 | `protocols/memory.md` |
 | — | 短共享上下文（note/read/snapshot/grep/unfold） | `protocols/shared-context.md` |
 | — | 人工审批门（一次一问/合并审批/答复落盘） | `protocols/approval.md` |
+| — | 让位与续接（检查点/yield/take/看门狗） | `protocols/handover.md` |
 | — | 任务原子性与拆分（拆大任务/审批任务归属） | `protocols/atomicity.md` |
 | — | 信息素 / 扇出 / OpenViking | `protocols/pheromone-and-exploration.md`、`worker-fanout.md`、`openviking-swarm.md` |
 

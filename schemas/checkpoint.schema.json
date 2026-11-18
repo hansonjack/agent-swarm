@@ -1,0 +1,156 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://agent-swarm/schemas/checkpoint.schema.json",
+  "title": "agent-swarm Checkpoint",
+  "description": "One progress+context record at projects/<project_id>/board/checkpoints/<task_id>/<seq>.json (v1.14). Written on every lease cycle so another Agent can resume instead of restarting. additionalProperties is false: the shape is a contract, not a scratchpad.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_id",
+    "agent_id",
+    "seq",
+    "ts",
+    "done",
+    "remaining",
+    "next_step",
+    "workspace"
+  ],
+  "properties": {
+    "task_id": {
+      "type": "string",
+      "pattern": "^T-[0-9]{3,}$"
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^A-[a-z0-9][a-z0-9-]{1,59}$"
+    },
+    "client": {
+      "type": ["string", "null"],
+      "maxLength": 40
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ts": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "status": {
+      "type": "string",
+      "maxLength": 40
+    },
+    "objective": {
+      "type": "string",
+      "maxLength": 2000
+    },
+    "done": {
+      "type": "array",
+      "maxItems": 60,
+      "items": {
+        "type": "string",
+        "maxLength": 600
+      }
+    },
+    "remaining": {
+      "type": "array",
+      "maxItems": 60,
+      "items": {
+        "type": "string",
+        "maxLength": 600
+      }
+    },
+    "next_step": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1200
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "files_touched": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "commands": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 600
+      }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 600
+      }
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "branch": {
+          "type": ["string", "null"],
+          "maxLength": 200
+        },
+        "dirty_files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 400
+          }
+        }
+      }
+    },
+    "do_not_redo": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 600
+      }
+    },
+    "open_questions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 600
+      }
+    },
+    "context_handles": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  }
+}

@@ -162,7 +162,12 @@
         "closure.transferred",
         "plan.integrated",
         "attention.fallback",
-        "attention.transferred"
+        "attention.transferred",
+        "task.checkpoint",
+        "task.yielded",
+        "task.resumed",
+        "task.at_risk",
+        "agent.fatigued"
       ],
       "description": "Event type enum (CONTRACT §4.5)."
     }
