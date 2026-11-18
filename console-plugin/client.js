@@ -1,0 +1,459 @@
+window.__ModuleLoader__.load({
+  id: 'agent-swarm-console',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const { useCallback, useEffect, useMemo, useState } = React
+
+    // 宿主端口可能因另一个实例占用而回退到 18778/18779/18780：客户端按同一顺序探测一次并缓存。
+    const API_CANDIDATES = [18777, 18778, 18779, 18780].map((port) => `http://127.0.0.1:${port}`)
+    let API = API_CANDIDATES[0]
+    let apiProbe = null
+    async function resolveApi() {
+      if (apiProbe) return apiProbe
+      apiProbe = (async () => {
+        for (const base of API_CANDIDATES) {
+          try {
+            const response = await fetch(`${base}/agent-swarm-console/api/capabilities`, { signal: AbortSignal.timeout(1500) })
+            if (response.ok) { API = base; return base }
+          } catch { /* try next */ }
+        }
+        API = API_CANDIDATES[0]
+        return API
+      })()
+      return apiProbe
+    }
+    const TABS = [
+      ['input', '输入'], ['config', '配置'], ['lists', '列表'],
+      ['health', '健康'], ['logs', '日志'], ['evolution', '进化'],
+    ]
+
+    async function call(path, options = {}) {
+      await resolveApi()
+      const response = await fetch(`${API}${path}`, {
+        headers: { 'content-type': 'application/json' },
+        ...options,
+      })
+      const body = await response.json()
+      if (!body.ok) {
+        const error = body.error || {}
+        throw new Error(`${error.code || 'ERROR'}: ${error.message || 'request failed'}`)
+      }
+      return body.data
+    }
+
+    const styles = {
+      wrap: { display: 'flex', flexDirection: 'column', gap: 12, padding: 16, height: '100%',
+        overflow: 'auto', fontFamily: 'var(--dsh-font-sans, system-ui)', fontSize: 13,
+        color: 'var(--dsh-color-text, #1c1c1c)' },
+      tabs: { display: 'flex', gap: 6, borderBottom: '1px solid var(--dsh-color-border, #ddd)',
+        paddingBottom: 8, position: 'sticky', top: 0, background: 'var(--dsh-color-bg, #fff)', zIndex: 2 },
+      tab: (active) => ({ padding: '6px 10px', borderRadius: 6, cursor: 'pointer',
+        border: '1px solid ' + (active ? 'var(--dsh-color-accent, #247bbf)' : 'transparent'),
+        background: active ? 'var(--dsh-color-accent-soft, #eaf3fb)' : 'transparent' }),
+      card: { border: '1px solid var(--dsh-color-border, #ddd)', borderRadius: 8, padding: 12,
+        display: 'flex', flexDirection: 'column', gap: 8 },
+      row: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' },
+      input: { padding: '6px 8px', borderRadius: 6, border: '1px solid var(--dsh-color-border, #ccc)',
+        background: 'var(--dsh-color-bg, #fff)', color: 'inherit', font: 'inherit' },
+      button: { padding: '6px 12px', borderRadius: 6, cursor: 'pointer',
+        border: '1px solid var(--dsh-color-accent, #247bbf)',
+        background: 'var(--dsh-color-accent, #247bbf)', color: '#fff' },
+      ghost: { padding: '4px 10px', borderRadius: 6, cursor: 'pointer',
+        border: '1px solid var(--dsh-color-border, #ccc)', background: 'transparent', color: 'inherit' },
+      table: { width: '100%', borderCollapse: 'collapse' },
+      th: { textAlign: 'left', padding: '6px 8px', borderBottom: '1px solid var(--dsh-color-border, #ddd)',
+        fontWeight: 600, fontSize: 12, opacity: 0.8 },
+      td: { padding: '6px 8px', borderBottom: '1px solid var(--dsh-color-border-weak, #eee)',
+        verticalAlign: 'top' },
+      pre: { margin: 0, padding: 8, background: 'var(--dsh-color-bg-code, #f6f8fa)', borderRadius: 6,
+        maxHeight: 260, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap' },
+      tag: (color) => ({ padding: '2px 8px', borderRadius: 999, fontSize: 12,
+        background: color === 'ok' ? '#e6f4ea' : color === 'bad' ? '#fdecea' : '#fff4e5',
+        color: color === 'ok' ? '#1e7b34' : color === 'bad' ? '#b3261e' : '#8a5300' }),
+      /* 输入区外壳：贴合 DSH 输入框的形态 —— 上沿是工作目录选择器，中间是输入框，下沿是动作。 */
+      composer: { border: '1px solid var(--dsh-color-border, #ddd)', borderRadius: 12, padding: 10,
+        display: 'flex', flexDirection: 'column', gap: 8, background: 'var(--dsh-color-bg, #fff)' },
+      composerTop: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap',
+        borderBottom: '1px dashed var(--dsh-color-border-weak, #eee)', paddingBottom: 8 },
+      workdirChip: { display: 'inline-flex', gap: 6, alignItems: 'center', padding: '4px 10px',
+        borderRadius: 999, cursor: 'pointer', maxWidth: 260,
+        border: '1px solid var(--dsh-color-border, #ccc)', background: 'transparent',
+        color: 'inherit', font: 'inherit', fontSize: 12 },
+      workdirPath: { fontSize: 11, opacity: 0.6, maxWidth: 320, overflow: 'hidden',
+        textOverflow: 'ellipsis', whiteSpace: 'nowrap', direction: 'rtl', textAlign: 'left' },
+      link: { padding: 0, border: 'none', background: 'transparent', color: 'inherit',
+        opacity: 0.6, cursor: 'pointer', fontSize: 11 },
+    }
+
+    function stateColor(value) {
+      if (value === 'JOINED' || value === 'ok') return 'ok'
+      if (value === 'FAILED' || value === 'INPUT_UNCERTAIN' || value === 'unconfirmed') return 'bad'
+      return 'warn'
+    }
+
+    function Table({ columns, rows, empty = '暂无数据' }) {
+      if (!rows || !rows.length) return h('div', { style: { opacity: 0.6 } }, empty)
+      return h('table', { style: styles.table },
+        h('thead', null, h('tr', null, columns.map(([key, label]) =>
+          h('th', { key, style: styles.th }, label)))),
+        h('tbody', null, rows.map((row, index) =>
+          h('tr', { key: index }, columns.map(([key]) =>
+            h('td', { key, style: styles.td }, row[key] ?? ''))))))
+    }
+
+    function InputTab({ enabled }) {
+      const [goal, setGoal] = useState('')
+      const [workdir, setWorkdir] = useState(() => {
+        try { return window.localStorage.getItem('agent-swarm-console.workdir') || '' } catch { return '' }
+      })
+      const [selected, setSelected] = useState([])
+      const [picking, setPicking] = useState(false)
+      const [result, setResult] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+
+      useEffect(() => {
+        setSelected(enabled.map((client) => client.id))
+      }, [enabled.map((client) => client.id).join(',')])
+
+      useEffect(() => {
+        try {
+          if (workdir) window.localStorage.setItem('agent-swarm-console.workdir', workdir)
+          else window.localStorage.removeItem('agent-swarm-console.workdir')
+        } catch { /* ignore */ }
+      }, [workdir])
+
+      const toggle = (id) => setSelected((current) =>
+        current.includes(id) ? current.filter((item) => item !== id) : [...current, id])
+
+      const workdirName = useMemo(() => {
+        const parts = String(workdir || '').split(/[\\/]+/).filter(Boolean)
+        return parts.length ? parts[parts.length - 1] : ''
+      }, [workdir])
+
+      // 输入框上方的目录选择器：弹宿主原生文件夹对话框，选中的目录就是每个客户端要注入的工作目录。
+      async function chooseFolder() {
+        setPicking(true); setError('')
+        try {
+          const picked = await call('/pick-folder', {
+            method: 'POST',
+            body: JSON.stringify({ initial: workdir, title: '选择蜂群工作目录' }),
+          })
+          if (picked && picked.ok && picked.path) setWorkdir(picked.path)
+        } catch (problem) { setError(problem.message) } finally { setPicking(false) }
+      }
+
+      async function run(dryRun) {
+        setBusy(true); setError('')
+        try {
+          setResult(await call('/dispatch', {
+            method: 'POST',
+            body: JSON.stringify({ goal, workdir, targets: selected, dryRun }),
+          }))
+        } catch (problem) { setError(problem.message) } finally { setBusy(false) }
+      }
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { style: styles.composer },
+          h('div', { style: styles.composerTop },
+            h('button', { type: 'button', style: styles.workdirChip, disabled: picking,
+              title: workdir || '点击选择工作目录（各客户端会自动切到同一个目录）',
+              onClick: chooseFolder },
+              h('span', null, '📁'),
+              h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                picking ? '选择中…' : (workdirName || '选择工作目录')),
+              h('span', { style: { opacity: 0.5 } }, '⌄')),
+            workdir ? h('span', { style: styles.workdirPath, title: workdir }, workdir) : null,
+            workdir ? h('button', { type: 'button', style: styles.link, onClick: () => setWorkdir('') }, '清除') : null,
+            h('span', { style: { marginLeft: 'auto', fontSize: 11, opacity: 0.6 } },
+              '分发时各客户端会自动切到这个目录')),
+          h('textarea', { value: goal, rows: 4, style: { ...styles.input, resize: 'vertical' },
+            placeholder: '例如：根据 设计-xxx.md 开始实现对应功能',
+            onChange: (event) => setGoal(event.target.value) }),
+          h('div', { style: styles.row },
+            h('span', null, '分发到'),
+            enabled.map((client) => h('label', { key: client.id, style: { ...styles.ghost, display: 'flex', gap: 4 } },
+              h('input', { type: 'checkbox', checked: selected.includes(client.id),
+                onChange: () => toggle(client.id) }),
+              `${client.name} (${client.method})`))),
+          h('div', { style: styles.row },
+            h('button', { style: styles.button, disabled: busy || !goal.trim() || !selected.length,
+              onClick: () => run(false) }, busy ? '分发中…' : '分发'),
+            h('button', { style: styles.ghost, disabled: busy || !goal.trim(),
+              onClick: () => run(true) }, '预览'),
+            h('span', { style: { opacity: 0.6 } },
+              '只有 agent.joined 才算成功；SENT 只是已投递。'))),
+        error ? h('div', { style: { color: '#b3261e' } }, error) : null,
+        result ? h('div', { style: styles.card },
+          h('div', { style: styles.row },
+            h('strong', null, `trace ${result.trace_id}`),
+            h('span', { style: styles.tag(stateColor(result.status === 'COMPLETED' ? 'ok' : 'warn')) },
+              result.status)),
+          result.workdir ? h('div', { style: styles.row },
+            h('span', { style: { opacity: 0.6 } }, '工作目录'),
+            h('code', null, result.workdir)) : null,
+          h('div', { style: styles.row }, h('code', null, result.prompt)),
+          h('table', { style: styles.table },
+            h('thead', null, h('tr', null, ['客户端', '状态', '原因', '项目'].map((label) =>
+              h('th', { key: label, style: styles.th }, label)))),
+            h('tbody', null, Object.entries(result.states).map(([id, value]) =>
+              h('tr', { key: id },
+                h('td', { style: styles.td }, id),
+                h('td', { style: styles.td }, h('span', { style: styles.tag(stateColor(value.state)) }, value.state)),
+                h('td', { style: styles.td }, value.reason || value.message || ''),
+                h('td', { style: styles.td }, value.project_id || ''))))),
+        ) : null)
+    }
+
+    function ConfigTab({ config, reload }) {
+      const [draft, setDraft] = useState(config)
+      const [message, setMessage] = useState('')
+      useEffect(() => setDraft(config), [config && config.version])
+
+      if (!draft) return h('div', null, '加载配置…')
+      const clients = draft.clients || {}
+
+      function patch(id, change) {
+        setDraft((current) => ({
+          ...current,
+          clients: { ...current.clients, [id]: { ...current.clients[id], ...change } },
+        }))
+      }
+
+      async function save() {
+        try {
+          await call('/config', { method: 'POST', body: JSON.stringify(draft) })
+          setMessage('已保存（下次分发即生效）')
+          if (reload) reload()
+        } catch (problem) { setMessage(problem.message) }
+      }
+
+      const header = h('div', { style: { fontWeight: 600 } }, '客户端（勾上 = 自动分发注入）')
+      const head = h('thead', null, h('tr', null,
+        ['启用', '客户端', '方法', '端口', '可执行 / 命令'].map((label) =>
+          h('th', { key: label, style: styles.th }, label))))
+      const body = h('tbody', null, Object.entries(clients).map(([id, client]) => {
+        const launch = client.launch || {}
+        return h('tr', { key: id },
+          h('td', { style: styles.td }, h('input', {
+            type: 'checkbox', checked: !!client.enabled,
+            onChange: (event) => patch(id, { enabled: event.target.checked }),
+          })),
+          h('td', { style: styles.td }, client.display_name || id),
+          h('td', { style: styles.td }, h('select', {
+            value: client.method, style: styles.input,
+            onChange: (event) => patch(id, { method: event.target.value }),
+          }, ['cdp', 'dsh-native', 'cli'].map((method) =>
+            h('option', { key: method, value: method }, method)))),
+          h('td', { style: styles.td }, client.port || '—'),
+          h('td', { style: styles.td }, h('input', {
+            value: launch.executable || launch.command || '',
+            style: { ...styles.input, width: 320 },
+            onChange: (event) => patch(id, {
+              launch: {
+                ...launch,
+                ...(client.method === 'cli'
+                  ? { command: event.target.value }
+                  : { executable: event.target.value }),
+              },
+            }),
+          })),
+        )
+      }))
+      const table = h('table', { style: styles.table }, head, body)
+      const actions = h('div', { style: styles.row },
+        h('button', { style: styles.button, onClick: save }, '保存'),
+        h('span', { style: { opacity: 0.7 } }, message))
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { style: styles.card }, header, table, actions))
+    }
+
+    function ListsTab() {
+      const [data, setData] = useState(null)
+      const [error, setError] = useState('')
+      useEffect(() => {
+        call('/overview').then(setData).catch((problem) => setError(problem.message))
+      }, [])
+      if (error) return h('div', { style: { color: '#b3261e' } }, error)
+      if (!data) return h('div', null, '加载中…')
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { style: styles.card },
+          h('div', { style: { fontWeight: 600 } }, '项目'),
+          h(Table, {
+            columns: [['project_id', '项目'], ['status', '状态'], ['phase', '阶段'],
+              ['planner', 'planner'], ['open_tasks', '未完成'], ['open_claims', '认领中']],
+            rows: (data.projects || []).map((project) => ({
+              ...project, planner: project.planner || '—',
+            })),
+          })),
+        h('div', { style: styles.card },
+          h('div', { style: { fontWeight: 600 } }, '客户端（启用 = 自动分发）'),
+          h(Table, {
+            columns: [['name', '客户端'], ['method', '方法'], ['port', '端口']],
+            rows: data.clients || [],
+          })),
+      )
+    }
+
+    function HealthTab() {
+      const [data, setData] = useState(null)
+      const [error, setError] = useState('')
+      const [busy, setBusy] = useState(false)
+      async function run() {
+        setBusy(true); setError('')
+        try { setData(await call('/clients')) } catch (problem) { setError(problem.message) } finally { setBusy(false) }
+      }
+      useEffect(() => { run() }, [])
+      if (error) return h('div', { style: { color: '#b3261e' } }, error)
+      if (!data) return h('div', null, busy ? '检测中…' : '加载中…')
+      return h('div', { style: styles.card },
+        h('div', { style: styles.row },
+          h('strong', null, `环境健康（${data.clients.filter((client) => client.injectable).length}/${data.clients.length} 可注入）`),
+          h('button', { style: styles.ghost, onClick: run, disabled: busy }, busy ? '检测中…' : '重新检测')),
+        h(Table, {
+          columns: [['name', '客户端'], ['method', '方法'], ['installed', '已安装'],
+            ['port_open', '端口'], ['injectable', '可注入'], ['reason', '原因']],
+          rows: data.clients.map((client) => ({
+            ...client,
+            installed: client.installed ? '是' : '否',
+            port_open: client.port ? (client.port_open ? '通' : '未开') : '—',
+            injectable: client.injectable ? '是' : '否',
+            reason: client.reason || (client.surface ? 'surface ok' : ''),
+          })),
+        }))
+    }
+
+    function LogsTab() {
+      const [data, setData] = useState(null)
+      const [client, setClient] = useState('')
+      const [error, setError] = useState('')
+      async function load() {
+        try { setData(await call(`/logs?limit=200${client ? `&client=${client}` : ''}`)) }
+        catch (problem) { setError(problem.message) }
+      }
+      useEffect(() => { load() }, [client])
+      if (error) return h('div', { style: { color: '#b3261e' } }, error)
+      if (!data) return h('div', null, '加载中…')
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { style: styles.row },
+          h('input', { value: client, placeholder: '按客户端过滤（zcode / pi …）', style: styles.input,
+            onChange: (event) => setClient(event.target.value) }),
+          h('button', { style: styles.ghost, onClick: load }, '刷新')),
+        h('div', { style: styles.card },
+          h('strong', null, '分发步骤（插件侧）'),
+          h('div', { style: styles.pre }, (data.steps || []).map((step) =>
+            `${step.ts} ${step.client_id} ${step.step} ${step.status || ''} ${step.code || ''}`).join('\n') || '（无）')),
+        h('div', { style: styles.card },
+          h('strong', null, '项目事件（共识层）'),
+          h('div', { style: styles.pre }, (data.events || []).map((event) =>
+            `${event.ts} ${event.client || ''} ${event.type} ${event.task_id || ''} ${event.summary || ''}`).join('\n') || '（无）')),
+      )
+    }
+
+    function EvolutionTab() {
+      const [report, setReport] = useState(null)
+      const [gate, setGate] = useState(null)
+      const [distribute, setDistribute] = useState(null)
+      const [error, setError] = useState('')
+      const [busy, setBusy] = useState('')
+      async function run(name, fn) {
+        setBusy(name); setError('')
+        try { await fn() } catch (problem) { setError(problem.message) } finally { setBusy('') }
+      }
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { style: styles.row },
+          h('button', { style: styles.button, disabled: !!busy,
+            onClick: () => run('collect', async () => setReport(await call('/evolution/collect?days=7'))) },
+            busy === 'collect' ? '分析中…' : '分析最近 7 天'),
+          h('button', { style: styles.ghost, disabled: !!busy,
+            onClick: () => run('gate', async () => setGate(await call('/evolution/gate'))) },
+            busy === 'gate' ? '跑门禁…' : '跑门禁（doctor + 全量测试）'),
+          h('button', { style: styles.ghost, disabled: !!busy,
+            onClick: () => run('dist', async () => setDistribute(await call('/evolution/distribute',
+              { method: 'POST', body: JSON.stringify({ mode: 'dry-run' }) }))) },
+            busy === 'dist' ? '检查中…' : '分发预检'),
+          h('span', { style: { opacity: 0.6 } }, '默认只提案，不改代码、不写客户端目录。')),
+        error ? h('div', { style: { color: '#b3261e' } }, error) : null,
+        report ? h('div', { style: styles.card },
+          h('strong', null, `发现 ${report.findings.length} 类信号（${report.evolution_id}）`),
+          h(Table, {
+            columns: [['detector', '检测器'], ['count', '次数'], ['clients', '客户端'], ['hint', '建议']],
+            rows: report.findings.map((finding) => ({ ...finding,
+              clients: (finding.clients || []).join(', ') })),
+          })) : null,
+        gate ? h('div', { style: styles.card },
+          h('strong', null, `门禁：${gate.ok ? '全部通过' : '有失败项'}`),
+          h(Table, { columns: [['name', '检查'], ['ok', '结果'], ['exit_code', '退出码']],
+            rows: gate.checks.map((check) => ({ ...check, ok: check.ok ? '通过' : '失败' })) })) : null,
+        distribute ? h('div', { style: styles.card },
+          h('strong', null, `分发预检（${distribute.mode}）`),
+          h(Table, { columns: [['target', '目录'], ['action', '动作'], ['reason', '原因'], ['version', '版本']],
+            rows: distribute.results })) : null,
+      )
+    }
+
+    function Console() {
+      const [tab, setTab] = useState('input')
+      const [config, setConfig] = useState(null)
+      const [error, setError] = useState('')
+
+      const reload = useCallback(() => {
+        call('/clients').then((data) => setConfig(data.config)).catch((problem) => setError(problem.message))
+      }, [])
+      useEffect(() => { reload() }, [reload])
+
+      const enabled = useMemo(() => {
+        if (!config) return []
+        return Object.entries(config.clients || {})
+          .filter(([, client]) => client.enabled)
+          .map(([id, client]) => ({ id, name: client.display_name || id, method: client.method }))
+      }, [config])
+
+      return h('div', { style: styles.wrap },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
+          h('strong', null, 'Agent Swarm 控制台'),
+          h('span', { style: { opacity: 0.6 } }, '配置驱动的分发 / 健康 / 日志 / 进化')),
+        h('div', { style: styles.tabs }, TABS.map(([key, label]) =>
+          h('div', { key, style: styles.tab(tab === key), onClick: () => setTab(key) }, label))),
+        error ? h('div', { style: { color: '#b3261e' } }, error) : null,
+        tab === 'input' ? h(InputTab, { enabled }) : null,
+        tab === 'config' ? h(ConfigTab, { config, reload }) : null,
+        tab === 'lists' ? h(ListsTab, null) : null,
+        tab === 'health' ? h(HealthTab, null) : null,
+        tab === 'logs' ? h(LogsTab, null) : null,
+        tab === 'evolution' ? h(EvolutionTab, null) : null,
+      )
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        const slots = ctx && ctx.slots
+        if (!slots || typeof slots.inject !== 'function') {
+          console.warn('[agent-swarm-console] slots service unavailable')
+          return
+        }
+        // Content seat: the central panel, selected by the sidebar entry id.
+        slots.inject('main', () => slots.register({
+          name: 'main', key: 'agent-swarm-console',
+        }, function SwarmConsolePanel() {
+          return h('div', { style: { padding: '0 16px', height: '100%', overflow: 'auto' } },
+            h(Console, null))
+        }))
+        // Entry row: under 自动化任务 in the sidebar panel list.
+        slots.inject('sidebar.panellist', () => slots.register({
+          name: 'sidebar.panellist', id: 'agent-swarm-console', order: 30,
+          label: () => 'Agent Swarm 控制台',
+        }, function SwarmConsoleEntry() {
+          return h('div', {
+            style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px',
+              fontSize: 13 },
+          }, h('span', { 'aria-hidden': true, style: { opacity: 0.7 } }, '◉'),
+            h('span', null, 'Agent Swarm 控制台'))
+        }))
+      },
+    }
+  },
+})

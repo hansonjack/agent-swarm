@@ -1,0 +1,425 @@
+/** Console operations: dispatch, health, logs, evolution, distribution. */
+import { spawn } from 'node:child_process'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import {
+  enabledClients, loadConfig, saveConfig,
+} from './config.js'
+import {
+  DriverError, injectViaCli, injectViaCdp, probeClient,
+} from './drivers.js'
+// DSH 自身：宿主原生会话注入（不做 CDP）。宿主 Context 由 index.js 的 apply
+// 通过 setHostContext 交给它；宿主服务仍在每次注入时惰性解析。
+import { injectViaDshNative } from './dsh-native.js'
+import {
+  PluginError, agents, capabilities, findSkillRoot, recentJoins, resolveHome, runSkill, status,
+} from './swarm.js'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+export const DEFAULT_DATA_DIR = process.env.AGENT_SWARM_CONSOLE_DIR
+  || path.join(os.homedir(), '.dsh', 'agent-swarm-console')
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * workdir 守卫：dryRun 允许为空；真实分发必须是存在的绝对目录；明显是目标文本的一律拒绝。
+ * 返回规范化后的绝对路径。
+ */
+export async function validateWorkdir(workdir, dryRun = false) {
+  const raw = typeof workdir === 'string' ? workdir.trim() : ''
+  if (!raw) {
+    if (dryRun) return null
+    throw new PluginError('USAGE', 'workdir is required for a real dispatch（先用输入框上方的目录选择器选目录）')
+  }
+  const isAbsolute = /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\')
+  if (!isAbsolute) throw new PluginError('USAGE', `workdir is not an absolute path: ${raw}`)
+  if (raw.includes('/agent-swarm') || raw.includes('\n') || raw.includes(' ')) {
+    throw new PluginError('USAGE', `workdir looks like a goal text, not a directory: ${raw}`)
+  }
+  let stat = null
+  try { stat = await fs.stat(raw) } catch { stat = null }
+  if (!stat || !stat.isDirectory()) throw new PluginError('USAGE', `workdir does not exist or is not a directory: ${raw}`)
+  return path.resolve(raw)
+}
+
+export function dataDir() {
+  return DEFAULT_DATA_DIR
+}
+
+async function appendJsonl(file, doc) {
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  await fs.appendFile(file, `${JSON.stringify(doc)}\n`, 'utf8')
+}
+
+function nowIso() {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
+}
+
+function traceId() {
+  const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)
+  return `T-${stamp}-${Math.random().toString(16).slice(2, 6)}`
+}
+
+/* ------------------------------------------------------------- dispatch -- */
+
+export async function dispatch({ goal, workdir, targets, dryRun = false, initiator = 'dsh' }) {
+  if (!goal || !goal.trim()) throw new PluginError('USAGE', 'goal is required')
+  // 目录必须在动手之前校验：空/相对路径/看起来像目标文本/不存在 → USAGE 拒绝。
+  const checkedWorkdir = await validateWorkdir(workdir, dryRun)
+  const home = resolveHome()
+  const config = await loadConfig(dataDir())
+  // 显式 targets（控制台勾选框 / 验证脚本）一律尊重：DSH 自己现在也是真正的注入
+  // 目标（宿主原生建会话，不驱动自己的网页），所以不能再把发起方 dsh 静默剔掉。
+  // 只有「没显式指定目标」（= 分发到所有已启用客户端）时才排除发起方自己。
+  const explicitTargets = Array.isArray(targets) && targets.length > 0
+  const wanted = explicitTargets
+    ? [...new Set(targets.map(String))]
+    : enabledClients(config).map((client) => client.id).filter((id) => id !== initiator)
+  const prompt = `/agent-swarm ${goal.trim().replace(/\s+/g, ' ')}`
+  const trace = traceId()
+  const startedAt = Date.now()
+  const stepFile = path.join(dataDir(), 'steps', `${trace}.jsonl`)
+  const states = {}
+
+  for (const clientId of wanted) {
+    const client = config.clients[clientId]
+    if (!client) { states[clientId] = { state: 'FAILED', reason: 'UNKNOWN_CLIENT' }; continue }
+    if (!client.enabled) { states[clientId] = { state: 'SKIPPED', reason: 'DISABLED' }; continue }
+    if (dryRun) { states[clientId] = { state: 'DRY_RUN', prompt }; continue }
+
+    const attemptId = 'A1'
+    const base = { trace_id: trace, attempt_id: attemptId, client_id: clientId, ts: nowIso() }
+    try {
+      await appendJsonl(stepFile, { ...base, step: 'dispatch.start', prompt })
+      const result = client.method === 'cli'
+        ? await injectViaCli(client, prompt, { workdir: checkedWorkdir })
+        : client.method === 'dsh-native'
+          // DSH 自己：宿主原生建工作区 → 建会话 → 完全访问 → 首条用户消息。
+          ? await injectViaDshNative({
+            workdir,
+            prompt,
+            preset: (client.permission && client.permission.preset) || undefined,
+          })
+          : await injectViaCdp(client, prompt, {
+            launchTimeoutSeconds: config.console.inject_timeout_seconds,
+            workdir,
+          })
+      for (const step of result.steps) await appendJsonl(stepFile, { ...base, ...step })
+      states[clientId] = { state: 'SENT', confirmed: result.confirmed, trace_id: trace,
+        target: result.target || null, warnings: result.warnings || [] }
+    } catch (error) {
+      await appendJsonl(stepFile, { ...base, step: 'dispatch.fail',
+        code: error.code || 'DRIVER_FAILED', message: error.message, details: error.details || {} })
+      states[clientId] = { state: 'FAILED', reason: error.code || 'DRIVER_FAILED',
+        message: error.message, trace_id: trace }
+    }
+  }
+
+  if (!dryRun) {
+    const verifyUntil = Date.now() + Number(config.console.verify_timeout_seconds) * 1000
+    while (Date.now() < verifyUntil) {
+      const pending = Object.entries(states).filter(([, value]) => value.state === 'SENT')
+      if (!pending.length) break
+      const joins = await recentJoins(home, startedAt - 2000)
+      for (const [clientId, value] of pending) {
+        // A client's own agent runs `enter` from its own cwd, so a differing cwd is
+        // reported as a warning - not a silent verification timeout.
+        const match = joins.find((join) => join.client === clientId)
+        if (match) {
+          const joinedCwd = match.details?.cwd || null
+          let cwdOk = null
+          if (joinedCwd && checkedWorkdir) {
+            try { cwdOk = path.resolve(joinedCwd) === path.resolve(checkedWorkdir) } catch { cwdOk = null }
+          }
+          value.state = 'JOINED'
+          value.project_id = match.project_id
+          value.event_id = match.event_id
+          value.cwd = joinedCwd
+          value.cwd_ok = cwdOk
+          if (cwdOk === false) value.warning = 'WORKDIR_MISMATCH'
+          await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
+            ts: nowIso(), step: 'verify', status: 'ok', event_id: match.event_id,
+            cwd: joinedCwd, cwd_ok: cwdOk })
+        }
+      }
+      await sleep(1500)
+    }
+    for (const [clientId, value] of Object.entries(states)) {
+      if (value.state !== 'SENT') continue
+      value.state = 'INPUT_UNCERTAIN'
+      value.reason = 'JOIN_TIMEOUT'
+      await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
+        ts: nowIso(), step: 'verify', status: 'timeout', reason: 'JOIN_TIMEOUT' })
+    }
+  }
+
+  const joined = Object.entries(states).filter(([, v]) => v.state === 'JOINED').map(([k]) => k)
+  const failed = Object.entries(states)
+    .filter(([, v]) => ['FAILED', 'INPUT_UNCERTAIN'].includes(v.state)).map(([k]) => k)
+  return {
+    trace_id: trace, prompt, workdir: checkedWorkdir || null, dry_run: dryRun,
+    states, joined, failed,
+    status: failed.length ? (joined.length ? 'PARTIAL' : 'FAILED') : 'COMPLETED',
+    steps_file: stepFile,
+  }
+}
+
+/* --------------------------------------------------------------- status -- */
+
+export async function overview() {
+  const home = resolveHome()
+  const config = await loadConfig(dataDir())
+  let caps = null
+  let capabilityError = null
+  try { caps = await capabilities(home) } catch (error) { capabilityError = error.message }
+  let board = null
+  try { board = await status(home) } catch (error) {
+    return { ok: false, error: error.message, config, capabilities: caps }
+  }
+  const projects = board.projects || []
+  return {
+    ok: true,
+    skill: caps,
+    capability_error: capabilityError,
+    home,
+    data_dir: dataDir(),
+    clients: enabledClients(config).map((client) => ({
+      id: client.id, name: client.display_name, method: client.method,
+      port: client.port || null,
+    })),
+    projects,
+    counts: {
+      projects: projects.length,
+      active: projects.filter((p) => p.status === 'active').length,
+      open_tasks: projects.reduce((sum, p) => sum + (p.open_tasks || 0), 0),
+      open_claims: projects.reduce((sum, p) => sum + (p.open_claims || 0), 0),
+    },
+  }
+}
+
+export async function listClients() {
+  const home = resolveHome()
+  const config = await loadConfig(dataDir())
+  const reports = []
+  for (const [id, client] of Object.entries(config.clients)) {
+    const report = { id, enabled: client.enabled, method: client.method,
+      port: client.port || null, name: client.display_name }
+    try {
+      Object.assign(report, await probeClient(client))
+    } catch (error) {
+      report.injectable = false
+      report.reason = error.code || 'PROBE_FAILED'
+      report.detail = error.message
+    }
+    reports.push(report)
+  }
+  return { home, clients: reports, config }
+}
+
+export async function listTasks(project) {
+  const home = resolveHome()
+  const board = await status(home, project)
+  const rows = []
+  for (const entry of board.projects || []) rows.push(...(entry.tasks_by_status ? [] : []))
+  return { projects: board.projects || [] }
+}
+
+/* ----------------------------------------------------------------- logs -- */
+
+export async function readLogs({ project, client, limit = 200, trace } = {}) {
+  const home = resolveHome()
+  const projectsDir = path.join(home, 'projects')
+  let dirs = []
+  try { dirs = await fs.readdir(projectsDir) } catch { return { events: [], steps: [] } }
+  const events = []
+  for (const projectId of project ? [project] : dirs) {
+    const eventsDir = path.join(projectsDir, projectId, 'board', 'events')
+    let files = []
+    try { files = await fs.readdir(eventsDir) } catch { continue }
+    for (const file of files.filter((name) => name.endsWith('.jsonl')).sort().slice(-2)) {
+      let text = ''
+      try { text = await fs.readFile(path.join(eventsDir, file), 'utf8') } catch { continue }
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.trim()) continue
+        try {
+          const event = JSON.parse(line)
+          if (client && event.client !== client) continue
+          if (trace && (event.details?.trace_id || '') !== trace) continue
+          events.push({ project_id: projectId, ...event })
+        } catch { /* skip */ }
+      }
+    }
+  }
+  events.sort((a, b) => String(a.ts).localeCompare(String(b.ts)))
+  const steps = []
+  const stepsDir = path.join(dataDir(), 'steps')
+  let stepFiles = []
+  try { stepFiles = await fs.readdir(stepsDir) } catch { /* none */ }
+  for (const file of stepFiles.filter((name) => name.endsWith('.jsonl')).slice(-10)) {
+    let text = ''
+    try { text = await fs.readFile(path.join(stepsDir, file), 'utf8') } catch { continue }
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue
+      try {
+        const step = JSON.parse(line)
+        if (client && step.client_id !== client) continue
+        if (trace && step.trace_id !== trace) continue
+        steps.push(step)
+      } catch { /* skip */ }
+    }
+  }
+  steps.sort((a, b) => String(a.ts).localeCompare(String(b.ts)))
+  return {
+    events: events.slice(-limit).reverse(),
+    steps: steps.slice(-limit).reverse(),
+  }
+}
+
+/* ------------------------------------------------------------- evolution -- */
+
+const DETECTORS = [
+  { id: 'DET-TASK-YIELDED', match: (e) => e.type === 'task.yielded', hint: '任务被让位：检查该客户端的额度/限流，或把任务拆小' },
+  { id: 'DET-AGENT-FATIGUED', match: (e) => e.type === 'agent.fatigued', hint: '客户端被判疲劳：换模型/加配额/降并发' },
+  { id: 'DET-TASK-AT-RISK', match: (e) => e.type === 'task.at_risk', hint: '任务被让位两次以上：先拆分再分配' },
+  { id: 'DET-DELIVERY-REJECTED', match: (e) => e.type === 'delivery.rejected', hint: '交付被拒：检查证据质量门与验收标准' },
+  { id: 'DET-ERROR-REPORTED', match: (e) => e.type === 'error.reported', hint: '出现显式错误上报：看详情是否可归类' },
+  { id: 'DET-BUDGET-WARNING', match: (e) => e.type === 'budget.warning', hint: '预算告警：任务颗粒度可能过大' },
+]
+
+export async function evolutionCollect({ days = 7 } = {}) {
+  const home = resolveHome()
+  const since = Date.now() - days * 86400000
+  const { events } = await readLogs({ limit: 20000 })
+  const findings = []
+  for (const detector of DETECTORS) {
+    const hits = events.filter((event) => detector.match(event)
+      && Date.parse(event.ts) >= since)
+    if (!hits.length) continue
+    findings.push({
+      detector: detector.id,
+      count: hits.length,
+      clients: [...new Set(hits.map((hit) => hit.client).filter(Boolean))],
+      projects: [...new Set(hits.map((hit) => hit.project_id))],
+      evidence: hits.slice(-5).map((hit) => ({ event_id: hit.event_id, ts: hit.ts, summary: hit.summary })),
+      hint: detector.hint,
+    })
+  }
+  await fs.mkdir(path.join(dataDir(), 'evolution'), { recursive: true })
+  const id = `E-${new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)}`
+  const report = { evolution_id: id, days, generated_at: nowIso(), home, findings }
+  await fs.writeFile(path.join(dataDir(), 'evolution', `${id}.json`),
+    JSON.stringify(report, null, 2), 'utf8')
+  return report
+}
+
+export async function evolutionGate() {
+  const root = await findSkillRoot()
+  const checks = []
+  const run = (name, command, args) => new Promise((resolve) => {
+    const child = spawn(command, args, { cwd: root, shell: process.platform === 'win32' })
+    let output = ''
+    child.stdout.on('data', (chunk) => { output += chunk })
+    child.stderr.on('data', (chunk) => { output += chunk })
+    child.on('close', (code) => resolve({ name, ok: code === 0, exit_code: code,
+      tail: output.slice(-600) }))
+  })
+  checks.push(await run('doctor', process.env.AGENT_SWARM_PYTHON || 'python',
+    [path.join(root, 'scripts', 'swarm.py'), 'doctor', '--json']))
+  checks.push(await run('tests', process.env.AGENT_SWARM_PYTHON || 'python',
+    ['-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_*.py']))
+  return { skill_root: root, ok: checks.every((check) => check.ok), checks }
+}
+
+export async function evolutionDistribute({ version = '', mode = 'dry-run' } = {}) {
+  const targets = [
+    path.join(os.homedir(), '.agents', 'skills', 'agent-swarm'),
+    path.join(os.homedir(), '.zcode', 'skills', 'agent-swarm'),
+    path.join(os.homedir(), '.workbuddy', 'skills', 'agent-swarm'),
+    path.join(os.homedir(), '.pi', 'agent', 'skills', 'agent-swarm'),
+    path.join(os.homedir(), '.claude', 'skills', 'agent-swarm'),
+    path.join(os.homedir(), '.codex', 'skills', 'agent-swarm'),
+    path.join(os.homedir(), 'Doubao', 'skills', 'agent-swarm'),
+  ]
+  const results = []
+  for (const target of targets) {
+    let exists = true
+    try { await fs.access(target) } catch { exists = false }
+    const row = { target, exists }
+    if (!exists) { row.action = 'skip'; row.reason = 'not installed'; results.push(row); continue }
+    try {
+      const dirty = await git(target, ['status', '--porcelain'])
+      row.dirty = Boolean(dirty.trim())
+      if (row.dirty) { row.action = 'skip'; row.reason = 'local changes'; results.push(row); continue }
+      const backup = Boolean(await fs.access(path.join(target, '.git')))
+      row.git = backup
+      if (mode === 'dry-run') { row.action = 'would-update'; results.push(row); continue }
+      const pull = await git(target, ['pull', '--ff-only', 'origin', 'main'])
+      row.action = 'updated'
+      row.output = pull.trim().slice(-300)
+      const versionFile = path.join(target, 'scripts', 'swarmlib.py')
+      const text = await fs.readFile(versionFile, 'utf8')
+      row.version = (text.match(/SKILL_VERSION = "([^"]+)"/) || [])[1] || null
+      row.ok = !version || row.version === version
+    } catch (error) {
+      row.action = 'failed'
+      row.reason = error.message
+    }
+    results.push(row)
+  }
+  return { mode, version, results }
+}
+
+function git(cwd, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', args, { cwd })
+    let out = ''
+    let err = ''
+    child.stdout.on('data', (chunk) => { out += chunk })
+    child.stderr.on('data', (chunk) => { err += chunk })
+    child.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error(err || `git ${args[0]} failed`))))
+  })
+}
+
+/* ---------------------------------------------------------------- actions -- */
+
+export async function act({ action, project, agent = 'A-console', client = 'dsh', task, payload = {} }) {
+  const home = resolveHome()
+  switch (action) {
+    case 'claim.renew':
+      return runSkill('claim_task.py',
+        ['renew', '--project', project, '--agent', agent, '--client', client, '--task', task], { home })
+    case 'claim.release':
+      return runSkill('claim_task.py',
+        ['release', '--project', project, '--agent', agent, '--client', client,
+          '--task', task, '--reason', payload.reason || 'console release'], { home })
+    case 'delivery.verify':
+      return runSkill('validate_delivery.py',
+        ['verify', '--project', project, '--agent', agent, '--client', client,
+          '--task', task, '--by', payload.by || agent], { home })
+    case 'delivery.reject':
+      return runSkill('validate_delivery.py',
+        ['reject', '--project', project, '--agent', agent, '--client', client,
+          '--task', task, '--by', payload.by || agent], { home })
+    case 'approval.answer':
+      return runSkill('approval.py',
+        ['answer', '--project', project, '--agent', agent, '--client', client,
+          '--task', task, '--decision', payload.decision || 'approve',
+          '--by', payload.by || 'user:console'], { home })
+    case 'task.let-go':
+      return runSkill('handover.py',
+        ['yield', '--project', project, '--agent', agent, '--client', client,
+          '--task', task, '--reason', payload.reason || 'quota_exhausted'], { home })
+    case 'watchdog':
+      return runSkill('swarm.py', ['watchdog', '--dry-run'], { home })
+    default:
+      throw new PluginError('UNKNOWN_ACTION', `unknown action ${action}`)
+  }
+}
+
+export {
+  agents, capabilities, loadConfig, saveConfig, status, runSkill, findSkillRoot, recentJoins,
+  PluginError, DriverError,
+}

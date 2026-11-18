@@ -1,0 +1,19 @@
+{
+  "title": "Agent Swarm Console",
+  "description": "Dispatch one goal to every client, and inspect config, health, logs and evolution proposals.",
+  "tabs": {
+    "input": "Input",
+    "config": "Config",
+    "lists": "Lists",
+    "health": "Health",
+    "logs": "Logs",
+    "evolution": "Evolution"
+  },
+  "actions": {
+    "dispatch": "Dispatch",
+    "preview": "Preview",
+    "save": "Save",
+    "refresh": "Refresh",
+    "detect": "Re-detect"
+  }
+}

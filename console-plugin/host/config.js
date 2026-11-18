@@ -1,0 +1,245 @@
+/** Plugin-owned client configuration (the single list of dispatch targets). */
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+
+export const CONFIG_VERSION = 1
+
+/** The ten clients the console knows about; `enabled` means "auto dispatch". */
+export function defaultClients() {
+  return {
+    dsh: {
+      display_name: 'DSH', method: 'dsh-native', enabled: true,
+      launch: { executable: '', arguments: [] },
+      // DSH 自己不需要 CDP：走宿主的 workspaceRegistry/sessionController
+      // （工作区 → 新会话 → 权限 → 首条用户消息）。工作目录 = 插件里选的目录。
+      // 权限「完全访问」= 宿主 permission preset `danger-full-access`
+      // （sandbox=danger-full-access + approval=never），由 dsh-native 在发消息前写好。
+      permission: { preset: 'danger-full-access', label: '完全访问' },
+    },
+    zcode: {
+      display_name: 'ZCode', method: 'cdp', enabled: true, port: 9331,
+      launch: {
+        executable: path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'ZCode', 'ZCode.exe'),
+        arguments: ['--remote-debugging-port=9331'],
+        env_unset: ['ELECTRON_RUN_AS_NODE'],
+      },
+      target: { type: 'page', title_regex: 'ZCode' },
+      surface: { selector: '[contenteditable="true"], textarea' },
+      submit: { button_regex: '发送|Send|Submit', fallback: 'Enter' },
+      // 新建任务 → 点工作区 chip → 选同名项目（目录名 = 插件里选的目录名）。
+      // 项目不存在时退回「创建项目」（会弹原生文件夹对话框）。
+      // 新建任务 → 点工作区 chip → 项目列表里选同名项目；
+      // 没有就「创建项目」→ 填项目名称 → 源文件夹「选择文件夹」（原生对话框）→「创建项目」。
+      // `onlyIfSkipped` 保证「选已有项目」命中时不会白等一轮原生对话框超时。
+      prepare: [
+        { action: 'clickText', text: '新建任务', optional: true, real: true, retry: 2, waitMs: 1500 },
+        // 权限芯片在「新建任务」视图的输入框工具栏里；先确认视图切换成功。
+        { action: 'waitText', text: '今天有什么工作', optional: true, timeoutMs: 8000, waitMs: 500 },
+        { action: 'openMenu', selector: '[class*="workspace-chip"]', readyText: '创建项目' },
+        { action: 'clickText', text: '{workdirBase}', minX: 600, optional: true, retry: 3, retryMs: 600, waitMs: 1000 },
+        { action: 'openMenu', selector: '[class*="workspace-chip"]', readyText: '创建项目', optional: true, onlyIfSkipped: '{workdirBase}' },
+        { action: 'clickText', text: '创建项目', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 2000 },
+        { action: 'fillSelector', selector: 'input[placeholder="新项目"]', value: '{workdirBase}', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 500 },
+        // 空态显示「选择文件夹」拖放区；已经带了文件夹时显示「添加文件夹」，两种都点一遍（只会有其一）
+        { action: 'clickText', text: '添加文件夹', optional: true, onlyIfSkipped: '{workdirBase}', real: true, retry: 2, waitMs: 2000 },
+        { action: 'clickText', text: '选择文件夹', optional: true, onlyIfSkipped: '{workdirBase}', real: true, retry: 2, waitMs: 2000 },
+        { action: 'nativeFolder', optional: true, onlyIfSkipped: '{workdirBase}', timeoutMs: 25000, waitMs: 2000 },
+        { action: 'clickText', text: '创建项目', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 2500 },
+        // ZCode 还会弹「信任此文件夹吗？」，必须点「信任文件夹并创建」才算真的建好。
+        { action: 'clickText', text: '信任文件夹并创建', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 3000 },
+        { action: 'expectText', container: '[class*="workspace-chip"]', text: '{workdirBase}', partial: true, optional: true },
+                        // ZCode：工具栏权限芯片（文案随状态：完全访问/变更前确认/自主模式/计划模式）。
+        // 选「完全访问」会弹风险确认：勾「我已了解风险」→「确认启用」（未勾选时该按钮 disabled）。
+        // 已经是完全访问就一步都不点（避免多余风险弹窗）；建/选项目会重置权限，所以放在项目之后。
+        // ZCode：权限芯片文案随状态变；选「完全访问」→ 风险确认「我已了解风险」（未勾选时
+        // 「确认启用」是 disabled）→「确认启用」。这段顺序是实测可用的；建/选项目会重置权限，
+        // 所以它必须排在项目步骤之后。
+        { action: 'openMenu', textRegex: '^(完全访问|变更前确认|自主模式|计划模式)$', readyText: '计划模式', attempts: 5, retryMs: 900, waitMs: 900 },
+        { action: 'clickText', container: '[role="menuitemradio"],[role="menuitemcheckbox"]', text: '完全访问', partial: true, real: true, retry: 3, retryMs: 700, waitMs: 1600 },
+        { action: 'clickSelector', selector: '[role="checkbox"]', optional: true, waitMs: 800 },
+        { action: 'clickText', text: '确认启用', optional: true, real: true, retry: 3, retryMs: 800, waitMs: 2200 },
+        { action: 'expectText', container: 'button', text: '完全访问', partial: true, retry: 6, retryMs: 800 },
+      ],
+    },
+    workbuddy: {
+      display_name: 'WorkBuddy', method: 'cdp', enabled: true, port: 9332,
+      launch: {
+        executable: path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'WorkBuddy', 'WorkBuddy.exe'),
+        arguments: ['--remote-debugging-port=9332'],
+        env_unset: ['ELECTRON_RUN_AS_NODE'],
+      },
+      target: { type: 'page', title_regex: 'WorkBuddy' },
+      surface: { selector: '[contenteditable="true"], textarea' },
+      submit: { button_regex: '发送|Send|Submit', fallback: 'Enter' },
+      // 新建任务 → 点「选择分组」→ 选同名分组；没有该分组时「选择本地文件夹」弹原生对话框。
+      prepare: [
+        { action: 'clickText', text: '新建任务', optional: true, waitMs: 1200 },
+        { action: 'openMenu', selector: '.cr-workspace-picker', readyText: '搜索分组' },
+        { action: 'clickText', container: 'li.wb-dropdown__item', text: '{workdirBase}', optional: true, waitMs: 1500 },
+        { action: 'clickText', container: 'li.wb-dropdown__item', text: '选择本地文件夹', optional: true, real: true, waitMs: 1800 },
+        { action: 'nativeFolder', optional: true, timeoutMs: 25000, waitMs: 2000 },
+        { action: 'expectText', container: '.cr-workspace-picker', text: '{workdirBase}', optional: true },
+                        // WorkBuddy：控件文案「允许完全访问」→ 点开后是「确认允许完全访问？」对话框，
+        // 要勾「我已了解风险，并对自己的数据安全负责」再点「允许完全访问」；未开时芯片显示「默认权限」。
+        { action: 'ensurePermission', readSelector: '.cr-permission-setting', want: '允许完全访问',
+          selector: '.cr-permission-setting', container: '[role="menuitem"]', option: '允许完全访问',
+          checkbox: 'input[type="checkbox"]', confirm: '允许完全访问', attempts: 3, waitMs: 800 },
+      ],
+    },
+    codebuddy: {
+      display_name: 'CodeBuddy', method: 'cdp', enabled: false, port: 9333,
+      launch: { executable: '', arguments: ['--remote-debugging-port=9333'], env_unset: ['ELECTRON_RUN_AS_NODE'] },
+      target: { type: 'page', title_regex: 'CodeBuddy' },
+      surface: { selector: '[contenteditable="true"], textarea' },
+      submit: { button_regex: '发送|Send', fallback: 'Enter' },
+    },
+    claude_code: {
+      display_name: 'Claude Code', method: 'cli', enabled: false,
+      launch: { command: 'claude', arguments: ['-p', '{prompt}', '--allowedTools', 'Bash(python:*)'] },
+      // 全部权限：绕过所有权限确认
+      permission: { args: ['--dangerously-skip-permissions'] },
+    },
+    pi: {
+      display_name: 'Pi', method: 'cli', enabled: true,
+      launch: { command: 'pi', arguments: ['-p', '{prompt}'] },
+      // 全部权限：信任项目本地文件（pi 的 --approve）
+      permission: { args: ['--approve'] },
+    },
+    codex: {
+      display_name: 'Codex', method: 'cli', enabled: false,
+      launch: { command: 'codex', arguments: ['exec', '{prompt}'] },
+      // 全部权限：跳过审批与沙箱
+      permission: { args: ['--dangerously-bypass-approvals-and-sandbox'] },
+    },
+    opencode: {
+      display_name: 'OpenCode', method: 'cli', enabled: false,
+      launch: { command: 'opencode', arguments: ['run', '{prompt}'] },
+      // 全部权限：--auto 自动放行
+      permission: { args: ['--auto'] },
+    },
+    agv: {
+      display_name: 'AGV', method: 'cli', enabled: false,
+      launch: { command: 'agv', arguments: ['{prompt}'] },
+      // 全部权限：CLI 客户端一律全权限启动（AGV 安装后按 agv --help 校准具体开关）
+      permission: { args: ['--yes', '--dangerously-skip-permissions'] },
+    },
+    doubao: {
+      display_name: '豆包', method: 'cdp', enabled: false, port: 9334,
+      launch: { executable: '', arguments: ['--remote-debugging-port=9334'], env_unset: ['ELECTRON_RUN_AS_NODE'] },
+      target: { type: 'page' },
+      surface: { selector: '[contenteditable="true"], textarea' },
+      submit: { button_regex: '发送|Send', fallback: 'Enter' },
+      // 点「项目」→ 选同名项目；没有就「通过本地文件夹创建项目」→ 原生对话框 →「创建」。
+      prepare: [
+        { action: 'openMenu', beforeText: '全部允许', readyText: '创建新项目', waitMs: 900 },
+        // 菜单项在 projectView 面板里；只认面板内的同名项目，避免命中聊天气泡。
+        { action: 'clickText', container: '[class*="projectView"]', text: '{workdirBase}', optional: true, retry: 3, waitMs: 1200 },
+        { action: 'clickText', container: '[class*="projectView"]', text: '通过本地文件夹创建项目', optional: true, real: true, waitMs: 2500 },
+        { action: 'nativeFolder', optional: true, timeoutMs: 25000, waitMs: 2500 },
+        { action: 'clickText', text: '创建', optional: true, real: true, waitMs: 3000 },
+        { action: 'expectText', container: 'button', text: '{workdirBase}', minX: 300, optional: true },
+                        // 豆包：权限菜单三项（始终询问 / 按需确认 / 全部允许），要的是「全部允许」。
+        { action: 'ensurePermission', readSelector: 'button', want: '全部允许',
+          textRegex: '^(全部允许|始终询问|按需确认)$',
+          container: '[role="menuitemradio"],[role="menuitem"]', option: '全部允许', attempts: 3, waitMs: 800 },
+      ],
+    },
+  }
+}
+
+export function configPath(pluginDir) {
+  return path.join(pluginDir, 'clients.json')
+}
+
+function normalizeClient(value, fallback) {
+  const base = JSON.parse(JSON.stringify(fallback))
+  const merged = { ...base, ...(value || {}) }
+  merged.launch = { ...base.launch, ...((value && value.launch) || {}) }
+  merged.target = { ...base.target, ...((value && value.target) || {}) }
+  merged.surface = { ...base.surface, ...((value && value.surface) || {}) }
+  merged.submit = { ...base.submit, ...((value && value.submit) || {}) }
+  merged.enabled = Boolean(merged.enabled)
+  merged.port = Number.isFinite(Number(merged.port)) ? Number(merged.port) : base.port
+  return merged
+}
+
+export function normalizeConfig(raw) {
+  const defaults = defaultClients()
+  const incoming = (raw && raw.clients) || {}
+  const clients = {}
+  for (const [id, fallback] of Object.entries(defaults)) {
+    clients[id] = normalizeClient(incoming[id], fallback)
+  }
+  return {
+    version: CONFIG_VERSION,
+    console: {
+      inject_timeout_seconds: 30,
+      confirm_timeout_seconds: 20,
+      verify_timeout_seconds: 90,
+      serial_per_client: true,
+      ...(raw && raw.console ? raw.console : {}),
+    },
+    clients,
+  }
+}
+
+export function validateConfig(config) {
+  const errors = []
+  if (!config || typeof config !== 'object') errors.push('config must be an object')
+  const clients = (config && config.clients) || {}
+  for (const [id, client] of Object.entries(clients)) {
+    if (!['cdp', 'dsh-native', 'cli'].includes(client.method)) {
+      errors.push(`${id}: unknown method ${client.method}`)
+    }
+    // A disabled client may be installed-but-unconfigured; only an enabled one
+    // must be dispatchable. Saving a config that merely lists it must not fail.
+    if (!client.enabled) continue
+    if (client.method === 'cdp') {
+      if (!Number.isInteger(client.port) || client.port < 1024 || client.port > 65535) {
+        errors.push(`${id}: cdp port must be 1024..65535`)
+      }
+      if (!client.launch || !client.launch.executable) {
+        errors.push(`${id}: cdp client needs launch.executable`)
+      }
+    }
+    if (client.method === 'cli' && !(client.launch && client.launch.command)) {
+      errors.push(`${id}: cli client needs launch.command`)
+    }
+  }
+  return errors
+}
+
+export async function loadConfig(pluginDir) {
+  const file = configPath(pluginDir)
+  try {
+    const raw = JSON.parse(await fs.readFile(file, 'utf8'))
+    return normalizeConfig(raw)
+  } catch (error) {
+    if (error.code === 'ENOENT') return normalizeConfig(null)
+    throw error
+  }
+}
+
+export async function saveConfig(pluginDir, raw) {
+  const config = normalizeConfig(raw)
+  const errors = validateConfig(config)
+  if (errors.length) {
+    const err = new Error(`invalid config: ${errors.join('; ')}`)
+    err.code = 'CONFIG_INVALID'
+    err.details = { errors }
+    throw err
+  }
+  await fs.mkdir(pluginDir, { recursive: true })
+  const target = configPath(pluginDir)
+  const temp = `${target}.${process.pid}.tmp`
+  await fs.writeFile(temp, JSON.stringify(config, null, 2), 'utf8')
+  await fs.rename(temp, target)
+  return config
+}
+
+export function enabledClients(config) {
+  return Object.entries(config.clients)
+    .filter(([, client]) => client.enabled)
+    .map(([id, client]) => ({ id, ...client }))
+}

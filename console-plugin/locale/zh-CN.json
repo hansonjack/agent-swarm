@@ -1,0 +1,19 @@
+{
+  "title": "Agent Swarm 控制台",
+  "description": "一次输入分发到所有客户端，并查看配置、健康、日志与进化提案。",
+  "tabs": {
+    "input": "输入",
+    "config": "配置",
+    "lists": "列表",
+    "health": "健康",
+    "logs": "日志",
+    "evolution": "进化"
+  },
+  "actions": {
+    "dispatch": "分发",
+    "preview": "预览",
+    "save": "保存",
+    "refresh": "刷新",
+    "detect": "重新检测"
+  }
+}

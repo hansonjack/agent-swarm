@@ -1,0 +1,111 @@
+/**
+ * agent-swarm console — Host half.
+ *
+ * Owns everything the skill deliberately does not: launching clients, injecting
+ * the user's goal through CDP / DSH-native / CLI, writing per-client skill
+ * directories, and the console HTTP API. The skill stays the single authority
+ * for the task board (`~/.agent-swarm/projects/*` is read-only here).
+ *
+ * The API is served by this plugin's own loopback server (gateway-plugin
+ * pattern), not by the Host webServer: the Client half fetches it directly.
+ */
+import http from 'node:http'
+
+import { createApi } from './host/api.js'
+import { setHostContext } from './host/dsh-native.js'
+import { resolveHome } from './host/swarm.js'
+
+export const DEFAULT_PORT = Number(process.env.AGENT_SWARM_CONSOLE_PORT || 18777)
+
+function toRequest(req, body) {
+  return new Request(`http://127.0.0.1${req.url}`, {
+    method: req.method,
+    headers: req.headers,
+    body: body && body.length ? body : undefined,
+  })
+}
+
+const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, OPTIONS',
+  'access-control-allow-headers': 'content-type, authorization',
+  'access-control-max-age': '600',
+}
+
+function withCors(response) {
+  const headers = new Headers(response.headers)
+  for (const [key, value] of Object.entries(CORS)) headers.set(key, value)
+  return new Response(response.body, { status: response.status, headers })
+}
+
+function fail(res, error) {
+  if (res.headersSent) { try { res.end() } catch { /* ignore */ } return }
+  res.writeHead(500, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({ ok: false, error: { code: 'INTERNAL', message: String(error && error.message || error) } }))
+}
+
+function send(res, response) {
+  res.writeHead(response.status, Object.fromEntries(response.headers.entries()))
+  response.arrayBuffer().then((buffer) => res.end(Buffer.from(buffer)))
+    .catch(() => res.end())
+}
+
+export function apply(ctx) {
+  // DSH 自身的原生注入需要宿主 Context。这里只交出 Context 本身：
+  // workspaceRegistry / sessionController 等宿主行通常晚于 apply 才激活，
+  // 所以那些服务必须由 dsh-native.js 在每次注入时惰性 ctx.get(...)，
+  // 绝不能在 apply 时快照（否则永久 undefined，且只表现为静默降级）。
+  setHostContext(ctx)
+  const home = resolveHome()
+  const api = createApi({ ctx, home })
+  const server = http.createServer((req, res) => {
+    for (const [key, value] of Object.entries(CORS)) res.setHeader(key, value)
+    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return }
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks)
+      try {
+        const request = toRequest(req, body)
+        Promise.resolve(api.handle(request))
+          .then((response) => send(res, withCors(response)))
+          .catch((error) => fail(res, error))
+      } catch (error) {
+        fail(res, error)
+      }
+    })
+  })
+
+  ctx.effect(() => {
+    // 端口可能被另一个 DSH 实例（例如测试实例）占着：不要直接崩，依次试 18777..18780。
+    // 客户端按同样顺序探测，所以哪台先起来都能用。
+    const candidates = [DEFAULT_PORT, DEFAULT_PORT + 1, DEFAULT_PORT + 2, DEFAULT_PORT + 3]
+    let index = 0
+    const listenNext = () => {
+      const port = candidates[index]
+      const onError = (error) => {
+        server.removeListener('listening', onListening)
+        if (error && error.code === 'EADDRINUSE' && index < candidates.length - 1) {
+          index += 1
+          console.warn('[agent-swarm-console] port %d busy, trying %d', port, candidates[index])
+          listenNext()
+          return
+        }
+        console.error('[agent-swarm-console] http error', error)
+      }
+      const onListening = () => {
+        server.removeListener('error', onError)
+        console.log('[agent-swarm-console] api on http://127.0.0.1:%d (home=%s)', port, home)
+      }
+      server.once('error', onError)
+      server.once('listening', onListening)
+      server.listen(port, '127.0.0.1')
+    }
+    listenNext()
+    return () => { try { server.close() } catch { /* ignore */ } }
+  }, 'agent-swarm-console:http')
+
+  console.log('[agent-swarm-console] host ready, home=%s', home)
+}
+
+export { createApi }

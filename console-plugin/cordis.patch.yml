@@ -1,0 +1,3 @@
+- insert:
+    - id: agent-swarm-console
+      name: 'agent-swarm-console'

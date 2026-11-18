@@ -1,0 +1,953 @@
+/** Input drivers: CDP (Electron/Web), native DSH, and CLI clients. */
+import { spawn } from 'node:child_process'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import nodePath from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { probeDshNative } from './dsh-native.js'
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+export class DriverError extends Error {
+  constructor(code, message, details = {}) {
+    super(message)
+    this.code = code
+    this.details = details
+  }
+}
+
+/* -------------------------------------------------------------- prepare -- */
+
+/** 用真实鼠标事件点击（很多客户端的菜单只认真实 pointer/mouse 事件）。 */
+async function clickAt(session, x, y) {
+  for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+    await session.call('Input.dispatchMouseEvent', {
+      type, x, y, button: 'left', clickCount: 1, buttons: type === 'mousePressed' ? 1 : 0,
+    })
+    await sleep(50)
+  }
+}
+
+/** `{workdir}` / `{workdirBase}` / `{workdirName}` placeholders in prepare steps. */
+function render(template, workdir) {
+  const folder = String(workdir || '')
+  const parts = folder.split(/[\\/]+/).filter(Boolean)
+  const base = parts.length ? parts[parts.length - 1] : ''
+  return String(template ?? '')
+    .replaceAll('{workdirBase}', base)
+    .replaceAll('{workdirName}', base)
+    .replaceAll('{workdir}', folder)
+}
+
+/**
+ * Workspace preparation, driven entirely by config (`client.prepare`).
+ *
+ * Every client needs a different gesture before a prompt lands in the right
+ * directory: ZCode opens a new task and picks a project, WorkBuddy picks a
+ * group, Doubao picks a project (or creates one from a local folder), DSH picks
+ * a workspace natively. The console therefore executes a declarative step list
+ * instead of naming clients in code — and the directory it selects is always
+ * the one the user chose in the console's own directory picker.
+ *
+ * Step shape: { action, ...params, optional?: true, waitMs?: number }
+ * A failed `optional` step is recorded as skipped instead of aborting, so a
+ * client whose workspace flow is unavailable still receives the prompt while
+ * the trace shows exactly which directory step did not happen.
+ */
+export async function runPrepare(ctx) {
+  const { session, steps = [], workdir, evidence } = ctx
+  const done = []
+  const skipped = []
+  const skippedTexts = new Set()
+  for (const step of steps) {
+    const action = step.action
+    const started = Date.now()
+    let result = { ok: true }
+    // 兜底链：只有前面某个「选已有项目」的步骤真的没命中，才走「创建项目」分支，
+    // 否则会白等一轮 25s 的原生对话框超时。
+    if (step.onlyIfSkipped) {
+      const gate = render(step.onlyIfSkipped, workdir)
+      if (!skippedTexts.has(gate)) {
+        skipped.push({ step: action, text: step.text, reason: 'PRECONDITION_NOT_MET', skipped: true })
+        continue
+      }
+    }
+
+    if (action === 'clickText') {
+      const text = render(step.text, workdir)
+      const container = render(step.container || '', workdir)
+      const minX = Number(step.minX || 0)
+      const findText = () => session.evaluate(`(() => {
+        const want = ${JSON.stringify(text)};
+        const scope = ${container ? `[...document.querySelectorAll(${JSON.stringify(container)})]` : '[document.body]'};
+        const nodes = ${container ? 'scope.flatMap((root) => [root, ...root.querySelectorAll("*")])' : '[...document.querySelectorAll("div, span, button, a, li")]'}
+          .filter((n) => n.offsetParent !== null)
+          // 目标文本里的词（例如 goal 里带目录名）不能把输入框/它的外层容器当成菜单项。
+          .filter((n) => !['TEXTAREA', 'INPUT', 'PRE', 'CODE'].includes(n.tagName))
+          .filter((n) => !n.querySelector('textarea, input[type="text"], [contenteditable="true"]'));
+        const wide = nodes.filter((n) => n.getBoundingClientRect().left + n.getBoundingClientRect().width / 2 >= ${minX});
+        const onTop = (n) => {
+          const r = n.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+          return Boolean(hit && (hit === n || n.contains(hit) || hit.contains(n)));
+        };
+        const exact = wide.filter((n) => (n.innerText || '').trim() === want);
+        // 部分匹配是显式开关：默认只认完全相等，避免把聊天记录里提到目录名的气泡当成菜单项。
+        const usePartial = ${step.partial ? 'true' : 'false'};
+        const partial = usePartial ? wide.filter((n) => (n.innerText || '').includes(want)) : [];
+        const area = (n) => { const r = n.getBoundingClientRect(); return r.width * r.height };
+        const pool = (exact.length ? exact : partial);
+        const visible = pool.filter(onTop);
+        const pick = (visible.length ? visible : pool).sort((a, b) => area(a) - area(b))[0];
+        if (!pick) return { ok: false, reason: 'TEXT_NOT_FOUND', candidates: partial.length };
+        const box = pick.getBoundingClientRect();
+        return { ok: true, text: (pick.innerText || '').trim().slice(0, 60),
+          at: [Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2)] };
+      })()`)
+      // 菜单项是异步渲染的：默认给几次机会，别把「还没渲染完」当成「不存在」。
+      const attempts = Math.max(1, Number(step.retry || 5))
+      const retryMs = Number(step.retryMs || 800)
+      const useRealMouse = step.real === true
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        if (useRealMouse) {
+          result = await findText()
+          if (result && result.ok && result.at) break
+        } else {
+          // 原子点击：查找和点击在同一次 evaluate 里，避免弹层在两步之间被关掉。
+          result = await session.evaluate(`(() => {
+            const want = ${JSON.stringify(text)};
+            const container = ${JSON.stringify(container)};
+            const minX = ${minX};
+            const scope = container ? [...document.querySelectorAll(container)] : [document.body];
+            const nodes = (container ? scope.flatMap((root) => [root, ...root.querySelectorAll('*')]) : [...document.querySelectorAll('div, span, button, a, li')])
+              .filter((n) => n.offsetParent !== null)
+              .filter((n) => !['TEXTAREA', 'INPUT', 'PRE', 'CODE'].includes(n.tagName))
+              .filter((n) => !n.querySelector('textarea, input[type="text"], [contenteditable="true"]'));
+            const wide = nodes.filter((n) => n.getBoundingClientRect().left + n.getBoundingClientRect().width / 2 >= minX);
+            const exact = wide.filter((n) => (n.innerText || '').trim() === want);
+            const usePartial = ${step.partial ? 'true' : 'false'};
+            const partial = usePartial ? wide.filter((n) => (n.innerText || '').includes(want)) : [];
+            const area = (n) => { const r = n.getBoundingClientRect(); return r.width * r.height };
+            const onTop = (n) => {
+              const r = n.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+              return Boolean(hit && (hit === n || n.contains(hit) || hit.contains(n)));
+            };
+            const pool = (exact.length ? exact : partial);
+            const visible = pool.filter(onTop);
+            const pick = (visible.length ? visible : pool).sort((a, b) => area(a) - area(b))[0];
+            if (!pick) return { ok: false, reason: 'TEXT_NOT_FOUND', candidates: partial.length };
+            pick.click();
+            return { ok: true, text: (pick.innerText || '').trim().slice(0, 60), via: 'dom' };
+          })()`)
+          if (result && result.ok) break
+        }
+        if (attempt < attempts - 1) await sleep(retryMs)
+      }
+      if (useRealMouse && result && result.ok && result.at) await clickAt(session, result.at[0], result.at[1])
+      done.push({ step: action, text, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'clickSelector') {
+      const selector = render(step.selector, workdir)
+      result = await session.evaluate(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return { ok: false, reason: 'SELECTOR_NOT_FOUND' };
+        const box = el.getBoundingClientRect();
+        return { ok: true, tag: el.tagName, text: (el.innerText || '').trim().slice(0, 60),
+          at: [Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2)] };
+      })()`)
+      if (result && result.ok && result.at) await clickAt(session, result.at[0], result.at[1])
+      done.push({ step: action, selector, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'openMenu') {
+      // 菜单是「切换」语义：上一次留下的展开状态会让这一次点闭合，所以要校验
+      // readyText 是否真的出现，没出现就再点一次。
+      const selector = render(step.selector, workdir)
+      const readyText = render(step.readyText || '', workdir)
+      const readySelector = render(step.readySelector || '', workdir)
+      const probe = async () => session.evaluate(`(() => {
+        const sel = ${JSON.stringify(readySelector)};
+        if (sel) return Boolean(document.querySelector(sel) && document.querySelector(sel).offsetParent !== null);
+        const want = ${JSON.stringify(readyText)};
+        if (!want) return false;
+        return [...document.querySelectorAll('div, span, button, li, input')]
+          .some((n) => n.offsetParent !== null && ((n.innerText || '').trim() === want
+            || n.getAttribute('placeholder') === want));
+      })()`)
+      const openText = render(step.text || '', workdir)
+      const openRegex = render(step.textRegex || '', workdir)
+      const beforeText = render(step.beforeText || '', workdir)
+      let opener
+      if (beforeText) {
+        // 目标控件的文案会随状态变化（例如豆包的项目芯片显示「当前项目名」），
+        // 所以改为「点它右边的固定邻居的左边那个控件」。
+        opener = `(() => {
+          const want = ${JSON.stringify(beforeText)};
+          const ITEM = 'button, [role="button"], [class*="overflow-visible-item"], li';
+          const anchors = [...document.querySelectorAll('button, [role="button"], div, span')]
+            .filter((n) => n.offsetParent !== null && (n.innerText || '').trim() === want);
+          for (const anchor of anchors) {
+            let scope = anchor.parentElement;
+            for (let depth = 0; depth < 4 && scope; depth += 1) {
+              const items = [...scope.querySelectorAll(ITEM)].filter((n) => n.offsetParent !== null);
+              const holder = anchor.closest(ITEM) || anchor;
+              const index = items.indexOf(holder);
+              if (index > 0) {
+                const target = items[index - 1];
+                const box = target.getBoundingClientRect();
+                if (box.width >= 4 && box.height >= 4) {
+                  return [Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2)];
+                }
+              }
+              scope = scope.parentElement;
+            }
+          }
+          return null;
+        })()`
+      } else if (openText) {
+        opener = `(() => {
+            const want = ${JSON.stringify(openText)};
+            const minX = ${Number(step.minX || 0)};
+            const nodes = [...document.querySelectorAll('button, [role="button"], div, span, a')]
+              .filter((n) => n.offsetParent !== null);
+            const pick = nodes.filter((n) => (n.innerText || '').trim() === want
+              && n.getBoundingClientRect().left + n.getBoundingClientRect().width / 2 >= minX)
+              .sort((a, b) => { const ra = a.getBoundingClientRect(); const rb = b.getBoundingClientRect(); return ra.width * ra.height - rb.width * rb.height })[0];
+            if (!pick) return null;
+            const box = pick.getBoundingClientRect();
+            return [Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2)];
+          })()`
+      } else if (openRegex) {
+        // 标签随状态变化（例如权限芯片显示当前权限），用正则找它。
+        opener = `(() => {
+          const re = new RegExp(${JSON.stringify(openRegex)});
+          const minX = ${Number(step.minX || 0)};
+          const nodes = [...document.querySelectorAll('button, [role="button"], div, span, a')]
+            .filter((n) => n.offsetParent !== null);
+          const pick = nodes.filter((n) => re.test((n.innerText || '').trim())
+              && n.getBoundingClientRect().left + n.getBoundingClientRect().width / 2 >= minX)
+            .sort((a, b) => { const ra = a.getBoundingClientRect(); const rb = b.getBoundingClientRect(); return ra.width * ra.height - rb.width * rb.height })[0];
+          if (!pick) return null;
+          const box = pick.getBoundingClientRect();
+          return [Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2)];
+        })()`
+      } else {
+        opener = `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; const box = el.getBoundingClientRect(); return [Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2)]; })()`
+      }
+      let opened = await probe()
+      let attempts = 0
+      const maxAttempts = Math.max(1, Number(step.attempts || 3))
+      const betweenMs = Number(step.retryMs || 900)
+      let openerFound = false
+      while (!opened && attempts < maxAttempts) {
+        const at = await session.evaluate(opener)
+        if (!at) { openerFound = false; attempts += 1; await sleep(betweenMs); continue }
+        openerFound = true
+        await clickAt(session, at[0], at[1])
+        await sleep(betweenMs)
+        opened = await probe()
+        attempts += 1
+      }
+      result = opened
+        ? { ok: true, attempts }
+        : { ok: false, reason: openerFound ? 'MENU_NOT_OPEN' : 'MENU_OPENER_NOT_FOUND', attempts, readyText, readySelector }
+      done.push({ step: action, selector: openText || beforeText ? undefined : selector, text: openText || undefined,
+        beforeText: beforeText || undefined, readyText, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'fillSelector' || action === 'typeInto') {
+      const value = render(step.value || '{workdir}', workdir)
+      const selector = render(step.selector || '[contenteditable="true"], textarea', workdir)
+      result = await session.evaluate(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return { ok: false, reason: 'SELECTOR_NOT_FOUND' };
+        el.focus();
+        if (el.isContentEditable) { el.innerText = ${JSON.stringify(value)} }
+        else {
+          const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value');
+          if (setter && setter.set) setter.set.call(el, ${JSON.stringify(value)}); else el.value = ${JSON.stringify(value)};
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, length: ${JSON.stringify(value)}.length };
+      })()`)
+      done.push({ step: action, selector, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'ensureOption') {
+      // 每个客户端的「完全访问」文案和弹层结构都不一样：
+      //   open  = 怎么打开权限控件（selector / textRegex）
+      //   target= 打开后要点的那个选项（container + text）
+      // 找不到选项就再点一次控件（弹层是切换语义），最多 attempts 次。
+      const openSel = render(step.selector || '', workdir)
+      const openRe = render(step.textRegex || '', workdir)
+      const targetSel = render(step.container || '*', workdir)
+      const targetText = render(step.text || '', workdir)
+      const attempts = Math.max(1, Number(step.attempts || 3))
+      const openRect = () => session.evaluate(`(() => {
+        const re = ${openRe ? 'new RegExp(' + JSON.stringify(openRe) + ')' : 'null'};
+        const sel = ${JSON.stringify(openSel)};
+        const minX = ${Number(step.minX || 0)};
+        const nodes = sel
+          ? [...document.querySelectorAll(sel)].filter((n) => n.offsetParent !== null)
+          : [...document.querySelectorAll('button, [role="button"], div, span')].filter((n) => n.offsetParent !== null && re && re.test((n.innerText || '').trim()));
+        const area = (n) => { const r = n.getBoundingClientRect(); return r.width * r.height };
+        const pick = nodes.filter((n) => n.getBoundingClientRect().left + n.getBoundingClientRect().width / 2 >= minX)
+          .sort((a, b) => area(a) - area(b))[0];
+        if (!pick) return null;
+        const r = pick.getBoundingClientRect();
+        return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)];
+      })()`)
+      const findTarget = () => session.evaluate(`(() => {
+        const want = ${JSON.stringify(targetText)};
+        const nodes = [...document.querySelectorAll(${JSON.stringify(targetSel)})].filter((n) => n.offsetParent !== null);
+        const hit = nodes.filter((n) => (n.innerText || '').includes(want));
+        const area = (n) => { const r = n.getBoundingClientRect(); return r.width * r.height };
+        const pick = hit.sort((a, b) => area(a) - area(b))[0];
+        if (!pick) return null;
+        const r = pick.getBoundingClientRect();
+        return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2), (pick.innerText || '').trim().slice(0, 40)];
+      })()`)
+      let target = await findTarget()
+      let tries = 0
+      while (!target && tries < attempts) {
+        const at = await openRect()
+        if (at) await clickAt(session, at[0], at[1])
+        await sleep(900)
+        target = await findTarget()
+        tries += 1
+      }
+      if (target) {
+        await clickAt(session, target[0], target[1])
+        result = { ok: true, attempts: tries, clicked: target[2] }
+      } else {
+        result = { ok: false, reason: 'OPTION_NOT_FOUND', attempts: tries, text: targetText }
+      }
+      done.push({ step: action, text: targetText, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'ensurePermission') {
+      // 每个客户端「完全访问」的文案与控件都不同，而且有的控件是开关键（再点一次会关掉）。
+      // 所以流程是：先读当前值 → 已经是目标就什么都不点 → 不是才点 → 再读一次确认。
+      const readSel = render(step.readSelector || '', workdir)
+      const readContainer = render(step.readContainer || '', workdir)
+      const want = render(step.want || step.text || '', workdir)
+      const openSel = render(step.selector || readSel, workdir)
+      const openRe = render(step.textRegex || '', workdir)
+      const targetSel = render(step.container || '*', workdir)
+      const targetText = render(step.option || want, workdir)
+      const attempts = Math.max(1, Number(step.attempts || 3))
+      const read = () => session.evaluate(`(() => {
+        const want = ${JSON.stringify(want)};
+        const sel = ${JSON.stringify(readSel)};
+        const box = ${JSON.stringify(readContainer)};
+        const roots = sel ? [...document.querySelectorAll(sel)]
+          : box ? [...document.querySelectorAll(box)]
+          : [...document.querySelectorAll('button, [role="button"]')];
+        const nodes = roots.filter((n) => n.offsetParent !== null)
+          .flatMap((root) => [root, ...root.querySelectorAll('*')]);
+        const hit = nodes.find((n) => (n.innerText || '').includes(want));
+        const label = hit ? (hit.innerText || '').trim().slice(0, 40) : null;
+        const current = (() => {
+          const first = roots.filter((n) => n.offsetParent !== null)[0];
+          return first ? (first.innerText || '').trim().slice(0, 40) : null;
+        })();
+        return { matches: Boolean(hit), label, current };
+      })()`)
+      let state = await read()
+      if (state && state.matches) {
+        result = { ok: true, already: true, current: state.current }
+      } else {
+        const openRect = () => session.evaluate(`(() => {
+          const re = ${openRe ? 'new RegExp(' + JSON.stringify(openRe) + ')' : 'null'};
+          const sel = ${JSON.stringify(openSel)};
+          const nodes = sel
+            ? [...document.querySelectorAll(sel)].filter((n) => n.offsetParent !== null)
+            : [...document.querySelectorAll('button, [role="button"], div, span')].filter((n) => n.offsetParent !== null && re && re.test((n.innerText || '').trim()));
+          const area = (n) => { const r = n.getBoundingClientRect(); return r.width * r.height };
+          const pick = nodes.sort((a, b) => area(a) - area(b))[0];
+          if (!pick) return null;
+          const r = pick.getBoundingClientRect();
+          return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)];
+        })()`)
+        const findOption = () => session.evaluate(`(() => {
+          const want = ${JSON.stringify(targetText)};
+          const nodes = [...document.querySelectorAll(${JSON.stringify(targetSel)})].filter((n) => n.offsetParent !== null && (n.innerText || '').includes(want));
+          const area = (n) => { const r = n.getBoundingClientRect(); return r.width * r.height };
+          const pick = nodes.sort((a, b) => area(a) - area(b))[0];
+          if (!pick) return null;
+          const r = pick.getBoundingClientRect();
+          return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)];
+        })()`)
+        let tries = 0
+        let option = await findOption()
+        while (!option && tries < attempts) {
+          const at = await openRect()
+          if (at) await clickAt(session, at[0], at[1])
+          await sleep(900)
+          option = await findOption()
+          tries += 1
+        }
+        if (option) await clickAt(session, option[0], option[1])
+        if (step.checkbox) {
+          const cb = await session.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(step.checkbox)}); if (!el || el.offsetParent === null) return null; const r = el.getBoundingClientRect(); return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]; })()`)
+          if (cb) { await clickAt(session, cb[0], cb[1]); await sleep(500) }
+        }
+        if (step.confirm) {
+          const btn = await session.evaluate(`(() => {
+            const want = ${JSON.stringify(render(step.confirm, workdir))};
+            const nodes = [...document.querySelectorAll('button, [role="button"]')].filter((n) => n.offsetParent !== null && (n.innerText || '').trim() === want);
+            const pick = nodes[0];
+            if (!pick) return null;
+            const r = pick.getBoundingClientRect();
+            return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)];
+          })()`)
+          if (btn) { await clickAt(session, btn[0], btn[1]); await sleep(1500) }
+        }
+        const after = await read()
+        result = after && after.matches
+          ? { ok: true, already: false, attempts: tries, current: after.current }
+          : { ok: false, reason: 'PERMISSION_NOT_APPLIED', current: after ? after.current : null, tries }
+      }
+      done.push({ step: action, want, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'press') {
+      const key = step.key || 'Enter'
+      await session.call('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key, windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
+      await session.call('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
+      done.push({ step: action, key, status: 'ok', duration_ms: Date.now() - started })
+    } else if (action === 'waitText') {
+      const want = render(step.text, workdir)
+      const deadline = Date.now() + Number(step.timeoutMs || 8000)
+      let found = false
+      while (Date.now() < deadline) {
+        const text = await session.evaluate('document.body.innerText')
+        if (typeof text === 'string' && text.includes(want)) { found = true; break }
+        await sleep(400)
+      }
+      result = found ? { ok: true } : { ok: false, reason: 'TEXT_NOT_SEEN' }
+      done.push({ step: action, text: want, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'waitTextGone') {
+      const want = render(step.text, workdir)
+      const deadline = Date.now() + Number(step.timeoutMs || 20000)
+      let gone = false
+      while (Date.now() < deadline) {
+        const text = await session.evaluate('document.body.innerText')
+        if (typeof text === 'string' && !text.includes(want)) { gone = true; break }
+        await sleep(500)
+      }
+      result = gone ? { ok: true } : { ok: false, reason: 'TEXT_STILL_VISIBLE' }
+      done.push({ step: action, text: want, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'wait') {
+      await sleep(Number(step.ms || 800))
+      done.push({ step: action, ms: Number(step.ms || 800), status: 'ok', duration_ms: Date.now() - started })
+    } else if (action === 'expectText') {
+      // 收口断言：目录真的切过去了，而不是「点了但没生效」。
+      const text = render(step.text, workdir)
+      const container = render(step.container || '', workdir)
+      const minX = Number(step.minX || 0)
+      let seen = false
+      const expectAttempts = Math.max(1, Number(step.retry || 3))
+      const expectRetryMs = Number(step.retryMs || 700)
+      for (let attempt = 0; attempt < expectAttempts; attempt += 1) {
+        seen = await session.evaluate(`(() => {
+        const want = ${JSON.stringify(text)};
+        const scope = ${container ? `[...document.querySelectorAll(${JSON.stringify(container)})]` : '[document.body]'};
+        const nodes = ${container ? 'scope.flatMap((root) => [root, ...root.querySelectorAll("*")])' : '[...document.querySelectorAll("div, span, button, a, li")]'}
+          .filter((n) => n.offsetParent !== null);
+        return nodes.some((n) => (${step.partial ? '(n.innerText || \'\').trim().includes(want)' : '(n.innerText || \'\').trim() === want'})
+          && n.getBoundingClientRect().left + n.getBoundingClientRect().width / 2 >= ${minX});
+      })()`)
+        if (seen) break
+        if (attempt < expectAttempts - 1) await sleep(expectRetryMs)
+      }
+      result = seen ? { ok: true } : { ok: false, reason: 'EXPECTED_TEXT_MISSING' }
+      done.push({ step: action, text, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'nativeFolder') {
+      // The client just opened its own Windows folder dialog: fill and confirm it.
+      const folder = render(step.path || '{workdir}', workdir)
+      result = await fillNativeFolder(folder, step.confirm, Number(step.timeoutMs || 20000))
+      done.push({ step: action, path: folder, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'hostScript') {
+      // Host-side effect between UI steps (e.g. confirm a native dialog button).
+      result = await runHostScript(step, workdir)
+      done.push({ step: action, script: step.script, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'eval') {
+      const value = await session.evaluate(step.expression || 'null')
+      done.push({ step: action, value, duration_ms: Date.now() - started })
+    } else {
+      done.push({ step: action, ok: false, reason: 'UNKNOWN_ACTION' })
+      return { ok: false, failed: done[done.length - 1], steps: done, skipped }
+    }
+
+    const record = done[done.length - 1]
+    if (evidence) evidence.push({ prepare: record })
+    if (record.ok === false) {
+      if (step.optional) {
+        skipped.push({ ...record, skipped: true })
+        if (record.text) skippedTexts.add(record.text)
+        continue
+      }
+      return { ok: false, failed: record, steps: done, skipped }
+    }
+    if (step.waitMs) await sleep(Number(step.waitMs))
+  }
+  return { ok: true, steps: done, skipped }
+}
+
+/** 宿主侧脚本桥：prepare 里的 `hostScript` 步骤。 */
+function runHostScript(step, workdir) {
+  const scriptPath = nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), render(step.script, workdir))
+  const args = (step.args || []).map((item) => render(item, workdir))
+  return new Promise((resolve) => {
+    const child = spawn(step.shell || 'powershell.exe',
+      ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...args],
+      { windowsHide: true })
+    let out = ''
+    child.stdout?.on('data', (chunk) => { out += chunk })
+    child.stderr?.on('data', (chunk) => { out += chunk })
+    child.on('close', (code) => resolve({ ok: code === 0, code, out: out.slice(-400) }))
+  })
+}
+
+function fillNativeFolder(folderPath, confirmNames, timeoutMs) {
+  // 兜底守卫：文件夹对话框只填真实路径，绝不把目标文本/空值填进去。
+  const candidate = String(folderPath || '').trim()
+  const looksLikePath = /^[A-Za-z]:[\\/]/.test(candidate) || candidate.startsWith('\\\\')
+  if (!looksLikePath) return Promise.resolve({ ok: false, reason: 'INVALID_FOLDER_PATH', path: candidate })
+  // Win32 填框：Electron 的「选择文件夹」是 Shell 的 Common Item Dialog，
+  // 主进程模态时 UIA 拿不到它，Win32 的 EnumWindows 一定能拿到。
+  const script = nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), 'fill-folder-dialog.ps1')
+  const args = ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', script, '-Path', folderPath]
+  if (confirmNames) args.push('-ConfirmNames', confirmNames)
+  return new Promise((resolve) => {
+    const child = spawn(process.env.AGENT_SWARM_POWERSHELL || 'powershell.exe', args, { windowsHide: true })
+    let out = ''
+    child.stdout?.on('data', (chunk) => { out += chunk })
+    child.stderr?.on('data', (chunk) => { out += chunk })
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => {
+      try { child.kill() } catch { /* ignore */ }
+      finish({ ok: false, reason: 'NATIVE_FOLDER_TIMEOUT', raw: out.slice(-200) })
+    }, Math.max(5000, timeoutMs))
+    child.on('close', () => {
+      try {
+        const parsed = JSON.parse(out.trim().split(/\r?\n/).filter(Boolean).pop())
+        finish(parsed)
+      } catch {
+        finish({ ok: false, reason: 'NATIVE_FOLDER_NO_OUTPUT', raw: out.slice(-300) })
+      }
+    })
+  })
+}
+
+/* ------------------------------------------------------- folder picker -- */
+
+/**
+ * Native "pick a working directory" dialog, opened on the host machine.
+ *
+ * The console's input box sits above a directory chip; clicking it must open a
+ * real folder dialog (same affordance as the DSH composer's workspace picker),
+ * and the chosen path is then what every client is pointed at.
+ */
+export async function pickFolder(initial, options = {}) {
+  if (process.platform !== 'win32') {
+    throw new DriverError('PICK_FOLDER_UNSUPPORTED', 'native folder picker is Windows-only for now', { platform: process.platform })
+  }
+  const script = nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), 'pick-folder.ps1')
+  await fs.access(script)
+  const outFile = nodePath.join(os.tmpdir(), `agent-swarm-console-pick-${Date.now()}-${process.pid}.json`)
+  const args = ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', script, '-OutFile', outFile]
+  if (initial) args.push('-Initial', String(initial))
+  if (options.title) args.push('-Title', String(options.title))
+  const timeoutMs = Number(options.timeoutMs || 180000)
+  const started = Date.now()
+  const child = spawn(process.env.AGENT_SWARM_POWERSHELL || 'powershell.exe', args, { windowsHide: false })
+  let stderr = ''
+  child.stderr?.on('data', (chunk) => { stderr += chunk })
+  const closed = new Promise((resolve) => {
+    const timer = setTimeout(() => { try { child.kill() } catch { /* ignore */ } }, timeoutMs)
+    child.on('close', (code) => { clearTimeout(timer); resolve(code) })
+  })
+  const code = await closed
+  let parsed = null
+  try { parsed = JSON.parse(await fs.readFile(outFile, 'utf8')) } catch { /* handled below */ }
+  await fs.rm(outFile, { force: true }).catch(() => {})
+  if (parsed) return { ...parsed, elapsed_ms: Date.now() - started }
+  throw new DriverError('PICK_FOLDER_NO_RESULT', 'folder dialog produced no result', {
+    code, stderr: stderr.slice(-400), elapsed_ms: Date.now() - started,
+  })
+}
+
+/* ------------------------------------------------------------------ CDP -- */
+
+export async function portInfo(port, timeoutMs = 1500) {
+  const started = Date.now()
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!response.ok) return null
+    return await response.json()
+  } catch {
+    return Date.now() - started < timeoutMs ? null : null
+  }
+}
+
+export async function listTargets(port) {
+  const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+    signal: AbortSignal.timeout(2500),
+  })
+  if (!response.ok) throw new DriverError('CDP_TARGETS_FAILED', `GET /json/list -> ${response.status}`)
+  return response.json()
+}
+
+export function pickTarget(targets, rules = {}) {
+  const pages = (targets || []).filter((item) => (item.type || 'page') === 'page' && item.webSocketDebuggerUrl)
+  const titleRe = rules.title_regex ? new RegExp(rules.title_regex, 'i') : null
+  const urlRe = rules.url_regex ? new RegExp(rules.url_regex, 'i') : null
+  const matches = pages.filter((item) => {
+    if (titleRe && !titleRe.test(item.title || '')) return false
+    if (urlRe && !urlRe.test(item.url || '')) return false
+    return true
+  })
+  if (matches.length === 1) return matches[0]
+  if (matches.length > 1) {
+    throw new DriverError('TARGET_AMBIGUOUS', `target rules matched ${matches.length} pages`, {
+      candidates: matches.map((item) => ({ title: item.title, url: item.url })),
+    })
+  }
+  if (!titleRe && !urlRe && pages.length >= 1) return pages[0]
+  throw new DriverError('TARGET_NOT_FOUND', 'no page matched the target rules', {
+    pages: pages.map((item) => ({ title: item.title, url: item.url })),
+  })
+}
+
+class Session {
+  constructor(url) {
+    this.url = url
+    this.seq = 0
+    this.pending = new Map()
+    this.ws = new WebSocket(url)
+    this.ready = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new DriverError('CDP_CONNECT_TIMEOUT', 'websocket did not open', { url })), 10000)
+      this.ws.addEventListener('open', () => { clearTimeout(timer); resolve() })
+      this.ws.addEventListener('error', () => { clearTimeout(timer); reject(new DriverError('CDP_SOCKET_ERROR', 'websocket failed')) })
+    })
+    this.ws.addEventListener('message', (event) => {
+      let payload
+      try { payload = JSON.parse(event.data) } catch { return }
+      const waiter = this.pending.get(payload.id)
+      if (!waiter) return
+      this.pending.delete(payload.id)
+      if (payload.error) waiter.reject(new DriverError('CDP_CALL_FAILED', payload.error.message || 'cdp error', payload.error))
+      else waiter.resolve(payload.result)
+    })
+  }
+
+  async call(method, params = {}, timeoutMs = 20000) {
+    await this.ready
+    const id = ++this.seq
+    const result = new Promise((resolve, reject) => {
+      // 客户端卡住时不能把整个 dispatch 拖死：每次 CDP 调用都有超时。
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new DriverError('CDP_CALL_TIMEOUT', `${method} timed out after ${timeoutMs}ms`, { method }))
+      }, timeoutMs)
+      this.pending.set(id, {
+        resolve: (value) => { clearTimeout(timer); resolve(value) },
+        reject: (error) => { clearTimeout(timer); reject(error) },
+      })
+    })
+    this.ws.send(JSON.stringify({ id, method, params }))
+    return result
+  }
+
+  async evaluate(expression) {
+    const result = await this.call('Runtime.evaluate', {
+      expression, returnByValue: true, awaitPromise: true,
+    })
+    return result?.result?.value
+  }
+
+  close() {
+    try { this.ws.close() } catch { /* ignore */ }
+  }
+}
+
+export async function attachCdp(port, targetRules) {
+  const targets = await listTargets(port)
+  const target = pickTarget(targets, targetRules)
+  const session = new Session(target.webSocketDebuggerUrl)
+  await session.call('Runtime.enable')
+  try { await session.call('Page.bringToFront') } catch { /* optional */ }
+  return { session, target }
+}
+
+const SURFACE_SCRIPT = (selector) => `
+(() => {
+  const nodes = Array.from(document.querySelectorAll(${JSON.stringify(selector)}));
+  const visible = nodes.filter((el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+  if (!visible.length) return { ok: false, count: nodes.length, visible: 0 };
+  const el = visible[0];
+  el.focus();
+  return { ok: true, count: nodes.length, tag: el.tagName, editable: el.isContentEditable === true };
+})()
+`
+
+/** Insert text the way a user would (Input.insertText keeps the editor state). */
+export async function injectText(session, text) {
+  const surface = await session.evaluate(SURFACE_SCRIPT('[contenteditable="true"], textarea'))
+  if (!surface || !surface.ok) {
+    throw new DriverError('SURFACE_NOT_FOUND', 'no visible composer found', surface || {})
+  }
+  // Clear first (Ctrl+A + Delete through the DOM selection avoids selecting the page).
+  await session.evaluate(`(() => {
+    const el = document.activeElement;
+    if (!el) return false;
+    if (el.isContentEditable) { document.execCommand('selectAll', false, null); }
+    else { el.select(); }
+    document.execCommand('delete', false, null);
+    return true;
+  })()`)
+  try {
+    await session.call('Input.insertText', { text })
+  } catch {
+    await session.evaluate(`(() => {
+      const el = document.activeElement;
+      if (!el) return false;
+      if (el.isContentEditable) el.innerText = ${JSON.stringify(text)};
+      else {
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (setter && setter.set) setter.set.call(el, ${JSON.stringify(text)}); else el.value = ${JSON.stringify(text)};
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`)
+  }
+  return surface
+}
+
+export async function submitComposer(session, submit = {}) {
+  const pattern = submit.button_regex || '发送|Send|Submit'
+  const clicked = await session.evaluate(`
+(() => {
+  const re = new RegExp(${JSON.stringify(pattern)}, 'i');
+  const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+  const usable = buttons.filter((b) => !b.disabled && !!(b.offsetWidth || b.offsetHeight));
+  const match = usable.find((b) => re.test((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')));
+  if (match) { match.click(); return { clicked: true, label: (match.innerText || '').slice(0, 40) }; }
+  return { clicked: false, candidates: usable.length };
+})()
+`)
+  if (clicked && clicked.clicked) return clicked
+  await session.call('Input.dispatchKeyEvent', {
+    type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+  })
+  await session.call('Input.dispatchKeyEvent', {
+    type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+  })
+  return { clicked: false, fallback: 'Enter' }
+}
+
+export async function composerSnapshot(session) {
+  return session.evaluate(`(() => {
+    const el = document.querySelector('[contenteditable="true"], textarea');
+    if (!el) return null;
+    const text = el.isContentEditable ? el.innerText : el.value;
+    return { length: (text || '').length, text: (text || '').slice(0, 200) };
+  })()`)
+}
+
+/* --------------------------------------------------------------- launch -- */
+
+export function launchApp(client) {
+  const { executable, arguments: args = [], env_unset: unset = [] } = client.launch || {}
+  if (!executable) throw new DriverError('LAUNCH_NOT_CONFIGURED', 'launch.executable is empty')
+  const env = { ...process.env }
+  for (const key of unset) delete env[key]
+  const child = spawn(executable, args, { detached: true, stdio: 'ignore', env, windowsHide: false })
+  child.unref()
+  return child.pid
+}
+
+export async function waitForPort(port, timeoutSeconds) {
+  const deadline = Date.now() + Math.max(1, Number(timeoutSeconds) || 20) * 1000
+  while (Date.now() < deadline) {
+    const info = await portInfo(port)
+    if (info) return info
+    await sleep(500)
+  }
+  throw new DriverError('BROWSE_PORT_CLOSED',
+    `no Chromium debugging endpoint on 127.0.0.1:${port} after ${timeoutSeconds}s`, { port })
+}
+
+export async function ensureCdpRunning(client, timeoutSeconds = 25) {
+  const info = await portInfo(client.port)
+  if (info) return { launched: false, info }
+  const pid = launchApp(client)
+  const started = Date.now()
+  try {
+    const ready = await waitForPort(client.port, timeoutSeconds)
+    return { launched: true, pid, info: ready, elapsed_ms: Date.now() - started }
+  } catch (error) {
+    throw new DriverError('BROWSE_APP_EXITED',
+      `client did not open a debugging port (pid ${pid}); check launch.env_unset`,
+      { port: client.port, pid, cause: error.code })
+  }
+}
+
+export async function injectViaCdp(client, text, options = {}) {
+  const steps = []
+  const started = Date.now()
+  const ensured = await ensureCdpRunning(client, options.launchTimeoutSeconds)
+  steps.push({ step: 'open', status: 'ok', launched: ensured.launched, pid: ensured.pid || null,
+    duration_ms: Date.now() - started })
+  const { session, target } = await attachCdp(client.port, client.target || {})
+  steps.push({ step: 'attach', status: 'ok', title: target.title, url: target.url })
+  try {
+    // Workspace first: a prompt must land in the project directory the user
+    // picked in the console, not in whatever conversation happened to be open.
+    const warnings = []
+    if (Array.isArray(client.prepare) && client.prepare.length) {
+      const prepared = await runPrepare({ session, steps: client.prepare, workdir: options.workdir })
+      for (const item of prepared.steps || []) steps.push({ step: 'prepare:' + item.step, ...item })
+      for (const item of prepared.skipped || []) {
+        steps.push({ step: 'prepare-skip:' + item.step, status: 'skipped', reason: item.reason,
+          text: item.text || item.selector })
+        warnings.push(`WORKDIR_STEP_SKIPPED:${item.step}${item.text ? ':' + item.text : ''}`)
+      }
+      if (!prepared.ok) {
+        const failed = prepared.failed || {}
+        throw new DriverError('PREPARE_FAILED',
+          `workspace preparation failed at ${failed.step}${failed.text ? ' (' + failed.text + ')' : ''}${failed.reason ? ': ' + failed.reason : ''}`,
+          { failed, steps })
+      }
+    }
+    const surface = await injectText(session, text)
+    steps.push({ step: 'inject', status: 'ok', surface })
+    const before = await composerSnapshot(session)
+    const submit = await submitComposer(session, client.submit || {})
+    steps.push({ step: 'submit', status: 'ok', submit })
+    await sleep(800)
+    const after = await composerSnapshot(session)
+    const confirmed = !after || after.length === 0 || (before && after.length < before.length)
+    steps.push({ step: 'submit-confirm', status: confirmed ? 'ok' : 'unconfirmed',
+      before, after })
+    return { steps, warnings, confirmed, target: { title: target.title, url: target.url } }
+  } finally {
+    session.close()
+  }
+}
+
+/* ------------------------------------------------------------------ CLI -- */
+
+export async function injectViaCli(client, prompt, options = {}) {
+  const { command, arguments: args = [] } = client.launch || {}
+  if (!command) throw new DriverError('LAUNCH_NOT_CONFIGURED', 'launch.command is empty')
+  // CLI 客户端一律带「全部权限」参数：每个 CLI 的开关不同，所以放在该客户端的
+  // permission.args 里（claude 是 --dangerously-skip-permissions，pi 是 --approve …）。
+  const permissionArgs = (client.permission && Array.isArray(client.permission.args))
+    ? client.permission.args
+    : []
+  const mergedArgs = [...args, ...permissionArgs.filter((item) => !args.includes(item))]
+  const rendered = mergedArgs.map((item) => String(item)
+    .replaceAll('{prompt}', prompt)
+    .replaceAll('{workdir}', options.workdir || process.cwd()))
+  const child = spawn(command, rendered, {
+    detached: true, stdio: 'ignore', shell: process.platform === 'win32', windowsHide: true,
+    // CLI clients take their working directory from the process cwd.
+    cwd: options.workdir || undefined,
+    env: { ...process.env, AGENT_SWARM_ENTRY_PROMPT: prompt, AGENT_SWARM_WORKDIR: options.workdir || '' },
+  })
+  child.unref()
+  return { steps: [{ step: 'cli-spawn', status: 'ok', pid: child.pid }], confirmed: true, pid: child.pid }
+}
+
+/** 解析 CLI 命令是否存在（Windows 用 where，POSIX 用 which）。 */
+function resolveCommand(command) {
+  if (!command) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    const probe = process.platform === 'win32' ? 'where.exe' : 'which'
+    const child = spawn(probe, [command], { windowsHide: true })
+    let out = ''
+    child.stdout?.on('data', (chunk) => { out += chunk })
+    child.on('close', (code) => resolve(code === 0 ? out.split(/\r?\n/).find(Boolean) || command : null))
+    child.on('error', () => resolve(null))
+  })
+}
+
+/* ---------------------------------------------------------------- probe -- */
+
+export async function probeClient(client) {
+  const report = { client: client.display_name, method: client.method, installed: false }
+  if (client.method === 'dsh-native') {
+    // 如实探测：宿主服务（workspaceRegistry / sessionController）是否真的拿到。
+    // 只改这一个分支，其它客户端探测逻辑保持原样。
+    const probe = await probeDshNative()
+    report.installed = true
+    report.target = probe.target
+    report.services = probe.services
+    report.permission = probe.permission
+    report.injectable = Boolean(probe.available)
+    if (!probe.available) {
+      report.reason = 'DSH_NATIVE_UNAVAILABLE'
+      report.detail = probe.missing.length
+        ? `宿主服务未装配：${probe.missing.join(', ')}`
+        : '宿主服务未装配'
+      return report
+    }
+    report.note = 'DSH 原生：工作区 → 新会话 → 完全访问 → 首条用户消息（宿主 sessionController）'
+    if (!probe.permission) report.warning = 'PERMISSION_PRESETS_UNAVAILABLE'
+    return report
+  }
+  if (client.method === 'cli') {
+    const command = (client.launch || {}).command
+    report.executable = command
+    report.permission_args = (client.permission && client.permission.args) || []
+    const resolved = await resolveCommand(command)
+    report.resolved = resolved || null
+    report.installed = Boolean(resolved)
+    report.injectable = report.installed
+    report.note = report.installed
+      ? 'CLI：启动时追加全部权限参数（permission.args）'
+      : 'CLI 未安装：命令无法解析，分发会直接失败'
+    if (!report.installed) report.reason = 'CLI_NOT_FOUND'
+    return report
+  }
+  const executable = (client.launch || {}).executable
+  try {
+    await fs.access(executable)
+    report.installed = true
+  } catch {
+    report.installed = false
+    report.reason = 'executable not found'
+    return report
+  }
+  const info = await portInfo(client.port)
+  report.port = client.port
+  report.port_open = Boolean(info)
+  if (!info) {
+    report.injectable = false
+    report.reason = 'BROWSE_PORT_CLOSED'
+    return report
+  }
+  try {
+    const { session, target } = await attachCdp(client.port, client.target || {})
+    try {
+      const surface = await session.evaluate(SURFACE_SCRIPT((client.surface || {}).selector || 'textarea'))
+      report.target = { title: target.title, url: target.url }
+      report.surface = surface
+      report.injectable = Boolean(surface && surface.ok)
+      if (!report.injectable) report.reason = 'SURFACE_NOT_FOUND'
+    } finally {
+      session.close()
+    }
+  } catch (error) {
+    report.injectable = false
+    report.reason = error.code || 'CDP_FAILED'
+    report.detail = error.message
+  }
+  return report
+}
