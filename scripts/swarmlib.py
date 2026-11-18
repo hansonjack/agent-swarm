@@ -225,7 +225,7 @@ import unicodedata
 # Constants
 # --------------------------------------------------------------------------- #
 
-SKILL_VERSION = "1.14.0"
+SKILL_VERSION = "1.15.0"
 SKILL_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
 SCHEMAS_DIR = SKILL_ROOT / "schemas"
@@ -4833,6 +4833,10 @@ def add_common_args(parser, suppressed=False):
                         help="client name (env AGENT_SWARM_CLIENT)")
     parser.add_argument("--session", default=default, metavar="ID",
                         help="session id (env AGENT_SWARM_SESSION)")
+    parser.add_argument("--trace-id", dest="trace_id", default=default,
+                        metavar="ID",
+                        help="v1.15: opaque correlation id echoed into events "
+                             "(env AGENT_SWARM_TRACE_ID)")
     parser.add_argument("--json", action="store_true", default=flag_default,
                         help="machine-readable stdout")
     parser.add_argument("--quiet", action="store_true", default=flag_default,
@@ -4891,6 +4895,9 @@ class Ctx(object):
         self.json_mode = bool(getattr(args, "json", False))
         self.quiet = bool(getattr(args, "quiet", False))
         self._config = None
+        # v1.15: opaque correlation id from the console; no behaviour depends on it.
+        self.trace_id = (getattr(args, "trace_id", None)
+                         or os.environ.get("AGENT_SWARM_TRACE_ID") or "")
 
     @property
     def client(self):

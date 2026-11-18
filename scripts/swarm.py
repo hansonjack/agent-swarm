@@ -55,6 +55,20 @@ if mode == "excl":
 sys.exit(9)
 """
 
+SUPPORTED_COMMANDS = [
+    "init", "doctor", "status", "agents", "deadline", "session-guard",
+    "duplicates", "recover", "monitor", "eval", "watchdog", "capabilities",
+    "enter", "update", "search", "create", "split", "transition", "lint",
+    "claim", "start", "renew", "release", "drop", "takeover",
+    "submit", "verify", "reject", "ask", "answer", "cancel",
+    "note", "snapshot", "read", "grep", "unfold",
+    "emit", "decision", "handoff",
+    "platform", "vote", "finish",
+    "checkpoint", "yield", "take", "handover-status",
+    "invariants", "model-check", "contract", "differential",
+    "collect", "detect", "propose",
+]
+
 SCHEMA_NAMES = [
     "project", "task", "event", "claim", "delivery",
     "agent", "handoff", "decision", "pheromone", "config", "note",
@@ -1401,6 +1415,38 @@ def cmd_version(args, ctx):
 # CLI
 # --------------------------------------------------------------------------- #
 
+CONTRACT_VERSION = 1
+CONSOLE_FEATURES = {
+    "trace_id": True,
+    "cwd_in_join": True,
+    "checkpoint": True,
+    "handover": True,
+    "watchdog": True,
+    "verify_tools": ["invariants", "model-check", "contract", "differential"],
+    "distribute": "plugin",  # v2: the console owns client-skill distribution
+    "input": "plugin",       # v2: the console owns injection
+}
+
+
+def cmd_capabilities(args, ctx):
+    """What this skill version promises to a console, and what it does not."""
+    data = {
+        "skill_version": lib.SKILL_VERSION,
+        "contract_version": CONTRACT_VERSION,
+        "commands": sorted(SUPPORTED_COMMANDS),
+        "features": dict(CONSOLE_FEATURES),
+        "schemas": sorted(name for name in SCHEMA_NAMES),
+        "exit_codes": {"ok": 0, "usage": lib.EXIT_USAGE,
+                       "conflict": lib.EXIT_CONFLICT,
+                       "not_found": lib.EXIT_NOT_FOUND,
+                       "policy": lib.EXIT_POLICY,
+                       "internal": lib.EXIT_INTERNAL},
+    }
+    return lib.Result("swarm.capabilities", None, data,
+                      ["agent-swarm %s (contract %d)"
+                       % (lib.SKILL_VERSION, CONTRACT_VERSION)])
+
+
 def cmd_watchdog(args, ctx):
     """v1.14: yield tasks whose holder stopped checkpointing.
 
@@ -1575,6 +1621,11 @@ def add_subcommands(subparsers, top):
     in_dispatch.add_argument("--verify-timeout", dest="verify_timeout", type=float)
     in_dispatch.set_defaults(handler=cmd_input)
     input_cmd.set_defaults(handler=cmd_input)
+    capabilities = lib.add_subcommand(
+        subparsers, "capabilities",
+        "v1.15: machine-readable contract for the console plugin")
+    capabilities.set_defaults(handler=cmd_capabilities)
+
     status = lib.add_subcommand(subparsers, "status", "board summary")
     status.set_defaults(handler=cmd_status)
 

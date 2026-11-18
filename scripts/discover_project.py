@@ -1962,13 +1962,19 @@ def cmd_enter(args, ctx):
                        "joined as %s (%s)" % (agent, ctx.client),
                        details={"capabilities": agent_doc.get("capabilities") or [],
                                 "max_concurrency":
-                                    agent_doc.get("max_concurrency")},
+                                    agent_doc.get("max_concurrency"),
+                                # v1.15: the console verifies the client opened the
+                                # same project directory as the launch.
+                                "cwd": os.getcwd()},
                        config=config)
     else:
         lib.emit_event(pdir, project_id, agent, ctx.client, ctx.session_id,
                        "agent.heartbeat",
                        "re-entered as %s (%s)" % (agent, ctx.client),
-                       details={"goal_key": goal_key}, config=config)
+                       details={"goal_key": goal_key,
+                                "cwd": os.getcwd(),
+                                "trace_id": getattr(ctx, "trace_id", "") or ""},
+                       config=config)
 
     # v1.2: a completed project is terminal for clients: keep the heartbeat
     # above, but never plan, claim or create work; tell the client to end.
