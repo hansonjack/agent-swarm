@@ -55,7 +55,7 @@ ZCode「项目」、WorkBuddy「分组」、豆包「项目」里都用同一个
 | pi | `--approve` | 信任项目本地文件 |
 | codex | `--dangerously-bypass-approvals-and-sandbox` | 跳过审批与沙箱 |
 | opencode | `--auto` | 自动放行 |
-| agv | `--yes --dangerously-skip-permissions` | CLI agent 全权限（安装后按 `agv --help` 校准） |
+| agy | `--yes --dangerously-skip-permissions` | CLI agent 全权限（安装后按 `agy --help` 校准） |
 
 CDP 客户端（ZCode / WorkBuddy / 豆包）走 UI 里的权限控件：
 

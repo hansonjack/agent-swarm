@@ -118,10 +118,10 @@ export function defaultClients() {
       // 全部权限：--auto 自动放行
       permission: { args: ['--auto'] },
     },
-    agv: {
-      display_name: 'AGV', method: 'cli', enabled: false,
-      launch: { command: 'agv', arguments: ['{prompt}'] },
-      // 全部权限：CLI 客户端一律全权限启动（AGV 安装后按 agv --help 校准具体开关）
+    agy: {
+      display_name: 'AGY', method: 'cli', enabled: false,
+      launch: { command: 'agy', arguments: ['{prompt}'] },
+      // 全部权限：CLI 客户端一律全权限启动（agy 安装后按 agy --help 校准具体开关）
       permission: { args: ['--yes', '--dangerously-skip-permissions'] },
     },
     doubao: {
