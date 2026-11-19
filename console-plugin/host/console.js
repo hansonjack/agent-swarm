@@ -77,6 +77,36 @@ export function expectedProjectId(goal) {
   return 'P-goal-' + goalKeyOf(goal).slice(0, 12)
 }
 
+/** project_id → 插件里选的工作目录（用户能认的"项目目录"）。 */
+function workdirMapFile() {
+  return path.join(dataDir(), 'project-workdirs.json')
+}
+
+export async function readWorkdirMap() {
+  try {
+    const text = await fs.readFile(workdirMapFile(), 'utf8')
+    const doc = JSON.parse(text)
+    return doc && typeof doc === 'object' ? doc : {}
+  } catch {
+    return {}
+  }
+}
+
+async function rememberWorkdir(projectId, workdir, extra = {}) {
+  if (!projectId || !workdir) return
+  try {
+    const map = await readWorkdirMap()
+    map[projectId] = {
+      workdir,
+      base: path.basename(workdir),
+      at: nowIso(),
+      ...extra,
+    }
+    await fs.mkdir(dataDir(), { recursive: true })
+    await fs.writeFile(workdirMapFile(), JSON.stringify(map, null, 2), 'utf8')
+  } catch { /* 记录失败不影响分发 */ }
+}
+
 export function dataDir() {
   return DEFAULT_DATA_DIR
 }
@@ -169,7 +199,7 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
     const attemptId = 'A1'
     const base = { trace_id: trace, attempt_id: attemptId, client_id: clientId, ts: nowIso() }
     try {
-      await appendJsonl(stepFile, { ...base, step: 'dispatch.start', prompt })
+      await appendJsonl(stepFile, { ...base, step: 'dispatch.start', prompt, workdir: checkedWorkdir || null })
       const result = client.method === 'cli'
         ? await injectViaCli(client, prompt, { workdir: checkedWorkdir, traceId: trace, clientId })
         : client.method === 'dsh-native'
@@ -299,6 +329,14 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
     }
   }
 
+  // 把「本次分发验证到的项目」与「插件里选的目录」记下来，供列表页显示"项目目录"
+  if (!dryRun && checkedWorkdir) {
+    const seenProjects = new Set(Object.values(states).map((v) => v && v.project_id).filter(Boolean))
+    for (const projectId of seenProjects) {
+      await rememberWorkdir(projectId, checkedWorkdir, { trace_id: trace })
+    }
+  }
+
   const joined = Object.entries(states).filter(([, v]) => v.state === 'JOINED').map(([k]) => k)
   const failed = Object.entries(states)
     .filter(([, v]) => ['FAILED', 'INPUT_UNCERTAIN'].includes(v.state)).map(([k]) => k)
@@ -331,6 +369,13 @@ export async function overview() {
     if (tb !== ta) return tb - ta
     return String(a.project_id).localeCompare(String(b.project_id))
   })
+  // 附加"项目目录"：控制台分发时记录的工作目录（swarm 的 cwd 常是技能目录，不能直接用）
+  const workdirMap = await readWorkdirMap()
+  for (const project of projects) {
+    const known = workdirMap[project.project_id]
+    project.workdir = known ? known.workdir : null
+    project.workdir_base = known ? (known.base || null) : null
+  }
   return {
     ok: true,
     skill: caps,

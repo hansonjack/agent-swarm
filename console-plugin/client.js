@@ -181,14 +181,6 @@ window.__ModuleLoader__.load({
         } catch (problem) { setError(problem.message) } finally { setBusy(false) }
       }
 
-      // 倒序：最近更新的项目排最前（后端也排，这里兜底老版本 host）
-      const sortedProjects = [...(data.projects || [])].sort((a, b) => {
-        const ta = Date.parse(a.updated_at || a.created_at || '') || 0
-        const tb = Date.parse(b.updated_at || b.created_at || '') || 0
-        if (tb !== ta) return tb - ta
-        return String(a.project_id).localeCompare(String(b.project_id))
-      })
-
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('div', { style: styles.composer },
           h('div', { style: styles.composerTop },
@@ -496,6 +488,13 @@ window.__ModuleLoader__.load({
       }
       if (error) return h('div', { style: { color: '#b3261e' } }, error)
       if (!data) return h('div', null, '加载中…')
+      // 倒序：最近更新的项目排最前（后端也排，这里兜底老版本 host）
+      const sortedProjects = [...(data.projects || [])].sort((a, b) => {
+        const ta = Date.parse(a.updated_at || a.created_at || '') || 0
+        const tb = Date.parse(b.updated_at || b.created_at || '') || 0
+        if (tb !== ta) return tb - ta
+        return String(a.project_id).localeCompare(String(b.project_id))
+      })
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('div', { style: styles.card },
           h('div', { style: { fontWeight: 600 } }, `项目（${(data.projects || []).length}）· 点击项目查看任务详情`),
@@ -505,6 +504,10 @@ window.__ModuleLoader__.load({
             onRowClick: (row) => setSelected(row.project_id),
             columns: [
               ['project_id', '项目'],
+              // 用户要的：一眼看到这个蜂群对应的项目目录（悬停看完整路径）
+              ['workdir_base', '项目目录', (row) => (row.workdir_base
+                ? h('span', { title: row.workdir || '', style: { fontFamily: 'monospace' } }, row.workdir_base)
+                : h('span', { style: { opacity: 0.45 } }, '—'))],
               // 用户要的那一列：插件里输入的目标，原文完整显示（自动换行），悬停可看全文。
               ['goal', '目标（插件输入）', (row) => h('span', {
                 title: row.goal || '',
