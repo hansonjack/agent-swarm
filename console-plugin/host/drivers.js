@@ -855,22 +855,37 @@ export async function waitForPort(port, timeoutSeconds) {
 export async function ensureCdpRunning(client, timeoutSeconds = 90) {
   const info = await portInfo(client.port)
   if (info) return { launched: false, info, already_running: true }
-  // 应用已经在跑（单实例锁）但没开调试端口：再启动也只会退出，直说清楚让用户先关掉。
+
+  // 应用已在运行（单实例锁）但没开调试端口：再启动只会退出，端口永远不会开。
+  // 默认策略：自动重启接管（先温和关闭，必要时强杀），可用 restart_if_running=false 关闭。
   const running = appProcesses(client)
+  let restarted = false
   if (running.length) {
-    throw new DriverError('APP_RUNNING_WITHOUT_DEBUG_PORT',
-      '应用已在运行但没有开启调试端口（pid ' + running.join(',') + '）：请先完全退出该应用，再由控制台启动',
-      { port: client.port, pids: running })
+    if (!(client.launch && client.launch.restart_if_running === false)) {
+      killAppProcesses(running)
+      await sleep(2500)
+      const still = appProcesses(client)
+      if (still.length) {
+        forceKillAppProcesses(still)
+        await sleep(2000)
+      }
+      restarted = true
+    } else {
+      throw new DriverError('APP_RUNNING_WITHOUT_DEBUG_PORT',
+        '应用已在运行但没有开启调试端口（pid ' + running.join(',') + '）：请先完全退出该应用，或允许自动重启接管',
+        { port: client.port, pids: running })
+    }
   }
+
   const pid = launchApp(client)
   const started = Date.now()
   try {
     const ready = await waitForPort(client.port, timeoutSeconds)
-    return { launched: true, pid, info: ready, elapsed_ms: Date.now() - started }
+    return { launched: true, pid, info: ready, restarted, killed: running, elapsed_ms: Date.now() - started }
   } catch (error) {
     throw new DriverError('BROWSE_APP_EXITED',
       'client did not open a debugging port within ' + timeoutSeconds + 's (pid ' + pid + '); check launch.env_unset',
-      { port: client.port, pid, cause: error.code })
+      { port: client.port, pid, restarted, cause: error.code })
   }
 }
 
@@ -889,6 +904,31 @@ function appProcesses(client) {
   } catch {
     return []
   }
+
+}
+
+/**
+ * 关闭已在运行的应用实例（先温和 /T，等待退出，必要时 /F）。
+ * 只在「应用在跑但没开调试端口」时使用：单实例锁会让新启动不再开端口。
+ */
+function killAppProcesses(pids) {
+  const killed = []
+  for (const pid of pids) {
+    try {
+      execFileSync('taskkill', ['/PID', String(pid), '/T'], { encoding: 'utf8', windowsHide: true, timeout: 8000 })
+      killed.push(pid)
+    } catch { /* 已退出或无权限，下一步用 /F */ }
+  }
+  return killed
+}
+
+function forceKillAppProcesses(pids) {
+  for (const pid of pids) {
+    try {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { encoding: 'utf8', windowsHide: true, timeout: 8000 })
+    } catch { /* ignore */ }
+  }
+
 }
 
 /** 轮询等待 CDP 页面出现且能匹配 target 规则（客户端启动早期可能只有 splash 页）。 */
@@ -939,7 +979,8 @@ export async function injectViaCdp(client, text, options = {}) {
   // 客户端 ready.port_timeout_seconds 优先（桌面应用启动慢，inject_timeout 20s 不够）
   const ensured = await ensureCdpRunning(client, readies.port_timeout_seconds || options.launchTimeoutSeconds)
   steps.push({ step: 'open', status: 'ok', launched: ensured.launched,
-    already_running: Boolean(ensured.already_running), pid: ensured.pid || null,
+    already_running: Boolean(ensured.already_running), restarted: Boolean(ensured.restarted),
+    killed: ensured.killed || null, pid: ensured.pid || null,
     duration_ms: Date.now() - started })
 
   // 2) 等页面出现并匹配 target 规则（启动早期只有 splash 页时不能动手）
