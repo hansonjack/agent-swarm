@@ -498,8 +498,8 @@ export async function overview() {
 export async function listClients(options = {}) {
   const home = resolveHome()
   const config = await loadConfig(dataDir())
-  const reports = []
-  for (const [id, client] of Object.entries(config.clients)) {
+  // 并行探测：串行时 10 个客户端（含 3 个 CDP attach）要 1s+；并行后接近最慢的那一个。
+  const reports = await Promise.all(Object.entries(config.clients).map(async ([id, client]) => {
     const report = { id, enabled: client.enabled, method: client.method,
       port: client.port || null, name: client.display_name }
     try {
@@ -509,8 +509,8 @@ export async function listClients(options = {}) {
       report.reason = error.code || 'PROBE_FAILED'
       report.detail = error.message
     }
-    reports.push(report)
-  }
+    return report
+  }))
   return { home, clients: reports, config }
 }
 

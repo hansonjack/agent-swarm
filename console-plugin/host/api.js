@@ -12,25 +12,45 @@ import { listDshWorkspaces } from './dsh-native.js'
 import { readProjectDetail } from './projects.js'
 
 const CLI_CHECK_MEMO = new Map()
+const CLI_CHECK_INFLIGHT = new Map()
+const CLI_CHECK_TTL_MS = 10 * 60 * 1000
 
-// 健康页会多次刷新：自检结果缓存 10 分钟，避免反复拉起 CLI。
-async function checkCliCached(client) {
-  const key = client.id || (client.launch && client.launch.command)
-  const cached = CLI_CHECK_MEMO.get(key)
-  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.value
-  const value = await checkCli(client, dataDir())
-  CLI_CHECK_MEMO.set(key, { at: Date.now(), value })
-  return value
+const cliKey = (client) => client.id || (client.launch && client.launch.command) || 'cli'
+
+/** 真跑一次自检并写缓存；同一客户端的并发请求共用一次进程。 */
+function refreshCliCheck(client) {
+  const key = cliKey(client)
+  if (CLI_CHECK_INFLIGHT.has(key)) return CLI_CHECK_INFLIGHT.get(key)
+  const promise = checkCli(client, dataDir())
+    .then((value) => { CLI_CHECK_MEMO.set(key, { at: Date.now(), value }); return value })
+    .catch((error) => {
+      const value = { ok: false, client: key, reason: 'CHECK_ERROR', message: String(error && error.message || error) }
+      CLI_CHECK_MEMO.set(key, { at: Date.now(), value })
+      return value
+    })
+    .finally(() => { CLI_CHECK_INFLIGHT.delete(key) })
+  CLI_CHECK_INFLIGHT.set(key, promise)
+  return promise
 }
 
-// 「全部客户端自检」也走缓存：串行拉起 5 个 CLI 要 ~2 分钟，不能被刷新按钮反复触发。
-async function checkAllClientsCached(config) {
-  const checks = {}
-  for (const [id, client] of Object.entries(config.clients || {})) {
-    if (client.method !== 'cli') continue
-    checks[id] = await checkCliCached({ ...client, id })
+/**
+ * stale-while-revalidate：
+ *   - 有缓存（即使过期）→ 立刻返回旧结果，后台刷新（UI 永不卡住）
+ *   - 无缓存 → 只能等这一次
+ */
+async function checkCliCached(client) {
+  const key = cliKey(client)
+  const cached = CLI_CHECK_MEMO.get(key)
+  if (cached) {
+    if (Date.now() - cached.at >= CLI_CHECK_TTL_MS) refreshCliCheck(client).catch(() => {})
+    return cached.value
   }
-  return checks
+  return refreshCliCheck(client)
+}
+
+/** 显式自检（按钮）：强制重跑并等结果。 */
+async function checkCliForced(client) {
+  return refreshCliCheck(client)
 }
 
 function json(status, body) {
@@ -95,9 +115,15 @@ export function createApi({ ctx, home }) {
       if (id) {
         const client = config.clients[id]
         if (!client) throw Object.assign(new Error('unknown client: ' + id), { code: 'USAGE' })
-        return { checks: { [id]: await checkCli({ ...client, id }, dataDir()) } }
+        return { checks: { [id]: await checkCliForced({ ...client, id }) } }
       }
-      return { checks: await checkAllClientsCached(config) }
+      // 显式点「跑自检」= 强制重跑；缓存只服务自动路径（面板首屏、分发闸门）。
+      const checks = {}
+      for (const [clientId, client] of Object.entries(config.clients || {})) {
+        if (client.method !== 'cli') continue
+        checks[clientId] = await checkCliForced({ ...client, id: clientId })
+      }
+      return { checks }
     },
     'GET /cli/checks': async () => readCliChecks(dataDir()),
     // 竞选溯源（只读）：每轮的 状态/参选文档/选票/计票/digest 全量来自技能侧落盘文件。

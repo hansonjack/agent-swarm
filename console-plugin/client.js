@@ -718,25 +718,46 @@ window.__ModuleLoader__.load({
 
     function HealthTab() {
       const [data, setData] = useState(null)
+      const [checks, setChecks] = useState(null)
       const [error, setError] = useState('')
       const [busy, setBusy] = useState(false)
-      async function run() {
+      // 首屏：探测（cli_check=0，~1s）+ 上次落盘的自检证据（/cli/checks，~3ms）。
+      // 绝不在这里跑真自检——那要 30~40s。
+      async function load() {
         setBusy(true); setError('')
-        try { setData(await call('/clients')) } catch (problem) { setError(problem.message) } finally { setBusy(false) }
+        try {
+          const [probe, evidence] = await Promise.all([
+            call('/clients?cli_check=0'),
+            call('/cli/checks').catch(() => ({ checks: {} })),
+          ])
+          setData(probe)
+          setChecks(evidence)
+        } catch (problem) { setError(problem.message) } finally { setBusy(false) }
       }
-      useEffect(() => { run() }, [])
+      // 「跑自检」：真跑（强制刷新），完成后取回证据。
+      async function runChecks() {
+        setBusy(true); setError('')
+        try {
+          await call('/cli/check')
+          setChecks(await call('/cli/checks').catch(() => ({ checks: {} })))
+        } catch (problem) { setError(problem.message) } finally { setBusy(false) }
+      }
+      useEffect(() => { load() }, [])
       if (error) return h('div', { style: { color: '#b3261e' } }, error)
       if (!data) return h('div', null, busy ? '检测中…' : '加载中…')
       return h('div', { style: styles.card },
         h('div', { style: styles.row },
           h('strong', null, `环境健康（${data.clients.filter((client) => client.injectable).length}/${data.clients.length} 可注入）`),
-          h('button', { style: styles.ghost, onClick: run, disabled: busy }, busy ? '检测中…' : '重新检测')),
+          h('button', { style: styles.ghost, onClick: load, disabled: busy }, busy ? '检测中…' : '重新检测')),
         h('div', { style: { opacity: 0.65, fontSize: 12 } },
           'CLI 客户端必须通过「--version 真跑」自检才允许分发；未通过/过期会被分发闸门拦截。'),
         h('div', { style: styles.row },
-          h('button', { style: styles.ghost, disabled: busy,
-            onClick: async () => { setBusy(true); try { await call('/cli/check') } catch (problem) { setError(problem.message) } finally { run() } } },
-            busy ? '自检中…' : '跑 CLI 自检（--version）')),
+          h('button', { style: styles.ghost, onClick: runChecks, disabled: busy },
+            busy ? '自检中…' : '跑 CLI 自检（--version + 真跑）'),
+          h('span', { style: { fontSize: 12, opacity: 0.6 } },
+            checks && checks.updated_at
+              ? ('上次自检: ' + String(checks.updated_at).replace('T', ' ').slice(0, 19))
+              : '还没有自检记录')),
         h(Table, {
           columns: [['name', '客户端'], ['method', '方法'], ['installed', '已安装'],
             ['port_open', '端口'], ['cli_version', '自检版本'], ['injectable', '可注入'], ['reason', '原因']],
@@ -746,11 +767,20 @@ window.__ModuleLoader__.load({
             port_open: client.port ? (client.port_open ? '通' : '未开') : '—',
             injectable: client.injectable ? '是' : '否',
             reason: client.reason || (client.surface ? 'surface ok' : ''),
-          cli_version: client.cli_check
-            ? (client.cli_check.ok
-              ? ('v' + String(client.cli_check.output || '').split('\n')[0].slice(0, 18) + ' · exit ' + client.cli_check.exit_code + ' · ' + client.cli_check.plan)
-              : ('自检失败: ' + (client.reason || 'UNKNOWN')))
-            : (client.method === 'cli' ? '未自检' : '—'),
+          cli_version: (() => {
+            const entry = checks && checks.checks ? checks.checks[client.id] : null
+            if (!entry) return client.method === 'cli' ? '未自检' : '—'
+            const stages = entry.stages || {}
+            const smoke = stages.smoke || entry.smoke || null
+            const version = stages.version || entry.version || null
+            const when = entry.checked_at ? String(entry.checked_at).slice(11, 19) : ''
+            if (smoke && smoke.ok) {
+              const out = String(smoke.output || (version && version.output) || '').split('\n')[0].slice(0, 18)
+              return 'v' + out + ' · 真跑通过 ' + when
+            }
+            if (version && version.ok) return '版本通过（未真跑） ' + when
+            return '自检失败: ' + ((smoke && (smoke.reason || smoke.exit_code)) || 'UNKNOWN') + ' ' + when
+          })(),
           })),
         }))
     }
@@ -946,8 +976,10 @@ window.__ModuleLoader__.load({
         }).catch(() => {})
       }, [])
 
+      // 首屏只要配置和「装没装」，不要等 CLI 自检（首跑 30~40s 会卡住整个面板）。
+      // 自检证据在「健康」页按需查看/按需触发。
       const reload = useCallback(() => {
-        call('/clients').then((data) => setConfig(data.config)).catch((problem) => setError(problem.message))
+        call('/clients?cli_check=0').then((data) => setConfig(data.config)).catch((problem) => setError(problem.message))
       }, [])
       useEffect(() => { reload() }, [reload])
 
