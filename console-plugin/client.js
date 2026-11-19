@@ -220,9 +220,41 @@ window.__ModuleLoader__.load({
             h('td', { key, style: styles.td }, render ? render(row) : (row[key] ?? '')))))))
     }
 
+    const pad2 = (n) => String(n).padStart(2, '0')
+
+    /**
+     * 统一时间显示：技能侧所有时间戳都是 UTC ISO（...Z），这里一律转成本机时区，
+     * 输出 'YYYY-MM-DD HH:mm:ss'。无时区信息的裸时间按 UTC 解释（技能侧就是这么写的）。
+     */
     function fmtTime(value) {
       if (!value) return '—'
-      return String(value).replace('T', ' ').replace(/\.\d+Z$/, '').replace(/Z$/, '')
+      let date = null
+      if (value instanceof Date) {
+        date = value
+      } else if (typeof value === 'number') {
+        date = new Date(value)
+      } else {
+        const raw = String(value).trim()
+        // '2026-11-19 10:51' 这种 MySQL 风格：补 T 再按 UTC 解析
+        const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(raw) ? raw.replace(' ', 'T') + 'Z' : raw
+        date = new Date(normalized)
+      }
+      if (!date || Number.isNaN(date.getTime())) return String(value)
+      return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate())
+        + ' ' + pad2(date.getHours()) + ':' + pad2(date.getMinutes()) + ':' + pad2(date.getSeconds())
+    }
+
+    /** 文本里内嵌的 ISO-8601 UTC 时间（...Z）一律换成本机时区写法。 */
+    const ISO_UTC_RE = /(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z/g
+    function fmtText(value) {
+      if (value == null) return ''
+      return String(value).replace(ISO_UTC_RE, (match, y, mo, d, h, mi, s) => fmtTime(`${y}-${mo}-${d}T${h}:${mi}:${s}Z`))
+    }
+
+    /** 只有时分秒（进度/自检这类当天信息）。 */
+    function fmtClock(value) {
+      const full = fmtTime(value)
+      return full.length >= 19 ? full.slice(11, 19) : full
     }
 
     function person(agentId, client) {
@@ -686,7 +718,7 @@ window.__ModuleLoader__.load({
               + `${claim.release_reason ? ` · ${claim.release_reason}` : ''}`
               + `${claim.takeover_of ? ` · 接管 ${claim.takeover_of}` : ''}`)))) : null,
         task.events.length ? box('任务事件（最近）', h('pre', { style: styles.pre },
-          task.events.map((event) => `${fmtTime(event.ts)}  ${event.type}  ${event.client || ''} ${event.agent_id || ''}  ${event.summary || ''}`).join('\n'))) : null,
+          task.events.map((event) => `${fmtTime(event.ts)}  ${event.type}  ${event.client || ''} ${event.agent_id || ''}  ${fmtText(event.summary)}`).join('\n'))) : null,
         delivery && delivery.known_limits.length ? box('已知限制', list(delivery.known_limits)) : null,
         delivery && delivery.follow_ups.length ? box('后续', list(delivery.follow_ups)) : null,
       )
@@ -772,7 +804,7 @@ window.__ModuleLoader__.load({
                 task.independent_verify
                   ? h('span', { style: { ...styles.tag('ok'), marginLeft: 6 } }, '独立')
                   : null),
-              h('td', { style: { ...styles.td, fontSize: 12, opacity: 0.7 } }, fmtTime(task.updated_at))),
+              h('td', { style: { ...styles.td, fontSize: 12, opacity: 0.7, whiteSpace: 'nowrap' } }, fmtTime(task.updated_at))),
               openTask === task.task_id
                 ? h('tr', { key: `${task.task_id}-detail` },
                   h('td', { colSpan: 6, style: { ...styles.td, background: 'var(--dsw-alias-bg-layer-2, #fafafa)' } },
@@ -795,7 +827,7 @@ window.__ModuleLoader__.load({
           h('strong', null, '项目事件（最近）'),
           h('pre', { style: styles.pre },
             data.project_events.map((event) =>
-              `${fmtTime(event.ts)}  ${event.type}  ${event.client || ''} ${event.agent_id || ''}  ${event.summary || ''}`).join('\n'))) : null,
+              `${fmtTime(event.ts)}  ${event.type}  ${event.client || ''} ${event.agent_id || ''}  ${fmtText(event.summary)}`).join('\n'))) : null,
       )
     }
 
@@ -900,7 +932,7 @@ window.__ModuleLoader__.load({
             busy ? '自检中…' : '跑 CLI 自检（--version + 真跑）'),
           h('span', { style: { fontSize: 12, opacity: 0.6 } },
             checks && checks.updated_at
-              ? ('上次自检: ' + String(checks.updated_at).replace('T', ' ').slice(0, 19))
+              ? ('上次自检: ' + fmtTime(checks.updated_at))
               : '还没有自检记录')),
         h(Table, {
           columns: [['name', '客户端'], ['method', '方法'], ['installed', '已安装'],
@@ -917,7 +949,7 @@ window.__ModuleLoader__.load({
             const stages = entry.stages || {}
             const smoke = stages.smoke || entry.smoke || null
             const version = stages.version || entry.version || null
-            const when = entry.checked_at ? String(entry.checked_at).slice(11, 19) : ''
+            const when = entry.checked_at ? fmtClock(entry.checked_at) : ''
             if (smoke && smoke.ok) {
               const out = String(smoke.output || (version && version.output) || '').split('\n')[0].slice(0, 18)
               return 'v' + out + ' · 真跑通过 ' + when
@@ -948,11 +980,11 @@ window.__ModuleLoader__.load({
         h('div', { style: styles.card },
           h('strong', null, '分发步骤（插件侧）'),
           h('div', { style: styles.pre }, (data.steps || []).map((step) =>
-            `${step.ts} ${step.client_id} ${step.step} ${step.status || ''} ${step.code || ''}`).join('\n') || '（无）')),
+            `${fmtTime(step.ts)} ${step.client_id || ''} ${step.step} ${step.status || ''} ${step.code || ''}`).join('\n') || '（无）')),
         h('div', { style: styles.card },
           h('strong', null, '项目事件（共识层）'),
           h('div', { style: styles.pre }, (data.events || []).map((event) =>
-            `${event.ts} ${event.client || ''} ${event.type} ${event.task_id || ''} ${event.summary || ''}`).join('\n') || '（无）')),
+            `${fmtTime(event.ts)} ${event.client || ''} ${event.type} ${event.task_id || ''} ${fmtText(event.summary)}`).join('\n') || '（无）')),
       )
     }
 
@@ -993,7 +1025,7 @@ window.__ModuleLoader__.load({
             round.result ? h('span', { style: styles.tag(stateColor('ok')) },
               '胜出: ' + (round.result.winner_client || '?') + '（' + (round.result.method || '?') + '）') : null,
             h('span', { style: { opacity: 0.6, fontSize: 12 } },
-              '发起 ' + ((round.election && round.election.opened_by) || '?') + ' @ ' + ((round.election && round.election.opened_at) || '?'))),
+              '发起 ' + ((round.election && round.election.opened_by) || '?') + ' @ ' + ((round.election && fmtTime(round.election.opened_at)) || '?'))),
           h('div', { style: styles.row },
             h('span', { style: { opacity: 0.6, fontSize: 12 } },
               '窗口: 竞选至 ' + ((round.election && round.election.campaign_deadline) || '-')
@@ -1002,7 +1034,7 @@ window.__ModuleLoader__.load({
             ['tasks', '任务数'], ['outcomes', '产出条目'], ['rationale', '参选理由']],
             rows: round.platforms, empty: '本轮无参选文档（acclamation / fallback：单候选或未交 platform）' }),
           h(Table, { columns: [['voter_client', '投票客户端'], ['voted_for', '投给'],
-            ['reason', '理由'], ['voted_at', '时间']],
+            ['reason', '理由'], ['voted_at', '时间', (row) => fmtTime(row.voted_at)]],
             rows: round.ballots, empty: '本轮无选票（未进入投票环节，见当选方式）' }),
           round.result ? h('div', { style: styles.row },
             h('span', { style: { opacity: 0.6, fontSize: 12 } }, '计票 tally:'),
@@ -1014,7 +1046,7 @@ window.__ModuleLoader__.load({
           round.events.length ? h('div', null,
             h('div', { style: { fontWeight: 600 } }, '竞选事件轨迹'),
             h('pre', { style: styles.pre },
-              round.events.map((event) => event.ts + '  ' + event.type + '  ' + (event.agent_id || '') + '  ' + (event.summary || '')).join('\n'))) : null,
+              round.events.map((event) => fmtTime(event.ts) + '  ' + event.type + '  ' + (event.agent_id || '') + '  ' + fmtText(event.summary)).join('\n'))) : null,
         )))
     }
 
