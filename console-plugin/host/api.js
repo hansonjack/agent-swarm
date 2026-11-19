@@ -6,6 +6,7 @@ import {
 import { loadConfig, saveConfig } from './config.js'
 import { dataDir } from './console.js'
 import { pickFolder } from './drivers.js'
+import { readElections } from './election.js'
 
 function json(status, body) {
   return new Response(JSON.stringify(body), {
@@ -44,6 +45,18 @@ export function createApi({ ctx, home }) {
     'GET /config': async () => ({ config: await loadConfig(dataDir()) }),
     'POST /config': async (_url, payload) => ({ config: await saveConfig(dataDir(), payload) }),
     'GET /capabilities': async () => ({ ok: true, home }),
+    // 竞选溯源（只读）：每轮的 状态/参选文档/选票/计票/digest 全量来自技能侧落盘文件。
+    'GET /elections': async (url) => {
+      const project = url.searchParams.get('project')
+      if (!project) throw Object.assign(new Error('project is required'), { code: 'USAGE' })
+      return { project, rounds: await readElections(project) }
+    },
+    'GET /elections/trace': async (url) => {
+      const project = url.searchParams.get('project')
+      if (!project) throw Object.assign(new Error('project is required'), { code: 'USAGE' })
+      const rounds = await readElections(project)
+      return { project, rounds: rounds.map((round) => ({ round: round.round, events: round.events })) }
+    },
     // 输入框上方的「工作目录」选择器：弹原生文件夹对话框，返回用户选中的绝对路径。
     'POST /pick-folder': async (_url, payload) => pickFolder(payload.initial || payload.workdir, {
       title: payload.title,

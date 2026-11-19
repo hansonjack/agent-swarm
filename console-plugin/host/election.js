@@ -61,6 +61,15 @@ export async function readElections(projectId) {
     } catch { /* no ballots dir */ }
     rounds.push({
       round, election, result, platforms, ballots, events: [],
+      // 统一摘要字段：result_digest 写在 election.json，platforms/ballots 摘要在 result.json。
+      // 消费者不需要知道文件布局，直接读 digests 即可复算防篡改。
+      digests: {
+        result: (election && election.result_digest) || (result && result.result_digest) || null,
+        platforms: (result && result.platforms_digest) || null,
+        ballots: (result && result.ballots_digest) || null,
+      },
+      sealed_by: (result && result.sealed_by) || null,
+      sealed_at: (result && result.sealed_at) || (election && election.sealed_at) || null,
       platforms_dir: platformsDir,
       ballots_dir: ballotsDir,
     })
