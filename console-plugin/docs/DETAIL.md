@@ -152,7 +152,7 @@ spawn 统一 `detached: true` + `windowsHide: true`，stdio 重定向到
 |---|---|---|---|---|
 | pi | 1.4.0 | 哨兵通过 | JOINED | ✅ 启用 |
 | opencode | v2.3.2 | 哨兵通过 | JOINED | ✅ 启用 |
-| claude_code | 2.1.314 | 哨兵通过 | `/agent-swarm` prompt 挂起 >100s 无输出（三种工具配置均复现） | ⛔ 关闭，待修 |
+| claude_code | 2.1.314 | 哨兵通过 | JOINED（34.5s） | ✅ 启用（`verify_seconds=420`） |
 | agy | 1.5.12 | 哨兵通过 | JOINED | ✅ 启用（走用户自己的 shim） |
 | codex | — | 未安装 | — | ⛔ 关闭 |
 
@@ -172,6 +172,34 @@ wrapper 内部 `set` 好代理相关环境变量后再调用真 `agy.exe`。
 
 实测：agy `--version`=1.5.12，哨兵 smoke 通过，真实分发 JOINED，子进程可见窗口 0。
 
+
+### 3.2 claude_code 为什么曾表现为「挂起」（已查明并修复）
+
+**结论：claude 没有挂起，它在正常按技能干活，只是慢；另有两点我们自己的判定错误。**
+
+用 `--output-format stream-json --verbose` 抓到的真实执行序列（90s 内 1409 条事件）：
+
+1. `swarm.py init` → ok
+2. `swarm.py doctor` → ok
+3. 写 `goal.txt`（用户原文）
+4. `hostname` → DESKTOP-2BHCMHJ
+5. `discover_project.py enter --agent A-claude-code-DESKTOP-2BHCMHJ` → `SEMANTIC_INVALID`（agent id 不许大写）
+6. grep `AGENT_ID_RE` → 改小写重试 → 继续
+
+技能已装在 `~/.claude/skills/agent-swarm`（`-p "列出可用 skill"` 的输出里能看到 agent-swarm），
+调用链正常。我们曾把它记成「挂起」，实际是三个问题叠加：
+
+| 问题 | 现象 | 修复 |
+|---|---|---|
+| 校验窗口太短 | claude 2~4 分钟才入群，我们在 120s 就判 INPUT_UNCERTAIN | 支持每客户端 `verify_seconds`，claude=420 |
+| client 名不匹配 | 它报名 `claude-code`（连字符），配置 id 是 `claude_code`（下划线），直配永远不等 | `normalizeClientId()`：小写 + `_`/`-` 等价后比较 |
+| 把告警当故障 | stderr 的 `[claude-code:unrecognized_model]`（走 deepseek 中转的名字）被自检判成不可用 | 从不可用标记里移除；可用性只看 smoke 哨兵是否真执行 |
+
+修复后实测：claude_code 分发 **34.5s JOINED**，闸门 ok，子进程无可见窗口。
+
+⚠ 已知差异（不影响入群）：claude 入群时上报的 cwd 是技能目录
+（它按技能要求 `cd` 到 skill root 跑 python），因此出现 `WORKDIR_MISMATCH` 告警。
+这是客户端行为差异，不是分发失败；分发本身的工作目录是正确传下去的。
 ### 4. 客户端身份注入
 
 Agent 会自己编 client 名（实测 opencode 曾自称 `zcode`，导致入群归属错、校验超时）。

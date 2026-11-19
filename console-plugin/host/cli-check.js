@@ -23,11 +23,12 @@ const SMOKE_SENTINEL = 'AGENT_SWARM_CLI_OK'
 const SMOKE_PROMPT = '请执行命令 echo ' + SMOKE_SENTINEL + '，然后只回复该命令的输出，不要做其它事。'
 
 // 这些标记说明 CLI 起来了但「不可用」（缺 key / 未登录 / 模型不可用）
+// 注意：unrecognized_model 这类只是告警（实测 claude 走 deepseek 中转仍能正常执行），
+// 是否可用以 smoke 的哨兵执行结果为准，不要把告警当故障。
 const UNAVAILABLE_PATTERNS = [
   /GEMINI_API_KEY/i, /ANTHROPIC_API_KEY/i, /OPENAI_API_KEY/i,
   /api key/i, /not logged in/i, /authentication/i, /unauthorized/i,
   /no credentials/i, /请先登录/i, /未登录/i,
-  /unrecognized_model/i, /invalid model/i, /model.*not.*found/i,
 ]
 
 export function cliCheckFile(dataDir) {

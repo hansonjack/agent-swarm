@@ -95,10 +95,13 @@ export function defaultClients() {
       submit: { button_regex: '发送|Send', fallback: 'Enter' },
     },
     claude_code: {
-      display_name: 'Claude Code', method: 'cli', enabled: false,
-      // ⚠ 实测证据（2026-11-19）：--version 正常(2.1.314)、简单 prompt 与工具调用都正常，
-      //   但真实 `/agent-swarm ...` prompt 挂起 >100s 无任何输出（去掉 --allowedTools、放开全部工具均复现），
-      //   因此按「先确保能正常运行才能使用」暂不启用。
+      display_name: 'Claude Code', method: 'cli', enabled: true,
+      // 实测（2026-11-19）：claude 收到 /agent-swarm 后并不挂起，会正常执行
+      // init → doctor → 写 goal → discover_project enter，只是慢（2~4 分钟）才入群。
+      // 之前误判「挂起」是因为：①验证窗口 120s 太短；②它报名 client 为 claude-code
+      // （连字符）与配置 id claude_code 直配不上 → 已用 normalizeClientId 规范化修掉。
+      // 因此单独放宽校验窗口。
+      verify_seconds: 420,
       launch: { command: 'claude', arguments: ['-p', '{prompt}', '--allowedTools', 'Bash(python:*)'] },
       // 全部权限：绕过所有权限确认
       permission: { args: ['--dangerously-skip-permissions'] },

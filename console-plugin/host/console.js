@@ -88,6 +88,19 @@ function nowIso() {
   return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
 }
 
+/**
+ * client 名规范化：技能侧 CLIENTS 同时接受 claude-code / claude_code，
+ * Agent 自己报名时常用连字符（实测 claude 报 claude-code）。
+ * 校验时必须按下划线/连字符等价、大小写不敏感比较，否则永远匹配不上。
+ */
+export function normalizeClientId(value) {
+  return String(value || '').trim().toLowerCase().replaceAll('_', '-')
+}
+
+function sameClient(a, b) {
+  return normalizeClientId(a) === normalizeClientId(b)
+}
+
 function traceId() {
   const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)
   return `T-${stamp}-${Math.random().toString(16).slice(2, 6)}`
@@ -180,7 +193,12 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
   }
 
   if (!dryRun) {
-    const verifyUntil = Date.now() + Number(config.console.verify_timeout_seconds) * 1000
+    // 慢客户端（claude 实测 2~4 分钟）可单独指定 verify_seconds，取最大值。
+    const verifySeconds = Math.max(
+      Number(config.console.verify_timeout_seconds) || 120,
+      ...wanted.map((id) => Number((config.clients[id] && config.clients[id].verify_seconds) || 0)),
+    )
+    const verifyUntil = Date.now() + verifySeconds * 1000
     // All clients must land in the SAME project. The first real agent.joined
     // event after this dispatch defines the canonical project; heartbeats from
     // old projects must not count (Pi was once reported JOINED from a stale
@@ -194,7 +212,7 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
         // 首选：goal_key 精确匹配。技能侧 project_id = 'P-goal-' + goal_key[:12]，
         // 两侧 normalize 算法一致，所以这是确定性的归属，不受旧项目 stale join 干扰。
         const expected = expectedProjectId(goal)
-        const exact = joins.find((join) => wanted.includes(join.client) && join.project_id === expected)
+        const exact = joins.find((join) => wanted.some((want) => sameClient(want, join.client)) && join.project_id === expected)
         if (exact) {
           canonicalProject = expected
         } else {
@@ -202,7 +220,7 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
           // 并在 trace 里记下这是回退判定（不精确）。
           const byProject = new Map()
           for (const join of joins) {
-            if (!wanted.includes(join.client)) continue
+            if (!wanted.some((want) => sameClient(want, join.client))) continue
             if (!byProject.has(join.project_id)) byProject.set(join.project_id, new Set())
             byProject.get(join.project_id).add(join.client)
           }
@@ -222,7 +240,7 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
         for (const [clientId, value] of pending) {
           // A client's own agent runs `enter` from its own cwd, so a differing cwd is
           // reported as a warning - not a silent verification timeout.
-          const match = joins.find((join) => join.client === clientId &&
+          const match = joins.find((join) => sameClient(join.client, clientId) &&
             join.project_id === canonicalProject)
           if (match) {
             const joinedCwd = match.details?.cwd || null
@@ -243,7 +261,7 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
             // 项目对了但没有该 client 名的 join：可能是 Agent 自报了别的 client 名。
             // 如实标为 inferred（不谎报、不静默超时），并把真实自称写进日志便于排查。
             const foreign = joins.filter((join) => join.project_id === canonicalProject &&
-              !wanted.includes(join.client))
+              !wanted.some((want) => sameClient(want, join.client)))
             if (foreign.length) {
               value.state = 'JOINED'
               value.project_id = canonicalProject
