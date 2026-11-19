@@ -117,3 +117,55 @@ CDP 客户端（ZCode / WorkBuddy / 豆包）走 UI 里的权限控件：
 把本目录作为 bundle 安装（DSH：**Plugins → Add plugin**，或 `plugin_manager`
 `action: install_bundle`，`target` 传本目录绝对路径）。安装后**新开会话**生效。
 入口在**右侧栏「自动化任务」下方**（`sidebar.panellist`，order 30）。
+
+## CLI 客户端：后台静默运行 + 「先验证再启用」
+
+### 1. 后台静默（不弹 cmd 窗口）
+
+Windows 上 `shell: true` 会经 `cmd.exe` 启动，父进程无控制台时容易弹出黑窗。现在改为：
+
+| 客户端形态 | 解析结果 | 启动方式 |
+|---|---|---|
+| npm shim + node 脚本（pi） | `node.exe <cli.js>` | 直连 node.exe，**不走 cmd** |
+| npm shim + 真 exe（claude / opencode） | `...\bin\xxx.exe` | 直连 exe |
+| PATH 里就是 exe（agy） | `agy.exe` | 直连 exe |
+| 兜底 | 原命令 | cmd 单命令行 + `windowsHide` |
+
+spawn 统一 `detached: true` + `windowsHide: true`，stdio 重定向到
+`~/.dsh/agent-swarm-console/cli-logs/<trace>-<client>.log`（可溯源，不再 stdio:ignore 丢输出）。
+
+实测：pi / opencode 子进程枚举可见窗口均为 0（ConsoleWindowClass 无）。
+
+### 2. 两段式自检（「先确保能正常运行，才能使用」）
+
+| 阶段 | 做法 | 证明什么 |
+|---|---|---|
+| version | 跑 `--version`，要求 exit 0 且有输出 | 二进制可执行 |
+| smoke | 真跑最小 prompt：`请执行命令 echo AGENT_SWARM_CLI_OK，然后只回复输出`，要求 stdout 含哨兵值 | 认证 / 模型 / **工具执行**链路可用 |
+
+分发闸门：CLI 客户端必须有 1 小时内 `ok=true` 的两段记录，否则 `FAILED / CLI_NOT_VERIFIED`
+（`CLI_NOT_INSTALLED` 表示命令都解析不到）。记录在 `cli-checks.json`。
+
+### 3. 本机实测结论（2026-11-19）
+
+| 客户端 | version | smoke | 真实入群 | 结论 |
+|---|---|---|---|---|
+| pi | 1.4.0 | 哨兵通过 | JOINED | ✅ 启用 |
+| opencode | v2.3.2 | 哨兵通过 | JOINED | ✅ 启用 |
+| claude_code | 2.1.314 | 哨兵通过 | `/agent-swarm` prompt 挂起 >100s 无输出（三种工具配置均复现） | ⛔ 关闭，待修 |
+| agy | 1.5.11 | ✗ `GEMINI_API_KEY` 未设置 | — | ⛔ 关闭，配 key 后再验 |
+| codex | — | 未安装 | — | ⛔ 关闭 |
+
+**教训**：`agy --version` 退出码 0，但真跑 prompt 才暴露缺 key——只验版本号会误判「能跑」。
+
+### 4. 客户端身份注入
+
+Agent 会自己编 client 名（实测 opencode 曾自称 `zcode`，导致入群归属错、校验超时）。
+启动 CLI 时注入：
+
+- `AGENT_SWARM_CLIENT=<client id>`
+- `AGENT_SWARM_AGENT=A-<client>-cli`
+
+技能侧把这两个环境变量当作 `--client` / `--agent` 的默认值。若仍出现自称不一致，
+校验循环会记 `JOINED + attribution=inferred + warning=CLIENT_NAME_MISMATCH + declared_client`，
+不静默丢成超时、也不谎报。

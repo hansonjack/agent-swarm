@@ -1,6 +1,7 @@
 /** Input drivers: CDP (Electron/Web), native DSH, and CLI clients. */
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs/promises'
+import nodeFs from 'node:fs'
 import os from 'node:os'
 import nodePath from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -843,6 +844,76 @@ export async function injectViaCdp(client, text, options = {}) {
 
 /* ------------------------------------------------------------------ CLI -- */
 
+/** 在 PATH 里查找某个文件（Windows 用 where，POSIX 用 which）。 */
+function whichSync(name) {
+  try {
+    const probe = process.platform === 'win32' ? 'where.exe' : 'which'
+    const out = execFileSync(probe, [name], { encoding: 'utf8', windowsHide: true, timeout: 8000 })
+    return out ? out.split(/\r?\n/).find(Boolean) || null : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 解析 npm 全局 shim（<command>.cmd），得到「真实程序 + 前置参数」。
+ * 典型两种形态（本机实测）：
+ *   pi.cmd     → "%dp0%\node.exe" "%dp0%\node_modules\...\cli.js" %*
+ *   claude.cmd → "%dp0%\node_modules\...\claude.exe" %*
+ * 解析成功就能绕开 cmd.exe（没有 cmd 就没有控制台窗口）。
+ */
+export function resolveWindowsShim(command) {
+  if (!command || /\s/.test(command)) return null
+  // 形态零：命令本身就是真 exe（例如 agy → C:\Users\A\AppData\Local\agy\bin\agy.exe），
+  // 这种没有 .cmd shim，但同样可以直连、同样不会弹 cmd 窗口。
+  const direct = whichSync(command)
+  const directExe = direct && /\.exe$/i.test(direct) ? direct : null
+  if (process.platform !== 'win32') return null
+  const shim = whichSync(command + '.cmd')
+  if (!shim) {
+    if (directExe) return { program: directExe, prefixArgs: [], shim: null, plan: 'exe-direct' }
+    return null
+  }
+  let content = ''
+  try { content = nodeFs.readFileSync(shim, 'utf8') } catch { return null }
+  const dir = nodePath.dirname(shim)
+  // 收集所有 "%dp0%\xxx" 形态的相对路径
+  const relatives = [...content.matchAll(/"[^"]*%dp0%[\\/]+([^"]*)"/gi)].map((m) => m[1].trim()).filter(Boolean)
+  if (!relatives.length) return null
+  const abs = (rel) => nodePath.resolve(dir, rel.replace(/\\/g, '/'))
+  const scripts = relatives.filter((rel) => /\.(m?js|cjs)$/i.test(rel)).map(abs)
+  const binaries = relatives.filter((rel) => /\.exe$/i.test(rel)).map(abs)
+  // 形态一：node.exe + js 脚本
+  const nodeRel = relatives.find((rel) => /node\.exe$/i.test(rel))
+  if (scripts.length) {
+    const nodeExe = nodeRel ? abs(nodeRel) : (whichSync('node') || process.execPath)
+    return { program: nodeExe, prefixArgs: [scripts[scripts.length - 1]], shim, plan: 'node-script' }
+  }
+  // 形态二：直接是 exe（如 claude.exe）
+  if (binaries.length) {
+    return { program: binaries[binaries.length - 1], prefixArgs: [], shim, plan: 'exe' }
+  }
+  return null
+}
+
+/** 打开 CLI 日志文件（追加），用于后台静默运行时的可溯源性。 */
+function openCliLog(traceId, clientId) {
+  try {
+    const dir = nodePath.join(dataDirCompat(), 'cli-logs')
+    nodeFs.mkdirSync(dir, { recursive: true })
+    const file = nodePath.join(dir, (traceId || 'manual') + '-' + (clientId || 'cli') + '.log')
+    const fd = nodeFs.openSync(file, 'a')
+    nodeFs.writeSync(fd, '[' + new Date().toISOString() + '] spawn ' + (clientId || 'cli') + '\n')
+    return { fd, file }
+  } catch {
+    return { fd: null, file: null }
+  }
+}
+
+function dataDirCompat() {
+  return process.env.AGENT_SWARM_CONSOLE_DIR || nodePath.join(os.homedir(), '.dsh', 'agent-swarm-console')
+}
+
 export async function injectViaCli(client, prompt, options = {}) {
   const { command, arguments: args = [] } = client.launch || {}
   if (!command) throw new DriverError('LAUNCH_NOT_CONFIGURED', 'launch.command is empty')
@@ -855,29 +926,57 @@ export async function injectViaCli(client, prompt, options = {}) {
   const rendered = mergedArgs.map((item) => String(item)
     .replaceAll('{prompt}', prompt)
     .replaceAll('{workdir}', options.workdir || process.cwd()))
-  const spawnOptions = {
-    detached: true, stdio: 'ignore', shell: process.platform === 'win32', windowsHide: true,
-    // CLI clients take their working directory from the process cwd.
-    cwd: options.workdir || undefined,
-    env: { ...process.env, AGENT_SWARM_ENTRY_PROMPT: prompt, AGENT_SWARM_WORKDIR: options.workdir || '' },
+  const clientId = options.clientId || client.id || 'cli'
+  const { fd: logFd, file: logFile } = openCliLog(options.traceId, clientId)
+  const stdio = ['ignore', logFd === null ? 'ignore' : logFd, logFd === null ? 'ignore' : logFd]
+  const baseEnv = {
+    ...process.env,
+    AGENT_SWARM_ENTRY_PROMPT: prompt,
+    // 客户端身份：技能侧把 AGENT_SWARM_CLIENT / AGENT_SWARM_AGENT 当作 --client/--agent 的默认值，
+    // 避免 Agent 自己编一个（实测 opencode 曾自称 zcode，导致入群归属错）。
+    AGENT_SWARM_CLIENT: clientId,
+    AGENT_SWARM_AGENT: 'A-' + String(clientId).replace(/[^A-Za-z0-9]+/g, '-') + '-cli',
+    AGENT_SWARM_WORKDIR: options.workdir || '',
   }
+  const spawnOptions = {
+    // 后台静默：不继承父进程控制台，且 windowsHide 让 Windows 不分配新控制台窗口。
+    detached: true, windowsHide: true, stdio,
+    cwd: options.workdir || undefined,
+    env: baseEnv,
+  }
+
+  const shim = resolveWindowsShim(command)
   let child
-  if (process.platform === 'win32') {
-    // .CMD shims (pi/claude/codex …) through Node's shell-array quoting mangle
-    // prompts with CJK/quote/path characters; a single command line is reliable.
+  let plan = 'shell'
+  if (shim) {
+    // 直连真实程序：完全不走 cmd.exe → 不可能弹出 cmd 窗口，也没有引号/% 展开的坑。
+    child = spawn(shim.program, [...shim.prefixArgs, ...rendered], spawnOptions)
+    plan = shim.plan
+  } else if (process.platform === 'win32') {
+    // 回退：cmd 单命令行（windowsHide 仍然生效）。
     const quote = (value) => {
-      const text = String(value)
-        // cmd 在带引号的字符串里仍会展开 %VAR%，先转义成无法展开的字面量再还原。
-        .replace(/%/g, '%%')
-      if (!/[\s"&|<>^]/.test(text)) return text
-      return '"' + text.replace(/"/g, '\\"') + '"'
+      const t = String(value).replace(/%/g, '%%')
+      if (!/[\s"&|<>^]/.test(t)) return t
+      return '"' + t.replace(/"/g, '\"') + '"'
     }
-    child = spawn([command, ...rendered].map(quote).join(' '), [], spawnOptions)
+    child = spawn([command, ...rendered].map(quote).join(' '), [], { ...spawnOptions, shell: true })
   } else {
     child = spawn(command, rendered, spawnOptions)
   }
   child.unref()
-  return { steps: [{ step: 'cli-spawn', status: 'ok', pid: child.pid }], confirmed: true, pid: child.pid }
+  if (logFd !== null) {
+    child.on('exit', () => { try { nodeFs.closeSync(logFd) } catch { /* ignore */ } })
+  }
+  if (!child.pid) {
+    throw new DriverError('CLI_SPAWN_FAILED', 'CLI process did not start',
+      { command, plan, log: logFile })
+  }
+  return {
+    steps: [{ step: 'cli-spawn', status: 'ok', pid: child.pid, plan, program: shim ? shim.program : command,
+      argv: shim ? [...shim.prefixArgs, ...rendered] : [command, ...rendered],
+      detached: true, window_hidden: true, log: logFile }],
+    confirmed: true, pid: child.pid, plan, log: logFile,
+  }
 }
 
 /** 解析 CLI 命令是否存在（Windows 用 where，POSIX 用 which）。 */
@@ -895,7 +994,7 @@ function resolveCommand(command) {
 
 /* ---------------------------------------------------------------- probe -- */
 
-export async function probeClient(client) {
+export async function probeClient(client, options = {}) {
   const report = { client: client.display_name, method: client.method, installed: false }
   if (client.method === 'dsh-native') {
     // 如实探测：宿主服务（workspaceRegistry / sessionController）是否真的拿到。
@@ -921,14 +1020,27 @@ export async function probeClient(client) {
     const command = (client.launch || {}).command
     report.executable = command
     report.permission_args = (client.permission && client.permission.args) || []
-    const resolved = await resolveCommand(command)
-    report.resolved = resolved || null
-    report.installed = Boolean(resolved)
-    report.injectable = report.installed
-    report.note = report.installed
-      ? 'CLI：启动时追加全部权限参数（permission.args）'
-      : 'CLI 未安装：命令无法解析，分发会直接失败'
-    if (!report.installed) report.reason = 'CLI_NOT_FOUND'
+    const shim = resolveWindowsShim(command)
+    report.resolved = shim ? shim.program : (await resolveCommand(command))
+    report.plan = shim ? shim.plan : 'shell'
+    // 不自证「装了就算能用」：真跑一次 --version，用退出码和输出作为证据。
+    const check = options.cliCheck ? await options.cliCheck(client) : null
+    if (check) {
+      report.installed = Boolean(check.ok)
+      report.injectable = Boolean(check.ok)
+      report.cli_check = {
+        ok: check.ok, exit_code: check.exit_code, output: check.output,
+        checked_at: check.checked_at, duration_ms: check.duration_ms, plan: check.plan,
+      }
+      report.note = check.ok
+        ? 'CLI 已自检通过（--version 退出 0）：后台静默运行 + 启动时全部权限参数'
+        : 'CLI 自检失败：' + (check.reason || 'UNKNOWN')
+      if (!check.ok) report.reason = check.reason || 'CLI_CHECK_FAILED'
+    } else {
+      report.installed = Boolean(report.resolved)
+      report.injectable = report.installed
+      report.note = 'CLI：未做运行自检（仅解析到命令）'
+    }
     return report
   }
   const executable = (client.launch || {}).executable

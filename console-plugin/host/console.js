@@ -95,6 +95,20 @@ function traceId() {
 
 /* ------------------------------------------------------------- dispatch -- */
 
+/**
+ * CLI 分发闸门：要求 1 小时内「--version 退出 0」的自检记录；没有记录现场跑一次。
+ * 用户要求：先确保 CLI 能正常运行，才能开始使用 CLI。
+ */
+export async function ensureCliVerified(client) {
+  const { checkCli, verifiedCliEntry } = await import('./cli-check.js')
+  const cached = verifiedCliEntry(dataDir(), client.id)
+  if (cached) return { ...cached, cached: true }
+  const fresh = await checkCli(client, dataDir())
+  if (fresh.ok) return { ...fresh, cached: false }
+  const reason = fresh.reason === 'SPAWN_ERROR' ? 'CLI_NOT_INSTALLED' : (fresh.reason || 'CLI_CHECK_FAILED')
+  return { ...fresh, ok: false, reason }
+}
+
 export async function dispatch({ goal, workdir, targets, dryRun = false, initiator = 'dsh' }) {
   if (!goal || !goal.trim()) throw new PluginError('USAGE', 'goal is required')
   // 目录必须在动手之前校验：空/相对路径/看起来像目标文本/不存在 → USAGE 拒绝。
@@ -121,13 +135,28 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
     if (!client) { states[clientId] = { state: 'FAILED', reason: 'UNKNOWN_CLIENT' }; continue }
     if (!client.enabled) { states[clientId] = { state: 'SKIPPED', reason: 'DISABLED' }; continue }
     if (dryRun) { states[clientId] = { state: 'DRY_RUN', prompt }; continue }
+    // CLI 闸门：先证明能真跑（--version 退出 0），未通过/过期则拒绝分发。
+    if (client.method === 'cli') {
+      const verified = await ensureCliVerified(client)
+      if (!verified.ok) {
+        states[clientId] = { state: 'FAILED', reason: verified.reason || 'CLI_NOT_VERIFIED',
+          message: verified.reason === 'CLI_NOT_INSTALLED'
+            ? 'CLI 未安装或无法解析（' + ((client.launch && client.launch.command) || '') + '）'
+            : 'CLI 自检未通过，已阻止分发（到「健康」页重跑 CLI 自检）',
+          evidence: verified }
+        await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId, ts: nowIso(), step: 'cli-gate', status: 'failed', reason: verified.reason, evidence: verified })
+        continue
+      }
+      await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId, ts: nowIso(), step: 'cli-gate', status: 'ok',
+        version: verified.output, exit_code: verified.exit_code, plan: verified.plan })
+    }
 
     const attemptId = 'A1'
     const base = { trace_id: trace, attempt_id: attemptId, client_id: clientId, ts: nowIso() }
     try {
       await appendJsonl(stepFile, { ...base, step: 'dispatch.start', prompt })
       const result = client.method === 'cli'
-        ? await injectViaCli(client, prompt, { workdir: checkedWorkdir })
+        ? await injectViaCli(client, prompt, { workdir: checkedWorkdir, traceId: trace, clientId })
         : client.method === 'dsh-native'
           // DSH 自己：宿主原生建工作区 → 建会话 → 完全访问 → 首条用户消息。
           ? await injectViaDshNative({
@@ -210,7 +239,27 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
             await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
               ts: nowIso(), step: 'verify', status: 'ok', event_id: match.event_id,
               project_id: canonicalProject, cwd: joinedCwd, cwd_ok: cwdOk })
+          } else {
+            // 项目对了但没有该 client 名的 join：可能是 Agent 自报了别的 client 名。
+            // 如实标为 inferred（不谎报、不静默超时），并把真实自称写进日志便于排查。
+            const foreign = joins.filter((join) => join.project_id === canonicalProject &&
+              !wanted.includes(join.client))
+            if (foreign.length) {
+              value.state = 'JOINED'
+              value.project_id = canonicalProject
+              value.attribution = 'inferred'
+              value.warning = 'CLIENT_NAME_MISMATCH'
+              value.declared_client = foreign[0].client || null
+              value.declared_agent = foreign[0].agent_id || null
+              value.event_id = foreign[0].event_id
+              await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
+                ts: nowIso(), step: 'verify', status: 'inferred', event_id: foreign[0].event_id,
+                project_id: canonicalProject, declared_client: foreign[0].client || null,
+                reason: 'CLIENT_NAME_MISMATCH' })
+            }
           }
+            value.state = 'JOINED'
+            value.project_id = canonicalProject
         }
       }
       await sleep(1500)
@@ -269,7 +318,7 @@ export async function overview() {
   }
 }
 
-export async function listClients() {
+export async function listClients(options = {}) {
   const home = resolveHome()
   const config = await loadConfig(dataDir())
   const reports = []
@@ -277,7 +326,7 @@ export async function listClients() {
     const report = { id, enabled: client.enabled, method: client.method,
       port: client.port || null, name: client.display_name }
     try {
-      Object.assign(report, await probeClient(client))
+      Object.assign(report, await probeClient(client, { cliCheck: options.cliCheck }))
     } catch (error) {
       report.injectable = false
       report.reason = error.code || 'PROBE_FAILED'

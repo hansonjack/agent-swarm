@@ -6,7 +6,20 @@ import {
 import { loadConfig, saveConfig } from './config.js'
 import { dataDir } from './console.js'
 import { pickFolder } from './drivers.js'
+import { checkCli, checkAllClients, readCliChecks } from './cli-check.js'
 import { readElections } from './election.js'
+
+const CLI_CHECK_MEMO = new Map()
+
+// 健康页会多次刷新：自检结果缓存 10 分钟，避免反复拉起 CLI。
+async function checkCliCached(client) {
+  const key = client.id || (client.launch && client.launch.command)
+  const cached = CLI_CHECK_MEMO.get(key)
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.value
+  const value = await checkCli(client, dataDir())
+  CLI_CHECK_MEMO.set(key, { at: Date.now(), value })
+  return value
+}
 
 function json(status, body) {
   return new Response(JSON.stringify(body), {
@@ -27,7 +40,10 @@ async function body(request) {
 export function createApi({ ctx, home }) {
   const routes = {
     'GET /overview': async () => overview(),
-    'GET /clients': async () => listClients(),
+    'GET /clients': async (url) => {
+      const withCheck = !(url && url.searchParams.get('cli_check') === '0')
+      return listClients({ cliCheck: withCheck ? (client) => checkCliCached(client) : null })
+    },
     'GET /tasks': async (url) => listTasks(url.searchParams.get('project') || undefined),
     'GET /logs': async (url) => readLogs({
       project: url.searchParams.get('project') || undefined,
@@ -45,6 +61,18 @@ export function createApi({ ctx, home }) {
     'GET /config': async () => ({ config: await loadConfig(dataDir()) }),
     'POST /config': async (_url, payload) => ({ config: await saveConfig(dataDir(), payload) }),
     'GET /capabilities': async () => ({ ok: true, home }),
+    // CLI 自检：真跑 --version 作为「能运行」的证据；分发前必须通过。
+    'GET /cli/check': async (url) => {
+      const id = url.searchParams.get('client')
+      const config = await loadConfig(dataDir())
+      if (id) {
+        const client = config.clients[id]
+        if (!client) throw Object.assign(new Error('unknown client: ' + id), { code: 'USAGE' })
+        return { checks: { [id]: await checkCli({ ...client, id }, dataDir()) } }
+      }
+      return { checks: await checkAllClients(config, dataDir()) }
+    },
+    'GET /cli/checks': async () => readCliChecks(dataDir()),
     // 竞选溯源（只读）：每轮的 状态/参选文档/选票/计票/digest 全量来自技能侧落盘文件。
     'GET /elections': async (url) => {
       const project = url.searchParams.get('project')

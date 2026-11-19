@@ -96,6 +96,9 @@ export function defaultClients() {
     },
     claude_code: {
       display_name: 'Claude Code', method: 'cli', enabled: false,
+      // ⚠ 实测证据（2026-11-19）：--version 正常(2.1.314)、简单 prompt 与工具调用都正常，
+      //   但真实 `/agent-swarm ...` prompt 挂起 >100s 无任何输出（去掉 --allowedTools、放开全部工具均复现），
+      //   因此按「先确保能正常运行才能使用」暂不启用。
       launch: { command: 'claude', arguments: ['-p', '{prompt}', '--allowedTools', 'Bash(python:*)'] },
       // 全部权限：绕过所有权限确认
       permission: { args: ['--dangerously-skip-permissions'] },
@@ -113,16 +116,19 @@ export function defaultClients() {
       permission: { args: ['--dangerously-bypass-approvals-and-sandbox'] },
     },
     opencode: {
-      display_name: 'OpenCode', method: 'cli', enabled: false,
+      display_name: 'OpenCode', method: 'cli', enabled: true,
       launch: { command: 'opencode', arguments: ['run', '{prompt}'] },
       // 全部权限：--auto 自动放行
       permission: { args: ['--auto'] },
     },
     agy: {
       display_name: 'AGY', method: 'cli', enabled: false,
-      launch: { command: 'agy', arguments: ['{prompt}'] },
-      // 全部权限：CLI 客户端一律全权限启动（agy 安装后按 agy --help 校准具体开关）
-      permission: { args: ['--yes', '--dangerously-skip-permissions'] },
+      // ⚠ 自检实测：agy --version 正常（1.5.11），但真跑 prompt 报 GEMINI_API_KEY 未设置，
+      //   设置 key（或改 settings.json 的 modelProvider）后才算「能正常运行」，故默认关闭。
+      // agy 1.5.11 实测（C:\\Users\\A\\AppData\\Local\\agy\\bin\\agy.exe --help）：
+      //   -p/--print 非交互跑单轮；--dangerously-skip-permissions 自动批准所有工具权限（没有 --yes）。
+      launch: { command: 'agy', arguments: ['-p', '{prompt}'] },
+      permission: { args: ['--dangerously-skip-permissions'] },
     },
     doubao: {
       display_name: '豆包', method: 'cdp', enabled: false, port: 9334,

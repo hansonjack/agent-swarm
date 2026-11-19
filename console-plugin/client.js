@@ -312,15 +312,26 @@ window.__ModuleLoader__.load({
         h('div', { style: styles.row },
           h('strong', null, `环境健康（${data.clients.filter((client) => client.injectable).length}/${data.clients.length} 可注入）`),
           h('button', { style: styles.ghost, onClick: run, disabled: busy }, busy ? '检测中…' : '重新检测')),
+        h('div', { style: { opacity: 0.65, fontSize: 12 } },
+          'CLI 客户端必须通过「--version 真跑」自检才允许分发；未通过/过期会被分发闸门拦截。'),
+        h('div', { style: styles.row },
+          h('button', { style: styles.ghost, disabled: busy,
+            onClick: async () => { setBusy(true); try { await call('/cli/check') } catch (problem) { setError(problem.message) } finally { run() } } },
+            busy ? '自检中…' : '跑 CLI 自检（--version）')),
         h(Table, {
           columns: [['name', '客户端'], ['method', '方法'], ['installed', '已安装'],
-            ['port_open', '端口'], ['injectable', '可注入'], ['reason', '原因']],
+            ['port_open', '端口'], ['cli_version', '自检版本'], ['injectable', '可注入'], ['reason', '原因']],
           rows: data.clients.map((client) => ({
             ...client,
             installed: client.installed ? '是' : '否',
             port_open: client.port ? (client.port_open ? '通' : '未开') : '—',
             injectable: client.injectable ? '是' : '否',
             reason: client.reason || (client.surface ? 'surface ok' : ''),
+          cli_version: client.cli_check
+            ? (client.cli_check.ok
+              ? ('v' + String(client.cli_check.output || '').split('\n')[0].slice(0, 18) + ' · exit ' + client.cli_check.exit_code + ' · ' + client.cli_check.plan)
+              : ('自检失败: ' + (client.reason || 'UNKNOWN')))
+            : (client.method === 'cli' ? '未自检' : '—'),
           })),
         }))
     }
