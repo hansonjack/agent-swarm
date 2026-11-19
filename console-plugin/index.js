@@ -116,17 +116,33 @@ export function apply(ctx) {
       console.warn('[agent-swarm-console] webServer unavailable; client will fall back to port probing')
       return
     }
+    // 注意：WebResourceRoute 只允许 GET/HEAD（POST 会被 405 拒掉），而控制台的
+    // dispatch / config / pick-folder 都是 POST —— 所以这里必须用 handler 路由自己适配。
     const disposed = webServer.register({
       kind: 'prefix',
       path: '/agent-swarm-console/api',
-      resource: async (request) => {
+      handler: async (req, res) => {
+        const chunks = []
+        req.on('data', (chunk) => chunks.push(chunk))
+        await new Promise((resolve) => { req.on('end', resolve); req.on('error', resolve) })
+        const buffer = Buffer.concat(chunks)
+        const hasBody = buffer.length > 0 && req.method !== 'GET' && req.method !== 'HEAD'
         try {
-          return await api.handle(request)
+          const request = new Request(new URL(req.url || '/', 'http://127.0.0.1'), {
+            method: req.method,
+            headers: req.headers,
+            body: hasBody ? buffer : undefined,
+          })
+          const response = await api.handle(request)
+          res.writeHead(response.status, Object.fromEntries(response.headers.entries()))
+          res.end(Buffer.from(await response.arrayBuffer()))
         } catch (error) {
-          return Response.json(
-            { ok: false, error: { code: 'INTERNAL', message: String(error && error.message || error) } },
-            { status: 500 },
-          )
+          const payload = JSON.stringify({
+            ok: false,
+            error: { code: 'INTERNAL', message: String(error && error.message || error) },
+          })
+          res.writeHead(500, { 'content-type': 'application/json' })
+          res.end(payload)
         }
       },
     })
