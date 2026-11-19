@@ -788,24 +788,41 @@ const SURFACE_SCRIPT = (selector) => `
 
 /** Insert text the way a user would (Input.insertText keeps the editor state). */
 export async function injectText(session, text) {
-  const surface = await session.evaluate(SURFACE_SCRIPT('[contenteditable="true"], textarea'))
+  const selector = '[contenteditable="true"], textarea'
+  const surface = await session.evaluate(SURFACE_SCRIPT(selector))
   if (!surface || !surface.ok) {
     throw new DriverError('SURFACE_NOT_FOUND', 'no visible composer found', surface || {})
   }
-  // Clear first (Ctrl+A + Delete through the DOM selection avoids selecting the page).
-  await session.evaluate(`(() => {
-    const el = document.activeElement;
-    if (!el) return false;
-    if (el.isContentEditable) { document.execCommand('selectAll', false, null); }
-    else { el.select(); }
-    document.execCommand('delete', false, null);
-    return true;
+
+  // 1) 强制清空（不依赖 activeElement）：selectAll+delete 之后再核对，非空就置空
+  const cleared = await session.evaluate(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return { ok: false, reason: 'NO_COMPOSER' };
+    el.focus();
+    for (const cmd of ['selectAll']) { try { document.execCommand(cmd, false, null) } catch {} }
+    try { document.execCommand('delete', false, null) } catch {}
+    const read = () => (el.isContentEditable ? el.innerText : el.value) || '';
+    if (read().trim()) {
+      if (el.isContentEditable) {
+        el.innerHTML = '';
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+      } else {
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (setter && setter.set) setter.set.call(el, ''); else el.value = '';
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }
+    return { ok: true, empty: !read().trim(), before: read().slice(0, 60) };
   })()`)
+  void cleared
+
+  // 2) 插入文本（保留编辑器/框架状态）
   try {
     await session.call('Input.insertText', { text })
   } catch {
     await session.evaluate(`(() => {
-      const el = document.activeElement;
+      const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return false;
       if (el.isContentEditable) el.innerText = ${JSON.stringify(text)};
       else {
@@ -818,7 +835,45 @@ export async function injectText(session, text) {
       return true;
     })()`)
   }
-  return surface
+
+  // 3) 回读校验：内容必须等于目标（允许首尾空白差异）。不一致就强制覆盖一次。
+  const readBack = () => session.evaluate(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return { ok: false, text: '' };
+    const t = (el.isContentEditable ? el.innerText : el.value) || '';
+    return { ok: true, text: t };
+  })()`)
+
+  const want = String(text)
+  const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim()
+  let got = await readBack()
+  if (!got || !got.ok || normalize(got.text) !== normalize(want)) {
+    // 强制覆盖：直接写 DOM 再触发 input，避免"追加"造成重复输入
+    await session.evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return false;
+      el.focus();
+      if (el.isContentEditable) {
+        el.innerHTML = '';
+        el.innerText = ${JSON.stringify(want)};
+      } else {
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (setter && setter.set) setter.set.call(el, ${JSON.stringify(want)}); else el.value = ${JSON.stringify(want)};
+      }
+      el.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`)
+    got = await readBack()
+  }
+  if (!got || !got.ok || normalize(got.text) !== normalize(want)) {
+    throw new DriverError('INJECT_MISMATCH',
+      'composer content does not match the prompt after injection（拒绝提交，避免重复输入）',
+      { want_length: want.length, got_length: got ? String(got.text || '').length : 0,
+        got_head: got ? String(got.text || '').slice(0, 80) : '' })
+  }
+  return { ...surface, injected_length: want.length }
 }
 
 export async function submitComposer(session, submit = {}) {
@@ -1051,6 +1106,21 @@ export async function injectViaCdp(client, text, options = {}) {
     steps.push({ step: 'submit', status: 'ok', submit })
     await sleep(800)
     const after = await composerSnapshot(session)
+    // 提交后仍残留文本 = 没发出去；清空避免下一次注入叠加成重复输入
+    if (after && after.length > 0) {
+      await session.evaluate(`(() => {
+      const el = document.querySelector('[contenteditable="true"], textarea');
+      if (!el) return false;
+      if (el.isContentEditable) { el.innerHTML = ''; el.dispatchEvent(new InputEvent('input', { bubbles: true })); }
+      else {
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value');
+        if (setter && setter.set) setter.set.call(el, ''); else el.value = '';
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return true;
+    })()`).catch(() => {})
+    }
     const confirmed = !after || after.length === 0 || (before && after.length < before.length)
     steps.push({ step: 'submit-confirm', status: confirmed ? 'ok' : 'unconfirmed',
       before, after })

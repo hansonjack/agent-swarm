@@ -324,6 +324,13 @@ export async function overview() {
     return { ok: false, error: error.message, config, capabilities: caps }
   }
   const projects = await enrichProjects(home, board.projects || [])
+  // 列表倒序：最近有动静的项目排最前（updated_at 优先，退回 created_at）
+  projects.sort((a, b) => {
+    const ta = Date.parse(a.updated_at || a.created_at || '') || 0
+    const tb = Date.parse(b.updated_at || b.created_at || '') || 0
+    if (tb !== ta) return tb - ta
+    return String(a.project_id).localeCompare(String(b.project_id))
+  })
   return {
     ok: true,
     skill: caps,

@@ -181,6 +181,14 @@ window.__ModuleLoader__.load({
         } catch (problem) { setError(problem.message) } finally { setBusy(false) }
       }
 
+      // 倒序：最近更新的项目排最前（后端也排，这里兜底老版本 host）
+      const sortedProjects = [...(data.projects || [])].sort((a, b) => {
+        const ta = Date.parse(a.updated_at || a.created_at || '') || 0
+        const tb = Date.parse(b.updated_at || b.created_at || '') || 0
+        if (tb !== ta) return tb - ta
+        return String(a.project_id).localeCompare(String(b.project_id))
+      })
+
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('div', { style: styles.composer },
           h('div', { style: styles.composerTop },
@@ -509,7 +517,7 @@ window.__ModuleLoader__.load({
               ['open_claims', '认领中'],
               ['updated_at', '更新', (row) => fmtTime(row.updated_at)],
             ],
-            rows: data.projects || [],
+            rows: sortedProjects,
           })),
         h('div', { style: styles.card },
           h('div', { style: { fontWeight: 600 } }, '客户端（启用 = 自动分发）'),
