@@ -441,9 +441,12 @@ window.__ModuleLoader__.load({
         } catch (problem) { setMessage(problem.message) }
       }
 
-      const header = h('div', { style: { fontWeight: 600 } }, '客户端（勾上 = 自动分发注入）')
+      const header = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+        h('div', { style: { fontWeight: 600 } }, '客户端（勾上 = 自动分发注入）'),
+        h('div', { style: { fontSize: 12, opacity: 0.6 } },
+          '「自动重启」只对桌面客户端（cdp）生效：应用开着但没开调试端口时，会先关闭该应用再带端口重启。只针对本行配置的可执行文件，不会动浏览器或其它程序。'))
       const head = h('thead', null, h('tr', null,
-        ['启用', '客户端', '方法', '端口', '可执行 / 命令'].map((label) =>
+        ['启用', '客户端', '方法', '端口', '可执行 / 命令', '自动重启'].map((label) =>
           h('th', { key: label, style: styles.th }, label))))
       const body = h('tbody', null, Object.entries(clients).map(([id, client]) => {
         const launch = client.launch || {}
@@ -471,6 +474,19 @@ window.__ModuleLoader__.load({
               },
             }),
           })),
+          h('td', { style: styles.td },
+            client.method === 'cdp'
+              ? h('label', {
+                style: { display: 'inline-flex', gap: 4, alignItems: 'center', cursor: 'pointer' },
+                title: '应用开着但没开调试端口时，先关掉这个客户端的实例再带端口重启；只针对本行配置的可执行文件，不碰其它程序',
+              },
+              h('input', {
+                type: 'checkbox',
+                checked: !(launch && launch.restart_if_running === false),
+                onChange: (event) => patch(id, { launch: { ...launch, restart_if_running: event.target.checked } }),
+              }),
+              '允许')
+              : h('span', { style: { opacity: 0.4 } }, '—')),
         )
       }))
       const table = h('table', { style: styles.table }, head, body)
