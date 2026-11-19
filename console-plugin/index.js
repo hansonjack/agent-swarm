@@ -105,6 +105,35 @@ export function apply(ctx) {
     return () => { try { server.close() } catch { /* ignore */ } }
   }, 'agent-swarm-console:http')
 
+  // 同源注册到 DSH 自己的 webServer：客户端直接 fetch('/agent-swarm-console/api/...')，
+  // 不用再猜端口（猜错会打到另一个 DSH 实例上，表现为 404 或数据串台）。
+  // 同源注册到 DSH 自己的 webServer：客户端直接 fetch('/agent-swarm-console/api/...')，
+  // 不用再猜端口（猜错会打到另一个 DSH 实例上，表现为 404 或数据串台）。
+  // 注意：webServer 可能晚于本插件 apply 才激活，所以用 ctx.inject 等它就绪，绝不在 apply 时快照。
+  ctx.inject(['webServer'], (serviceCtx) => {
+    const webServer = serviceCtx.get('webServer') || serviceCtx.webServer
+    if (!webServer || typeof webServer.register !== 'function') {
+      console.warn('[agent-swarm-console] webServer unavailable; client will fall back to port probing')
+      return
+    }
+    const disposed = webServer.register({
+      kind: 'prefix',
+      path: '/agent-swarm-console/api',
+      resource: async (request) => {
+        try {
+          return await api.handle(request)
+        } catch (error) {
+          return Response.json(
+            { ok: false, error: { code: 'INTERNAL', message: String(error && error.message || error) } },
+            { status: 500 },
+          )
+        }
+      },
+    })
+    console.log('[agent-swarm-console] same-origin api mounted at /agent-swarm-console/api')
+    serviceCtx.effect(() => () => { try { disposed() } catch { /* ignore */ } })
+  })
+
   console.log('[agent-swarm-console] host ready, home=%s', home)
 }
 
