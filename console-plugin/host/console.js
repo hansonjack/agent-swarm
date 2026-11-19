@@ -58,7 +58,7 @@ const TRAILING_GOAL_PUNCT = /[\s\p{P}\p{S}]+$/u
 export function normalizeGoal(text) {
   let normalized = String(text || '').normalize('NFKC').trim().toLowerCase()
   normalized = normalized.replaceAll('\\', '/')
-  normalized = normalized.replace(/\/+/, '/')
+  normalized = normalized.replace(/\/+/g, '/')
   for (let round = 0; round < 2; round += 1) {
     normalized = normalized.replace(/^\s*\/?\s*agent-swarm\b\s*[:：]?\s*/, '')
     normalized = normalized.replace(/^\s*(?:请\s*)?(?:用|应用)\s*agent-swarm\s*执行\s*[:：]?\s*/, '')
@@ -105,6 +105,24 @@ async function rememberWorkdir(projectId, workdir, extra = {}) {
     await fs.mkdir(dataDir(), { recursive: true })
     await fs.writeFile(workdirMapFile(), JSON.stringify(map, null, 2), 'utf8')
   } catch { /* 记录失败不影响分发 */ }
+}
+
+/**
+ * 读项目里真实注册的参与者 client 集合（只读 agents/*.json）。
+ * 返回 null 表示读不到（此时不做对账，避免误降级）。
+ */
+async function projectParticipantClients(home, projectId) {
+  const dir = path.join(home, 'projects', projectId, 'agents')
+  let names = []
+  try { names = await fs.readdir(dir) } catch { return null }
+  const clients = new Set()
+  for (const name of names.filter((item) => item.endsWith('.json'))) {
+    try {
+      const doc = JSON.parse(await fs.readFile(path.join(dir, name), 'utf8'))
+      if (doc && doc.client) clients.add(normalizeClientId(doc.client))
+    } catch { /* skip malformed agent doc */ }
+  }
+  return clients
 }
 
 export function dataDir() {
@@ -242,6 +260,8 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
     // old projects must not count (Pi was once reported JOINED from a stale
     // heartbeat in a different project).
     let canonicalProject = null
+    // 推断归属时已认领的事件，避免一条 join 事件被多个客户端重复使用。
+    const claimedEvents = new Set()
     while (Date.now() < verifyUntil) {
       const pending = Object.entries(states).filter(([, value]) => value.state === 'SENT')
       if (!pending.length) break
@@ -298,9 +318,12 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
           } else {
             // 项目对了但没有该 client 名的 join：可能是 Agent 自报了别的 client 名。
             // 如实标为 inferred（不谎报、不静默超时），并把真实自称写进日志便于排查。
+            // 一条 join 事件只能被一个客户端认领（否则多个 pending 会抢同一条事件）。
             const foreign = joins.filter((join) => join.project_id === canonicalProject &&
-              !wanted.some((want) => sameClient(want, join.client)))
+              !wanted.some((want) => sameClient(want, join.client)) &&
+              !claimedEvents.has(join.event_id))
             if (foreign.length) {
+              claimedEvents.add(foreign[0].event_id)
               value.state = 'JOINED'
               value.project_id = canonicalProject
               value.attribution = 'inferred'
@@ -314,12 +337,46 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
                 reason: 'CLIENT_NAME_MISMATCH' })
             }
           }
-            value.state = 'JOINED'
-            value.project_id = canonicalProject
         }
       }
       await sleep(1500)
     }
+    // 对账：JOINED 必须能在项目真实参与者（agents/*.json）里找到对应 client，
+    // 否则说明事件匹配错了（例如 stale join / 抢了别人的事件），如实降级。
+    if (canonicalProject) {
+      let participants = await projectParticipantClients(home, canonicalProject)
+      if (participants) {
+        // agents/*.json 可能比 join 事件晚写入几十毫秒：有一次降级就稍等再读一次，
+        // 避免把「刚入群还没落盘」的客户端误降级。
+        const wouldDowngrade = () => Object.entries(states).some(([clientId, value]) => {
+          if (value.state !== 'JOINED') return false
+          const declared = value.attribution === 'inferred' ? value.declared_client : clientId
+          return !((declared && participants.has(normalizeClientId(declared))) ||
+            participants.has(normalizeClientId(clientId)))
+        })
+        if (wouldDowngrade()) {
+          await sleep(1500)
+          participants = (await projectParticipantClients(home, canonicalProject)) || participants
+        }
+        for (const [clientId, value] of Object.entries(states)) {
+          if (value.state !== 'JOINED') continue
+          const declared = value.attribution === 'inferred' ? value.declared_client : clientId
+          const present = (declared && participants.has(normalizeClientId(declared))) ||
+            participants.has(normalizeClientId(clientId))
+          if (!present) {
+            value.state = 'INPUT_UNCERTAIN'
+            value.reason = 'NOT_IN_PROJECT'
+            value.warning = 'JOINED_NOT_IN_PROJECT'
+            value.project_participants = [...participants]
+            await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
+              ts: nowIso(), step: 'verify-reconcile', status: 'downgraded',
+              reason: 'NOT_IN_PROJECT', project_id: canonicalProject,
+              declared_client: declared || null, participants: [...participants] })
+          }
+        }
+      }
+    }
+
     for (const [clientId, value] of Object.entries(states)) {
       if (value.state !== 'SENT') continue
       value.state = 'INPUT_UNCERTAIN'
