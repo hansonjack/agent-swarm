@@ -153,10 +153,24 @@ spawn 统一 `detached: true` + `windowsHide: true`，stdio 重定向到
 | pi | 1.4.0 | 哨兵通过 | JOINED | ✅ 启用 |
 | opencode | v2.3.2 | 哨兵通过 | JOINED | ✅ 启用 |
 | claude_code | 2.1.314 | 哨兵通过 | `/agent-swarm` prompt 挂起 >100s 无输出（三种工具配置均复现） | ⛔ 关闭，待修 |
-| agy | 1.5.11 | ✗ `GEMINI_API_KEY` 未设置 | — | ⛔ 关闭，配 key 后再验 |
+| agy | 1.5.12 | 哨兵通过 | JOINED | ✅ 启用（走用户自己的 shim） |
 | codex | — | 未安装 | — | ⛔ 关闭 |
 
 **教训**：`agy --version` 退出码 0，但真跑 prompt 才暴露缺 key——只验版本号会误判「能跑」。
+
+### 3.1 agy 为什么用 shim-cmd（不实现任何代理）
+
+用户 PATH 里 `agy` 指向自己写的 wrapper（`%LOCALAPPDATA%\agy\shim\agy.cmd`），
+wrapper 内部 `set` 好代理相关环境变量后再调用真 `agy.exe`。
+本项目**不实现、不复制**它的代理逻辑，只是「照用户的命令跑」：
+
+- 解析时优先看 `<command>.cmd`；若该 .cmd 含**字面量** `set "NAME=VALUE"`
+  （npm shim 只有 `%~dp0` 派生赋值，会被排除）→ 判定为 env 注入型 wrapper，
+  整条交给 `cmd /d /s /c <shim>` 执行（plan=`shim-cmd`），让它自己的环境生效。
+- PATH 从注册表重新读取（`HKLM\...\Environment` + `HKCU\Environment`），
+  避免 DSH 进程启动早、PATH 是旧快照（本例里旧快照只有 `bin`，新 PATH 里 `shim` 在前）。
+
+实测：agy `--version`=1.5.12，哨兵 smoke 通过，真实分发 JOINED，子进程可见窗口 0。
 
 ### 4. 客户端身份注入
 

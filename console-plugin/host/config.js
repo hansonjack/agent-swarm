@@ -122,11 +122,11 @@ export function defaultClients() {
       permission: { args: ['--auto'] },
     },
     agy: {
-      display_name: 'AGY', method: 'cli', enabled: false,
-      // ⚠ 自检实测：agy --version 正常（1.5.11），但真跑 prompt 报 GEMINI_API_KEY 未设置，
-      //   设置 key（或改 settings.json 的 modelProvider）后才算「能正常运行」，故默认关闭。
-      // agy 1.5.11 实测（C:\\Users\\A\\AppData\\Local\\agy\\bin\\agy.exe --help）：
-      //   -p/--print 非交互跑单轮；--dangerously-skip-permissions 自动批准所有工具权限（没有 --yes）。
+      display_name: 'AGY', method: 'cli', enabled: true,
+      // agy 1.5.12 实测：PATH 里的 agy 指向用户自己的 shim（shim 内部自行处理代理/环境），
+      // 与插件无关；插件只是「照用户的方式跑 agy」——解析到 shim 就整条交给 cmd 跑它
+      // （plan=shim-cmd），不复制、不实现任何代理逻辑。
+      // 非交互参数：-p/--print 跑单轮；--dangerously-skip-permissions 自动批准全部工具权限。
       launch: { command: 'agy', arguments: ['-p', '{prompt}'] },
       permission: { args: ['--dangerously-skip-permissions'] },
     },

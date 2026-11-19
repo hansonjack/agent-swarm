@@ -845,10 +845,57 @@ export async function injectViaCdp(client, text, options = {}) {
 /* ------------------------------------------------------------------ CLI -- */
 
 /** 在 PATH 里查找某个文件（Windows 用 where，POSIX 用 which）。 */
+/**
+ * 重新从注册表读取 User+Machine 的 PATH（当前进程的 PATH 可能是 DSH 启动时的旧快照）。
+ * 这样用户新装 CLI / 调整 PATH 后不必重启 DSH。读不到就退回 process.env.PATH。
+ */
+let FRESH_PATH_CACHE = null
+function freshWindowsPath() {
+  if (process.platform !== 'win32') return process.env.PATH || ''
+  if (FRESH_PATH_CACHE) return FRESH_PATH_CACHE
+  const read = (key) => {
+    try {
+      const out = execFileSync('reg', ['query', key, '/v', 'Path'],
+        { encoding: 'utf8', windowsHide: true, timeout: 8000 })
+      const m = /Path\s+REG_(?:EXPAND_)?SZ\s+(.+)$/im.exec(out)
+      return m ? m[1].trim() : null
+    } catch { return null }
+  }
+  const machine = read('HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment') || ''
+  const user = read('HKCU\\Environment') || ''
+  const expand = (text) => text.replace(/%([^%]+)%/g, (whole, name) => process.env[name] || whole)
+  // 注册表里的两项 + 当前进程 PATH，去重后合并（保证不会因为读不到而彻底解析失败）
+  const parts = []
+  for (const chunk of [machine, user, process.env.PATH || '']) {
+    for (const dir of String(chunk).split(';')) {
+      const clean = expand(dir.trim())
+      if (clean && !parts.includes(clean)) parts.push(clean)
+    }
+  }
+  FRESH_PATH_CACHE = parts.join(';')
+  return FRESH_PATH_CACHE
+}
+
+/**
+ * 判断 .cmd 是否是「注入环境变量的 wrapper」（用户自己写的启动器）。
+ * npm 生成的 shim 也含 SET，但赋值都是 %~dp0/%dp0% 派生值 —— 用「字面量赋值」排除。
+ */
+function isEnvWrapperShim(content) {
+  const assignments = [...content.matchAll(/set\s+"?([A-Za-z_][A-Za-z0-9_]*)=([^"\r\n]*)"/gi)]
+  return assignments.some(([, name, value]) => {
+    if (/^(dp0|_prog|_prog2|PATHEXT|COMSPEC|LOCALAPPDATA)$/i.test(name)) return false
+    const v = (value || '').trim()
+    return v.length > 0 && !v.startsWith('%') && !v.startsWith('%~')
+  })
+}
+
 function whichSync(name) {
   try {
     const probe = process.platform === 'win32' ? 'where.exe' : 'which'
-    const out = execFileSync(probe, [name], { encoding: 'utf8', windowsHide: true, timeout: 8000 })
+    const out = execFileSync(probe, [name], {
+      encoding: 'utf8', windowsHide: true, timeout: 8000,
+      env: { ...process.env, PATH: freshWindowsPath() },
+    })
     return out ? out.split(/\r?\n/).find(Boolean) || null : null
   } catch {
     return null
@@ -864,34 +911,36 @@ function whichSync(name) {
  */
 export function resolveWindowsShim(command) {
   if (!command || /\s/.test(command)) return null
-  // 形态零：命令本身就是真 exe（例如 agy → C:\Users\A\AppData\Local\agy\bin\agy.exe），
-  // 这种没有 .cmd shim，但同样可以直连、同样不会弹 cmd 窗口。
-  const direct = whichSync(command)
-  const directExe = direct && /\.exe$/i.test(direct) ? direct : null
   if (process.platform !== 'win32') return null
+  // 优先看 .cmd：用户可能把自己写的 wrapper（shim）放在 PATH 前面。
   const shim = whichSync(command + '.cmd')
-  if (!shim) {
-    if (directExe) return { program: directExe, prefixArgs: [], shim: null, plan: 'exe-direct' }
-    return null
+  if (shim) {
+    let content = ''
+    try { content = nodeFs.readFileSync(shim, 'utf8') } catch { content = '' }
+    // env 注入型 wrapper：整条交给 cmd 跑 shim 自己，让它 set 的环境生效。
+    if (isEnvWrapperShim(content)) {
+      return { program: 'cmd.exe', prefixArgs: ['/d', '/s', '/c', shim], shim, plan: 'shim-cmd' }
+    }
+    const dir = nodePath.dirname(shim)
+    const relatives = [...content.matchAll(/"[^"]*%dp0%[\\/]+([^"]*)"/gi)].map((m) => m[1].trim()).filter(Boolean)
+    if (relatives.length) {
+      const abs = (rel) => nodePath.resolve(dir, rel.replace(/\\/g, '/'))
+      const scripts = relatives.filter((rel) => /\.(m?js|cjs)$/i.test(rel)).map(abs)
+      const binaries = relatives.filter((rel) => /\.exe$/i.test(rel)).map(abs)
+      const nodeRel = relatives.find((rel) => /node\.exe$/i.test(rel))
+      if (scripts.length) {
+        const nodeExe = nodeRel ? abs(nodeRel) : (whichSync('node') || process.execPath)
+        return { program: nodeExe, prefixArgs: [scripts[scripts.length - 1]], shim, plan: 'node-script' }
+      }
+      if (binaries.length) {
+        return { program: binaries[binaries.length - 1], prefixArgs: [], shim, plan: 'exe' }
+      }
+    }
   }
-  let content = ''
-  try { content = nodeFs.readFileSync(shim, 'utf8') } catch { return null }
-  const dir = nodePath.dirname(shim)
-  // 收集所有 "%dp0%\xxx" 形态的相对路径
-  const relatives = [...content.matchAll(/"[^"]*%dp0%[\\/]+([^"]*)"/gi)].map((m) => m[1].trim()).filter(Boolean)
-  if (!relatives.length) return null
-  const abs = (rel) => nodePath.resolve(dir, rel.replace(/\\/g, '/'))
-  const scripts = relatives.filter((rel) => /\.(m?js|cjs)$/i.test(rel)).map(abs)
-  const binaries = relatives.filter((rel) => /\.exe$/i.test(rel)).map(abs)
-  // 形态一：node.exe + js 脚本
-  const nodeRel = relatives.find((rel) => /node\.exe$/i.test(rel))
-  if (scripts.length) {
-    const nodeExe = nodeRel ? abs(nodeRel) : (whichSync('node') || process.execPath)
-    return { program: nodeExe, prefixArgs: [scripts[scripts.length - 1]], shim, plan: 'node-script' }
-  }
-  // 形态二：直接是 exe（如 claude.exe）
-  if (binaries.length) {
-    return { program: binaries[binaries.length - 1], prefixArgs: [], shim, plan: 'exe' }
+  // 没有 .cmd：PATH 里就是真 exe 的话直接跑（仍然不经 cmd）。
+  const direct = whichSync(command)
+  if (direct && /\.exe$/i.test(direct)) {
+    return { program: direct, prefixArgs: [], shim: null, plan: 'exe-direct' }
   }
   return null
 }
