@@ -24,6 +24,8 @@ export function defaultClients() {
         arguments: ['--remote-debugging-port=9331'],
         env_unset: ['ELECTRON_RUN_AS_NODE'],
       },
+      // 启动后先等：页面出现并匹配 → 输入框可见，确认后才动手
+      ready: { page_timeout_ms: 90000, composer_timeout_ms: 60000, poll_ms: 900, port_timeout_seconds: 90 },
       target: { type: 'page', title_regex: 'ZCode' },
       surface: { selector: '[contenteditable="true"], textarea' },
       submit: { button_regex: '发送|Send|Submit', fallback: 'Enter' },
@@ -48,14 +50,15 @@ export function defaultClients() {
         { action: 'clickText', text: '创建项目', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 2500 },
         // ZCode 还会弹「信任此文件夹吗？」，必须点「信任文件夹并创建」才算真的建好。
         { action: 'clickText', text: '信任文件夹并创建', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 3000 },
-        { action: 'expectText', container: '[class*="workspace-chip"]', text: '{workdirBase}', partial: true, optional: true },
+        { action: 'expectText', container: '[class*="workspace-chip"]', text: '{workdirBase}', partial: true },
                         // ZCode：工具栏权限芯片（文案随状态：完全访问/变更前确认/自主模式/计划模式）。
         // 选「完全访问」会弹风险确认：勾「我已了解风险」→「确认启用」（未勾选时该按钮 disabled）。
         // 已经是完全访问就一步都不点（避免多余风险弹窗）；建/选项目会重置权限，所以放在项目之后。
         // ZCode：权限芯片文案随状态变；选「完全访问」→ 风险确认「我已了解风险」（未勾选时
         // 「确认启用」是 disabled）→「确认启用」。这段顺序是实测可用的；建/选项目会重置权限，
         // 所以它必须排在项目步骤之后。
-        { action: 'openMenu', textRegex: '^(完全访问|变更前确认|自主模式|计划模式)$', readyText: '计划模式', attempts: 5, retryMs: 900, waitMs: 900 },
+        { action: 'dismiss', times: 2, waitMs: 500 },
+        { action: 'openMenu', textRegex: '^(完全访问|变更前确认|自主模式|计划模式)$', readyText: '完全访问', attempts: 8, retryMs: 1000, waitMs: 1000 },
         { action: 'clickText', container: '[role="menuitemradio"],[role="menuitemcheckbox"]', text: '完全访问', partial: true, real: true, retry: 3, retryMs: 700, waitMs: 1600 },
         { action: 'clickSelector', selector: '[role="checkbox"]', optional: true, waitMs: 800 },
         { action: 'clickText', text: '确认启用', optional: true, real: true, retry: 3, retryMs: 800, waitMs: 2200 },
@@ -69,6 +72,8 @@ export function defaultClients() {
         arguments: ['--remote-debugging-port=9332'],
         env_unset: ['ELECTRON_RUN_AS_NODE'],
       },
+      // 启动后先等：页面出现并匹配 → 输入框可见，确认后才动手
+      ready: { page_timeout_ms: 90000, composer_timeout_ms: 60000, poll_ms: 900, port_timeout_seconds: 90 },
       target: { type: 'page', title_regex: 'WorkBuddy' },
       surface: { selector: '[contenteditable="true"], textarea' },
       submit: { button_regex: '发送|Send|Submit', fallback: 'Enter' },
@@ -79,9 +84,10 @@ export function defaultClients() {
         { action: 'clickText', container: 'li.wb-dropdown__item', text: '{workdirBase}', optional: true, waitMs: 1500 },
         { action: 'clickText', container: 'li.wb-dropdown__item', text: '选择本地文件夹', optional: true, real: true, waitMs: 1800 },
         { action: 'nativeFolder', optional: true, timeoutMs: 25000, waitMs: 2000 },
-        { action: 'expectText', container: '.cr-workspace-picker', text: '{workdirBase}', optional: true },
+        { action: 'expectText', container: '.cr-workspace-picker', text: '{workdirBase}' },
                         // WorkBuddy：控件文案「允许完全访问」→ 点开后是「确认允许完全访问？」对话框，
         // 要勾「我已了解风险，并对自己的数据安全负责」再点「允许完全访问」；未开时芯片显示「默认权限」。
+        { action: 'dismiss', times: 2, waitMs: 500 },
         { action: 'ensurePermission', readSelector: '.cr-permission-setting', want: '允许完全访问',
           selector: '.cr-permission-setting', container: '[role="menuitem"]', option: '允许完全访问',
           checkbox: 'input[type="checkbox"]', confirm: '允许完全访问', attempts: 3, waitMs: 800 },
@@ -136,22 +142,33 @@ export function defaultClients() {
     doubao: {
       display_name: '豆包', method: 'cdp', enabled: false, port: 9334,
       launch: { executable: '', arguments: ['--remote-debugging-port=9334'], env_unset: ['ELECTRON_RUN_AS_NODE'] },
+      // 启动后先等：页面出现并匹配 → 输入框可见，确认后才动手
+      ready: { page_timeout_ms: 90000, composer_timeout_ms: 60000, poll_ms: 900, port_timeout_seconds: 60 },
       target: { type: 'page' },
       surface: { selector: '[contenteditable="true"], textarea' },
       submit: { button_regex: '发送|Send', fallback: 'Enter' },
       // 点「项目」→ 选同名项目；没有就「通过本地文件夹创建项目」→ 原生对话框 →「创建」。
       prepare: [
-        { action: 'openMenu', beforeText: '全部允许', readyText: '创建新项目', waitMs: 900 },
-        // 菜单项在 projectView 面板里；只认面板内的同名项目，避免命中聊天气泡。
-        { action: 'clickText', container: '[class*="projectView"]', text: '{workdirBase}', optional: true, retry: 3, waitMs: 1200 },
-        { action: 'clickText', container: '[class*="projectView"]', text: '通过本地文件夹创建项目', optional: true, real: true, waitMs: 2500 },
+        // 实测：豆包的权限芯片（全部允许）只在「新工作任务」视图出现，老会话里没有 →
+        // 先进入新建视图，再选目录/权限。
+        { action: 'clickText', text: '新工作任务', optional: true, real: true, retry: 3, waitMs: 1800 },
+        // 实测（2026-11-19）豆包工具栏：本地电脑 | 项目 | 全部允许 | 技能 | 插件 | 自动
+        // 「项目」芯片点开才有面板：创建新项目 / 通过本地文件夹创建项目 / 项目列表。
+        // 注意：不能再用「全部允许左边的邻居」推导，会点到「本地电脑」（执行环境选择）。
+        { action: 'dismiss', times: 2, waitMs: 400 },
+        { action: 'clickText', text: '新工作任务', optional: true, real: true, retry: 2, waitMs: 1800 },
+        { action: 'dismiss', times: 1, waitMs: 400 },
+        { action: 'openMenu', textRegex: '^项目$', minX: 420, readyText: '创建新项目', attempts: 5, retryMs: 900, waitMs: 900 },
+        { action: 'clickText', container: '[role="listbox"],[class*="list-"]', text: '{workdirBase}', optional: true, retry: 3, waitMs: 1500 },
+        { action: 'clickText', text: '通过本地文件夹创建项目', optional: true, real: true, waitMs: 2500 },
         { action: 'nativeFolder', optional: true, timeoutMs: 25000, waitMs: 2500 },
         { action: 'clickText', text: '创建', optional: true, real: true, waitMs: 3000 },
-        { action: 'expectText', container: 'button', text: '{workdirBase}', minX: 300, optional: true },
-                        // 豆包：权限菜单三项（始终询问 / 按需确认 / 全部允许），要的是「全部允许」。
+        { action: 'expectText', container: 'button, div', text: '{workdirBase}', minX: 300 },
+        // 豆包：权限菜单三项（始终询问 / 按需确认 / 全部允许），要的是「全部允许」。
+        { action: 'dismiss', times: 2, waitMs: 500 },
         { action: 'ensurePermission', readSelector: 'button', want: '全部允许',
           textRegex: '^(全部允许|始终询问|按需确认)$',
-          container: '[role="menuitemradio"],[role="menuitem"]', option: '全部允许', attempts: 3, waitMs: 800 },
+          container: '[role="menuitemradio"],[role="menuitem"]', option: '全部允许', attempts: 4, waitMs: 800 },
       ],
     },
   }
@@ -168,6 +185,7 @@ function normalizeClient(value, fallback) {
   merged.target = { ...base.target, ...((value && value.target) || {}) }
   merged.surface = { ...base.surface, ...((value && value.surface) || {}) }
   merged.submit = { ...base.submit, ...((value && value.submit) || {}) }
+  merged.ready = { ...(base.ready || {}), ...((value && value.ready) || {}) }
   merged.enabled = Boolean(merged.enabled)
   merged.port = Number.isFinite(Number(merged.port)) ? Number(merged.port) : base.port
   return merged

@@ -1,3 +1,54 @@
+
+/** 真实按一次 Esc（关闭 radix 菜单/浮层）。 */
+async function pressEscape(session, times = 1) {
+  for (let i = 0; i < times; i += 1) {
+    await session.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+    await session.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+    await sleep(220)
+  }
+}
+
+/**
+ * 关掉可能残留的浮层：Esc 若干次 + 点一下工具栏空白处（不会命中任何菜单项）。
+ * 返回仍可见的浮层数量，便于日志排查。
+ */
+async function dismissOverlays(session, times = 2) {
+  await pressEscape(session, times)
+  // 真实鼠标点一下 composer 输入区（浮层外部）——Radix 菜单对真实 pointerdown 才会关。
+  const point = await session.evaluate(`(() => {
+    const el = document.querySelector('[contenteditable="true"], textarea')
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    if (!r.width || !r.height) return null
+    return [Math.round(r.x + Math.min(24, r.width / 2)), Math.round(r.y + Math.min(10, r.height / 2))]
+  })()`).catch(() => null)
+  if (point) await clickAt(session, point[0], point[1]).catch(() => {})
+  await sleep(300)
+  // 只统计「可见」浮层（Radix 关闭后 DOM 仍挂载，offsetParent 为 null）
+  return session.evaluate(`(() => [...document.querySelectorAll('[role="menu"], [role="listbox"]')]
+    .filter((n) => n.offsetParent !== null && (n.getBoundingClientRect().width || 0) > 0).length)`).catch(() => 0)
+}
+
+/**
+ * 校验某个坐标点确实落在期望元素上（避免浮层遮挡时"点错人"）。
+ * 返回 { ok, hit } —— hit 是实际命中元素的文字，便于日志。
+ */
+async function pointHitsExpected(session, x, y, expectText) {
+  return session.evaluate(`(() => {
+    const el = document.elementFromPoint(${x}, ${y});
+    if (!el) return { ok: false, hit: null };
+    const text = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+    const want = ${JSON.stringify(String(expectText || ''))};
+    const inChain = (node) => {
+      let cur = el;
+      while (cur) { if ((cur.innerText || '').trim() === want) return true; cur = cur.parentElement; }
+      return false;
+    };
+    const ok = !want || inChain(el) || text.includes(want);
+    return { ok, hit: text.slice(0, 60) };
+  })()`)
+}
+
 /** Input drivers: CDP (Electron/Web), native DSH, and CLI clients. */
 import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs/promises'
@@ -239,10 +290,21 @@ export async function runPrepare(ctx) {
       const maxAttempts = Math.max(1, Number(step.attempts || 3))
       const betweenMs = Number(step.retryMs || 900)
       let openerFound = false
+      let lastHit = null
       while (!opened && attempts < maxAttempts) {
         const at = await session.evaluate(opener)
         if (!at) { openerFound = false; attempts += 1; await sleep(betweenMs); continue }
         openerFound = true
+        // 命中校验：残留浮层（例如工作区菜单）会盖住目标控件，此时点下去是"点错人"。
+        // 发现被遮挡就先 Esc 关掉浮层再重试，而不是盲点。
+        const expectText = openText || beforeText || ''
+        const hit = await pointHitsExpected(session, at[0], at[1], expectText).catch(() => null)
+        lastHit = hit
+        if (hit && hit.ok === false) {
+          await dismissOverlays(session, 2)
+          attempts += 1
+          continue
+        }
         await clickAt(session, at[0], at[1])
         await sleep(betweenMs)
         opened = await probe()
@@ -250,9 +312,15 @@ export async function runPrepare(ctx) {
       }
       result = opened
         ? { ok: true, attempts }
-        : { ok: false, reason: openerFound ? 'MENU_NOT_OPEN' : 'MENU_OPENER_NOT_FOUND', attempts, readyText, readySelector }
+        : { ok: false, reason: openerFound ? 'MENU_NOT_OPEN' : 'MENU_OPENER_NOT_FOUND', attempts, readyText, readySelector, blocked_hit: lastHit }
       done.push({ step: action, selector: openText || beforeText ? undefined : selector, text: openText || undefined,
         beforeText: beforeText || undefined, readyText, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'dismiss') {
+      // 关掉残留浮层（Esc + 失焦），用于"上一步的菜单还开着"导致后续点击点错人的场景。
+      const left = await dismissOverlays(session, Number(step.times || 2))
+      result = { ok: true, overlays_left: left }
+      if (step.waitMs) await sleep(Number(step.waitMs))
+      done.push({ step: action, ...result, duration_ms: Date.now() - started })
     } else if (action === 'fillSelector' || action === 'typeInto') {
       const value = render(step.value || '{workdir}', workdir)
       const selector = render(step.selector || '[contenteditable="true"], textarea', workdir)
@@ -623,7 +691,7 @@ export function pickTarget(targets, rules = {}) {
   })
 }
 
-class Session {
+export class Session {
   constructor(url) {
     this.url = url
     this.seq = 0
@@ -784,9 +852,16 @@ export async function waitForPort(port, timeoutSeconds) {
     `no Chromium debugging endpoint on 127.0.0.1:${port} after ${timeoutSeconds}s`, { port })
 }
 
-export async function ensureCdpRunning(client, timeoutSeconds = 25) {
+export async function ensureCdpRunning(client, timeoutSeconds = 90) {
   const info = await portInfo(client.port)
-  if (info) return { launched: false, info }
+  if (info) return { launched: false, info, already_running: true }
+  // 应用已经在跑（单实例锁）但没开调试端口：再启动也只会退出，直说清楚让用户先关掉。
+  const running = appProcesses(client)
+  if (running.length) {
+    throw new DriverError('APP_RUNNING_WITHOUT_DEBUG_PORT',
+      '应用已在运行但没有开启调试端口（pid ' + running.join(',') + '）：请先完全退出该应用，再由控制台启动',
+      { port: client.port, pids: running })
+  }
   const pid = launchApp(client)
   const started = Date.now()
   try {
@@ -794,19 +869,98 @@ export async function ensureCdpRunning(client, timeoutSeconds = 25) {
     return { launched: true, pid, info: ready, elapsed_ms: Date.now() - started }
   } catch (error) {
     throw new DriverError('BROWSE_APP_EXITED',
-      `client did not open a debugging port (pid ${pid}); check launch.env_unset`,
+      'client did not open a debugging port within ' + timeoutSeconds + 's (pid ' + pid + '); check launch.env_unset',
       { port: client.port, pid, cause: error.code })
   }
+}
+
+/** 粗略判断某个可执行文件是否已有同名进程在运行（Windows 用 tasklist）。 */
+function appProcesses(client) {
+  const exe = (client.launch && client.launch.executable) || ''
+  const name = exe.split(/[\\/]/).pop()
+  if (!name) return []
+  try {
+    const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq ' + name, '/FO', 'CSV', '/NH'],
+      { encoding: 'utf8', windowsHide: true, timeout: 8000 })
+    return out.split(/\r?\n/)
+      .map((line) => /^"([^"]+)","(\d+)"/.exec(line))
+      .filter(Boolean)
+      .map((m) => Number(m[2]))
+  } catch {
+    return []
+  }
+}
+
+/** 轮询等待 CDP 页面出现且能匹配 target 规则（客户端启动早期可能只有 splash 页）。 */
+export async function waitForMatchingPage(port, targetRules, options = {}) {
+  const timeoutMs = Number(options.timeoutMs || 90000)
+  const pollMs = Number(options.pollMs || 1000)
+  const deadline = Date.now() + timeoutMs
+  let seen = []
+  let lastError = null
+  while (Date.now() < deadline) {
+    try {
+      const targets = await listTargets(port)
+      seen = targets.map((t) => (t.title || '') + ' | ' + (t.url || ''))
+      const target = pickTarget(targets, targetRules)
+      if (target) return { target, seen, waited_ms: timeoutMs - Math.max(0, deadline - Date.now()) }
+    } catch (error) {
+      lastError = error
+    }
+    await sleep(pollMs)
+  }
+  throw new DriverError('TARGET_NOT_FOUND',
+    'no page matched the target rules within ' + timeoutMs + 'ms（客户端可能还没加载完）',
+    { port, timeout_ms: timeoutMs, seen, cause: lastError ? lastError.message : null })
+}
+
+/** 轮询等待输入框真的出现且可见（再开始选目录/权限/输入）。 */
+export async function waitForComposer(session, options = {}) {
+  const timeoutMs = Number(options.timeoutMs || 60000)
+  const pollMs = Number(options.pollMs || 800)
+  const selector = options.selector || '[contenteditable="true"], textarea'
+  const deadline = Date.now() + timeoutMs
+  let last = null
+  while (Date.now() < deadline) {
+    last = await session.evaluate(SURFACE_SCRIPT(selector)).catch(() => null)
+    if (last && last.ok) return last
+    await sleep(pollMs)
+  }
+  throw new DriverError('SURFACE_NOT_FOUND',
+    'composer/input box not visible within ' + timeoutMs + 'ms（界面可能还没加载完）',
+    last || {})
 }
 
 export async function injectViaCdp(client, text, options = {}) {
   const steps = []
   const started = Date.now()
-  const ensured = await ensureCdpRunning(client, options.launchTimeoutSeconds)
-  steps.push({ step: 'open', status: 'ok', launched: ensured.launched, pid: ensured.pid || null,
+  const readies = client.ready || {}
+  // 1) 打开（或复用）客户端 —— 串行：调用方保证同一时刻只处理一个客户端
+  // 客户端 ready.port_timeout_seconds 优先（桌面应用启动慢，inject_timeout 20s 不够）
+  const ensured = await ensureCdpRunning(client, readies.port_timeout_seconds || options.launchTimeoutSeconds)
+  steps.push({ step: 'open', status: 'ok', launched: ensured.launched,
+    already_running: Boolean(ensured.already_running), pid: ensured.pid || null,
     duration_ms: Date.now() - started })
-  const { session, target } = await attachCdp(client.port, client.target || {})
-  steps.push({ step: 'attach', status: 'ok', title: target.title, url: target.url })
+
+  // 2) 等页面出现并匹配 target 规则（启动早期只有 splash 页时不能动手）
+  const page = await waitForMatchingPage(client.port, client.target || {}, {
+    timeoutMs: readies.page_timeout_ms, pollMs: readies.poll_ms,
+  })
+  steps.push({ step: 'ready:page', status: 'ok', title: page.target.title, url: page.target.url,
+    waited_ms: page.waited_ms, seen: page.seen })
+
+  const session = new Session(page.target.webSocketDebuggerUrl)
+  await session.call('Runtime.enable')
+  try { await session.call('Page.bringToFront') } catch { /* optional */ }
+
+  // 3) 等输入框真的可见可用 —— 确认之后才开始选目录/权限/输入
+  const composer = await waitForComposer(session, {
+    timeoutMs: readies.composer_timeout_ms, pollMs: readies.poll_ms,
+    selector: (client.surface && client.surface.selector) || undefined,
+  })
+  steps.push({ step: 'ready:composer', status: 'ok', tag: composer.tag,
+    editable: composer.editable })
+
   try {
     // Workspace first: a prompt must land in the project directory the user
     // picked in the console, not in whatever conversation happened to be open.
@@ -836,7 +990,12 @@ export async function injectViaCdp(client, text, options = {}) {
     const confirmed = !after || after.length === 0 || (before && after.length < before.length)
     steps.push({ step: 'submit-confirm', status: confirmed ? 'ok' : 'unconfirmed',
       before, after })
-    return { steps, warnings, confirmed, target: { title: target.title, url: target.url } }
+    return { steps, warnings, confirmed, target: { title: page.target.title, url: page.target.url } }
+  } catch (error) {
+    // 失败也要把已完成的步骤带走，否则 trace 里看不到到底走到哪一步。
+    if (error && typeof error === 'object' && !error.details) error.details = {}
+    if (error && error.details) error.details.steps = [...(error.details.steps || []), ...steps]
+    throw error
   } finally {
     session.close()
   }

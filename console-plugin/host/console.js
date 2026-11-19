@@ -18,6 +18,8 @@ import { injectViaDshNative } from './dsh-native.js'
 import {
   PluginError, agents, capabilities, findSkillRoot, recentJoins, resolveHome, runSkill, status,
 } from './swarm.js'
+// 列表页要显示「插件里输入的目标」：目标原文来自技能侧 auto-goals，读文件只读不改板。
+import { enrichProjects } from './projects.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 export const DEFAULT_DATA_DIR = process.env.AGENT_SWARM_CONSOLE_DIR
@@ -182,9 +184,15 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
             workdir: checkedWorkdir,
           })
       for (const step of result.steps) await appendJsonl(stepFile, { ...base, ...step })
+      // 严格串行：一个客户端处理完，留一点时间让它的界面稳定，再处理下一个。
+      await sleep(Number(config.console.client_settle_ms) || 1500)
       states[clientId] = { state: 'SENT', confirmed: result.confirmed, trace_id: trace,
         target: result.target || null, warnings: result.warnings || [] }
     } catch (error) {
+      // 先把失败前已完成的步骤写进 trace（否则看不到卡在哪一步）
+      for (const step of (error.details && error.details.steps) || []) {
+        await appendJsonl(stepFile, { ...base, ...step })
+      }
       await appendJsonl(stepFile, { ...base, step: 'dispatch.fail',
         code: error.code || 'DRIVER_FAILED', message: error.message, details: error.details || {} })
       states[clientId] = { state: 'FAILED', reason: error.code || 'DRIVER_FAILED',
@@ -315,7 +323,7 @@ export async function overview() {
   try { board = await status(home) } catch (error) {
     return { ok: false, error: error.message, config, capabilities: caps }
   }
-  const projects = board.projects || []
+  const projects = await enrichProjects(home, board.projects || [])
   return {
     ok: true,
     skill: caps,

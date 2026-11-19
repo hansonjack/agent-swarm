@@ -8,6 +8,7 @@ import { dataDir } from './console.js'
 import { pickFolder } from './drivers.js'
 import { checkCli, checkAllClients, readCliChecks } from './cli-check.js'
 import { readElections } from './election.js'
+import { readProjectDetail } from './projects.js'
 
 const CLI_CHECK_MEMO = new Map()
 
@@ -45,6 +46,12 @@ export function createApi({ ctx, home }) {
       return listClients({ cliCheck: withCheck ? (client) => checkCliCached(client) : null })
     },
     'GET /tasks': async (url) => listTasks(url.searchParams.get('project') || undefined),
+    // 项目详情（只读）：任务板 + 认领历史 + 交付验收，回答「谁分派 / 谁处理 / 谁验证」。
+    'GET /project': async (url) => {
+      const project = url.searchParams.get('project')
+      if (!project) throw Object.assign(new Error('project is required'), { code: 'USAGE' })
+      return readProjectDetail(home, project)
+    },
     'GET /logs': async (url) => readLogs({
       project: url.searchParams.get('project') || undefined,
       client: url.searchParams.get('client') || undefined,

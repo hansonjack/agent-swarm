@@ -1,4 +1,4 @@
-﻿# console-plugin（Agent Swarm 控制台 · DSH 插件）
+# console-plugin（Agent Swarm 控制台 · DSH 插件）
 
 这是 `agent-swarm` 技能的 DSH 控制台插件：**输入框上方选一个工作目录 + 完全访问权限，一次「分发」把
 `/agent-swarm <目标>` 注入到每个客户端**（ZCode / WorkBuddy / 豆包 / DSH 自身 / CLI 客户端），
@@ -28,6 +28,7 @@
 | 完全访问 | ZCode（风险弹窗：勾「我已了解风险」→「确认启用」）、WorkBuddy（「确认允许完全访问？」→ 勾选 → 允许）、豆包（菜单选「全部允许」）、DSH（`permissionPresets.set(session, 'danger-full-access')`） |
 | CLI 全权限 | claude / pi / codex / opencode / agy 各自的 `permission.args` 在 spawn 时追加 |
 | 六页签 | 输入 / 配置 / 列表 / 健康 / 日志 / 进化 |
+| 项目任务详情 | 列表页多一列「目标（插件输入）」；点击项目进入任务详情，按 **分派 → 处理 → 验证** 展示每个任务（含标题、独立验证标记、交付物与事件） |
 
 ## 实测状态（2026-11-18）
 

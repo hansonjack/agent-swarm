@@ -92,14 +92,41 @@ window.__ModuleLoader__.load({
       return 'warn'
     }
 
-    function Table({ columns, rows, empty = '暂无数据' }) {
+    function Table({ columns, rows, empty = '暂无数据', onRowClick }) {
       if (!rows || !rows.length) return h('div', { style: { opacity: 0.6 } }, empty)
       return h('table', { style: styles.table },
         h('thead', null, h('tr', null, columns.map(([key, label]) =>
           h('th', { key, style: styles.th }, label)))),
         h('tbody', null, rows.map((row, index) =>
-          h('tr', { key: index }, columns.map(([key]) =>
-            h('td', { key, style: styles.td }, row[key] ?? ''))))))
+          h('tr', {
+            key: row && row.key != null ? row.key : index,
+            style: onRowClick ? { cursor: 'pointer' } : null,
+            title: onRowClick ? '点击查看详情' : undefined,
+            onClick: onRowClick ? () => onRowClick(row) : undefined,
+          }, columns.map(([key, label, render]) =>
+            // 第三项可选：自定义单元格（状态标签 / 目标摘要等）。
+            h('td', { key, style: styles.td }, render ? render(row) : (row[key] ?? '')))))))
+    }
+
+    function fmtTime(value) {
+      if (!value) return '—'
+      return String(value).replace('T', ' ').replace(/\.\d+Z$/, '').replace(/Z$/, '')
+    }
+
+    function person(agentId, client) {
+      if (!agentId) return '—'
+      return client ? `${client} / ${agentId}` : String(agentId)
+    }
+
+    function projectTag(status) {
+      if (status === 'active' || status === 'completed') return 'ok'
+      return 'warn'
+    }
+
+    function taskTag(status) {
+      if (status === 'completed') return 'ok'
+      if (status === 'failed' || status === 'blocked' || status === 'cancelled') return 'bad'
+      return 'warn'
     }
 
     function InputTab({ enabled }) {
@@ -270,23 +297,219 @@ window.__ModuleLoader__.load({
         h('div', { style: styles.card }, header, table, actions))
     }
 
+    /* 任务详情：只读展示 分派（created_by）→ 处理（交付/认领）→ 验证（verified_by）。
+     * 数据语义与技能侧 monitor 的 v_tasks_enriched 一致：创建者不等于执行者，
+     * 验收者与处理者不同则标「独立验证」。 */
+    function TaskDetail({ task }) {
+      const delivery = task.delivery || null
+      const flowBox = (label, value, time, extra) => h('div', {
+        style: { flex: '1 1 180px', minWidth: 150, border: '1px solid var(--dsh-color-border, #ddd)',
+          borderRadius: 8, padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: 3 },
+      },
+      h('div', { style: { fontSize: 11, opacity: 0.6 } }, label),
+      h('div', { style: { fontWeight: 600, wordBreak: 'break-all' } }, value),
+      time ? h('div', { style: { fontSize: 11, opacity: 0.6 } }, time) : null,
+      extra || null)
+
+      const box = (title, content) => content
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+          h('div', { style: { fontWeight: 600, fontSize: 12 } }, title), content)
+        : null
+      const list = (items) => h('ul', { style: { margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 3 } },
+        items.map((item, index) => h('li', { key: index }, String(item))))
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12, padding: '4px 0' } },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+          h('div', { style: { fontWeight: 600, fontSize: 14, lineHeight: 1.45 } },
+            `${task.task_id} · ${task.title || '（无标题）'}`),
+          h('div', { style: { fontSize: 12, opacity: 0.6 } },
+            `${task.type || '—'} · 优先级 ${task.priority ?? '—'} · 风险 ${task.risk_level || '—'}`
+            + `${delivery ? ` · 交付 ${delivery.delivery_id}（${delivery.status || '—'}）` : ''}`)),
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'stretch', flexWrap: 'wrap' } },
+          flowBox('分派（创建任务）', person(task.assigned_by, task.assigned_by_client),
+            `创建 ${fmtTime(task.created_at)}`),
+          h('div', { style: { opacity: 0.35, alignSelf: 'center' } }, '→'),
+          flowBox('处理（交付 / 认领）', person(task.processed_by, task.processed_by_client),
+            task.claimed_at ? `认领 ${fmtTime(task.claimed_at)}` : '无认领记录'),
+          h('div', { style: { opacity: 0.35, alignSelf: 'center' } }, '→'),
+          flowBox('验证（验收交付）', person(task.verified_by, task.verified_by_client),
+            task.verified_at ? `验收 ${fmtTime(task.verified_at)}` : '未验收',
+            task.independent_verify ? h('span', { style: styles.tag('ok') }, '独立验证') : null)),
+        task.objective ? box('目标', h('div', { style: { lineHeight: 1.55 } }, task.objective)) : null,
+        task.acceptance_criteria.length ? box('验收标准', list(task.acceptance_criteria)) : null,
+        task.outputs.length ? box('产物路径', list(task.outputs)) : null,
+        task.result_summary ? box('结果摘要', h('div', { style: { lineHeight: 1.55 } }, task.result_summary)) : null,
+        delivery && delivery.artifacts.length ? box('交付物',
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+            delivery.artifacts.map((artifact, index) => h('div', { key: index, style: { fontSize: 12 } },
+              h('code', null, artifact.path || ''),
+              artifact.bytes ? h('span', { style: { opacity: 0.55 } }, `  ${artifact.bytes} B`) : null)))) : null,
+        delivery && delivery.acceptance.length ? box('验收核对',
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+            delivery.acceptance.map((item, index) => h('div', { key: index, style: { fontSize: 12 } },
+              h('span', { style: styles.tag(item.passed === false ? 'bad' : 'ok') },
+                item.passed === false ? '未通过' : '通过'),
+              ' ', h('span', null, item.criterion || ''))))) : null,
+        task.claims.length ? box(`认领历史（${task.claims.length}）`,
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+            task.claims.map((claim) => h('div', { key: claim.claim_seq, style: { fontSize: 12 } },
+              `#${claim.claim_seq} ${person(claim.agent_id, claim.client)} · ${fmtTime(claim.claimed_at)} · ${claim.status || ''}`
+              + `${claim.release_reason ? ` · ${claim.release_reason}` : ''}`
+              + `${claim.takeover_of ? ` · 接管 ${claim.takeover_of}` : ''}`)))) : null,
+        task.events.length ? box('任务事件（最近）', h('pre', { style: styles.pre },
+          task.events.map((event) => `${fmtTime(event.ts)}  ${event.type}  ${event.client || ''} ${event.agent_id || ''}  ${event.summary || ''}`).join('\n'))) : null,
+        delivery && delivery.known_limits.length ? box('已知限制', list(delivery.known_limits)) : null,
+        delivery && delivery.follow_ups.length ? box('后续', list(delivery.follow_ups)) : null,
+      )
+    }
+
+    /* 项目详情：目标原文 + 任务表（分派/处理/验证），点任务行展开完整证据。 */
+    function ProjectDetail({ projectId, onBack }) {
+      const [data, setData] = useState(null)
+      const [error, setError] = useState('')
+      const [openTask, setOpenTask] = useState('')
+      const load = useCallback(() => {
+        setError('')
+        call(`/project?project=${encodeURIComponent(projectId)}`)
+          .then(setData)
+          .catch((problem) => setError(problem.message))
+      }, [projectId])
+      useEffect(() => { setData(null); load() }, [load])
+
+      if (error) return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('button', { style: styles.ghost, onClick: onBack }, '← 返回项目列表'),
+        h('div', { style: { color: '#b3261e' } }, error))
+      if (!data) return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('button', { style: styles.ghost, onClick: onBack }, '← 返回项目列表'),
+        h('div', { style: { opacity: 0.6 } }, '加载项目详情…'))
+
+      const project = data.project
+      const tasks = data.tasks || []
+      const sourceLabel = project.goal_source === 'plugin-input'
+        ? '插件输入原文'
+        : project.goal_source === 'project-goal' ? 'PROJECT.json goal' : 'PROJECT.json name'
+      const metaChip = (label, value) => h('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: 2, padding: '6px 10px',
+          border: '1px solid var(--dsh-color-border-weak, #eee)', borderRadius: 6 },
+      },
+      h('span', { style: { fontSize: 11, opacity: 0.55 } }, label),
+      h('span', { style: { fontSize: 12 } }, value || '—'))
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { style: styles.row },
+          h('button', { style: styles.ghost, onClick: onBack }, '← 返回项目列表'),
+          h('code', null, project.project_id),
+          h('span', { style: styles.tag(projectTag(project.status)) }, project.status || '?'),
+          project.phase ? h('span', { style: { opacity: 0.6 } }, `阶段 ${project.phase}`) : null,
+          h('button', { style: { ...styles.ghost, marginLeft: 'auto' }, onClick: load }, '刷新')),
+        h('div', { style: styles.card },
+          h('div', { style: { fontWeight: 600 } }, '目标（插件里输入的）'),
+          h('div', { style: { whiteSpace: 'pre-wrap', lineHeight: 1.6, fontSize: 14 } }, project.goal || '—'),
+          h('div', { style: { fontSize: 12, opacity: 0.6 } },
+            `来源：${sourceLabel} · 创建 ${fmtTime(project.created_at)} · 更新 ${fmtTime(project.updated_at)}`),
+          h('div', { style: styles.row },
+            metaChip('分派 / 创建人', person(project.created_by, null)),
+            metaChip('planner', person(project.planner, project.planner_client)),
+            metaChip('闭包负责人', project.closure_owner),
+            metaChip('首个入场', project.first_entrant))),
+        h('div', { style: styles.row },
+          h('span', { style: styles.tag('ok') }, `任务 ${project.counts.tasks}`),
+          h('span', { style: styles.tag('ok') }, `已完成 ${project.counts.completed}`),
+          h('span', { style: styles.tag('warn') }, `未完成 ${project.counts.open}`),
+          h('span', { style: styles.tag('ok') }, `已验证 ${project.counts.verified}`)),
+        h('div', { style: styles.card },
+          h('div', { style: { fontWeight: 600 } }, `任务（${tasks.length}）· 分派 → 处理 → 验证`),
+          h('div', { style: { fontSize: 12, opacity: 0.6 } }, '点击任务行展开：目标、验收标准、交付物、认领历史与事件。'),
+          tasks.length ? h('table', { style: styles.table },
+            h('thead', null, h('tr', null,
+              ['任务（标题）', '状态', '分派（创建）', '处理（交付）', '验证（验收）', '更新'].map((label) =>
+                h('th', { key: label, style: styles.th }, label)))),
+            h('tbody', null, tasks.map((task) => h(React.Fragment, { key: task.task_id },
+              h('tr', {
+                style: { cursor: 'pointer' },
+                title: '点击展开任务详情',
+                onClick: () => setOpenTask(openTask === task.task_id ? '' : task.task_id),
+              },
+              h('td', { style: styles.td },
+                h('div', { style: { fontWeight: 600, lineHeight: 1.45, maxWidth: 460 } },
+                  `${openTask === task.task_id ? '▾ ' : '▸ '}${task.title || '（无标题）'}`),
+                h('div', { style: { fontSize: 11, opacity: 0.55 } }, task.task_id)),
+              h('td', { style: styles.td },
+                h('span', { style: styles.tag(taskTag(task.status)) }, task.status || '?')),
+              h('td', { style: styles.td }, person(task.assigned_by, task.assigned_by_client)),
+              h('td', { style: styles.td }, person(task.processed_by, task.processed_by_client)),
+              h('td', { style: styles.td },
+                person(task.verified_by, task.verified_by_client),
+                task.independent_verify
+                  ? h('span', { style: { ...styles.tag('ok'), marginLeft: 6 } }, '独立')
+                  : null),
+              h('td', { style: { ...styles.td, fontSize: 12, opacity: 0.7 } }, fmtTime(task.updated_at))),
+              openTask === task.task_id
+                ? h('tr', { key: `${task.task_id}-detail` },
+                  h('td', { colSpan: 6, style: { ...styles.td, background: 'var(--dsh-color-bg-soft, #fafafa)' } },
+                    h(TaskDetail, { task })))
+                : null)))) : h('div', { style: { opacity: 0.6 } }, '该项目还没有任务文件。')),
+        h('div', { style: styles.card },
+          h('div', { style: { fontWeight: 600 } }, `参与者（${(data.agents || []).length}）`),
+          h(Table, {
+            columns: [['agent_id', 'Agent'], ['client', '客户端'], ['role', '角色'], ['status', '状态'],
+              ['joined_at', '入场'], ['last_seen', '最近活动']],
+            rows: (data.agents || []).map((agent) => ({
+              ...agent,
+              role: agent.role || '—',
+              joined_at: fmtTime(agent.joined_at),
+              last_seen: fmtTime(agent.last_seen),
+            })),
+            empty: '没有 agent 文件',
+          })),
+        (data.project_events || []).length ? h('div', { style: styles.card },
+          h('strong', null, '项目事件（最近）'),
+          h('pre', { style: styles.pre },
+            data.project_events.map((event) =>
+              `${fmtTime(event.ts)}  ${event.type}  ${event.client || ''} ${event.agent_id || ''}  ${event.summary || ''}`).join('\n'))) : null,
+      )
+    }
+
     function ListsTab() {
       const [data, setData] = useState(null)
       const [error, setError] = useState('')
-      useEffect(() => {
+      const [selected, setSelected] = useState(null)
+      const load = useCallback(() => {
+        setError('')
         call('/overview').then(setData).catch((problem) => setError(problem.message))
       }, [])
+      useEffect(() => { load() }, [load])
+
+      if (selected) {
+        return h(ProjectDetail, {
+          projectId: selected,
+          onBack: () => { setSelected(null); load() },
+        })
+      }
       if (error) return h('div', { style: { color: '#b3261e' } }, error)
       if (!data) return h('div', null, '加载中…')
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('div', { style: styles.card },
-          h('div', { style: { fontWeight: 600 } }, '项目'),
+          h('div', { style: { fontWeight: 600 } }, `项目（${(data.projects || []).length}）· 点击项目查看任务详情`),
+          h('div', { style: { fontSize: 12, opacity: 0.6 } },
+            '「目标」列是插件输入框里分发的目标原文；进入项目后按 分派 → 处理 → 验证 展示每个任务。'),
           h(Table, {
-            columns: [['project_id', '项目'], ['status', '状态'], ['phase', '阶段'],
-              ['planner', 'planner'], ['open_tasks', '未完成'], ['open_claims', '认领中']],
-            rows: (data.projects || []).map((project) => ({
-              ...project, planner: project.planner || '—',
-            })),
+            onRowClick: (row) => setSelected(row.project_id),
+            columns: [
+              ['project_id', '项目'],
+              // 用户要的那一列：插件里输入的目标，原文完整显示（自动换行），悬停可看全文。
+              ['goal', '目标（插件输入）', (row) => h('span', {
+                title: row.goal || '',
+                style: { display: 'block', maxWidth: 460, whiteSpace: 'normal', lineHeight: 1.45 },
+              }, row.goal || '—')],
+              ['status', '状态', (row) => h('span', { style: styles.tag(projectTag(row.status)) }, row.status || '—')],
+              ['phase', '阶段'],
+              ['planner', 'planner', (row) => row.planner || '—'],
+              ['open_tasks', '未完成'],
+              ['open_claims', '认领中'],
+              ['updated_at', '更新', (row) => fmtTime(row.updated_at)],
+            ],
+            rows: data.projects || [],
           })),
         h('div', { style: styles.card },
           h('div', { style: { fontWeight: 600 } }, '客户端（启用 = 自动分发）'),
