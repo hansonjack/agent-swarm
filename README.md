@@ -346,6 +346,15 @@ v1.15.1 控制台插件联调修复（真实分发失败排查）：
 - `verify_timeout_seconds` 120s；DSH/WorkBuddy/Pi 实测三方 JOINED 同一项目。
 - 控制台输入页保持挂载：切换 tab 不再丢失「分发中…」状态。
 
+v1.15.2 恢复控制台注入内容为 `/agent-swarm <插件输入>`：
+
+- v1.15.1 联调时临时把注入改成显式 `swarm.py enter ...` 调试命令；现恢复为用户要求的
+  `/agent-swarm <插件里输入的目标>`，不再附加命令、路径、agent id 等调试文本。
+- 保留 v1.15.1 的稳定性修复：canonical project 校验、re-entry heartbeat、Windows CLI
+  单命令行 spawn、Pi `--model deepseek-flash`、`auto_dispatch` 读 input 配置、切 tab 不丢 busy。
+- 实测：dsh + workbuddy + pi 收到完全一致的 `/agent-swarm 审查代码，只审查不修改`，
+  三者 JOINED 同一项目 P-goal-0e07fe94bb37，status=COMPLETED（60.8s）。
+
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
 ## 本机模式（默认，开箱即用）

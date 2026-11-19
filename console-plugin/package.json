@@ -1,6 +1,6 @@
 {
   "name": "agent-swarm-console",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "agent-swarm 控制台：一次输入分发到所有客户端、配置/健康/日志/进化",
   "type": "module",

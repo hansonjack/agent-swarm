@@ -78,13 +78,9 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
   const wanted = explicitTargets
     ? [...new Set(targets.map(String))]
     : enabledClients(config).map((client) => client.id).filter((id) => id !== initiator)
-  // 注入的文本不是用户手动敲的斜杠命令，部分客户端 Agent 会把
-  // "/agent-swarm ..." 当普通聊天/代码审查处理，甚至完全不加载技能。
-  // 直接给出可执行的 enter 命令，任何有 shell 的客户端都能确定性地入群。
-  let skillRoot = null
-  try { skillRoot = await findSkillRoot() } catch { /* fallback below */ }
-  const goalDir = path.join(dataDir(), 'console-goals')
-  if (!dryRun) await fs.mkdir(goalDir, { recursive: true })
+  // 用户明确要求：各客户端收到的内容必须与插件输入一致——
+  // 只发送 `/agent-swarm <插件里输入的目标>`，不要塞调试命令/额外指令。
+  const prompt = `/agent-swarm ${goal.trim().replace(/\s+/g, ' ')}`
   const trace = traceId()
   const startedAt = Date.now()
   const stepFile = path.join(dataDir(), 'steps', `${trace}.jsonl`)
@@ -94,28 +90,6 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
     const client = config.clients[clientId]
     if (!client) { states[clientId] = { state: 'FAILED', reason: 'UNKNOWN_CLIENT' }; continue }
     if (!client.enabled) { states[clientId] = { state: 'SKIPPED', reason: 'DISABLED' }; continue }
-    const normalizedGoal = goal.trim().replace(/\s+/g, ' ')
-    let prompt = `/agent-swarm ${normalizedGoal}`
-    if (!dryRun && skillRoot) {
-      const goalFile = path.join(goalDir, `${trace}-${clientId}.txt`)
-      await fs.writeFile(goalFile, goal.trim(), 'utf8')
-      const safeClient = String(clientId).replace(/[^A-Za-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-      const agentId = `A-${safeClient}-console`
-      const swarmPy = path.join(skillRoot, 'scripts', 'swarm.py')
-      if (client.method === 'cli') {
-        // CLI clients are spawned through a Windows shell; multiline prompts with
-        // nested quotes get mangled there. Give them one unquoted single-line
-        // command instead (our usual paths contain no spaces).
-        prompt = `立即执行命令加入 agent-swarm，不要先做分析：python ${swarmPy} enter --home ${resolveHome()} --goal-file ${goalFile} --agent ${agentId} --client ${clientId} --json`
-      } else {
-        prompt = [
-          '请立即执行下面这条命令加入 agent-swarm 蜂群（不要先做业务分析或代码审查）：',
-          `python "${swarmPy}" enter --home "${resolveHome()}" --goal-file "${goalFile}" --agent ${agentId} --client ${clientId} --json`,
-          '执行成功后只回复：JOINED',
-        ].join('\n')
-      }
-    }
     if (dryRun) { states[clientId] = { state: 'DRY_RUN', prompt }; continue }
 
     const attemptId = 'A1'
