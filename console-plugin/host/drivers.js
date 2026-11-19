@@ -653,7 +653,8 @@ export async function pickFolder(initial, options = {}) {
   if (options.title) args.push('-Title', String(options.title))
   const timeoutMs = Number(options.timeoutMs || 180000)
   const started = Date.now()
-  const child = spawn(process.env.AGENT_SWARM_POWERSHELL || 'powershell.exe', args, { windowsHide: false })
+  // windowsHide 只隐藏「控制台窗口」，脚本自己创建的 Win32 文件夹对话框仍然正常显示
+  const child = spawn(process.env.AGENT_SWARM_POWERSHELL || 'powershell.exe', args, { windowsHide: true })
   let stderr = ''
   child.stderr?.on('data', (chunk) => { stderr += chunk })
   const closed = new Promise((resolve) => {
@@ -1086,6 +1087,9 @@ export async function injectViaCdp(client, text, options = {}) {
   // 1) 打开（或复用）客户端 —— 串行：调用方保证同一时刻只处理一个客户端
   // 客户端 ready.port_timeout_seconds 优先（桌面应用启动慢，inject_timeout 20s 不够）
   const ensured = await ensureCdpRunning(client, readies.port_timeout_seconds || options.launchTimeoutSeconds)
+  options.onPhase && options.onPhase('open', {
+    launched: ensured.launched, already_running: ensured.already_running, restarted: ensured.restarted,
+  })
   steps.push({ step: 'open', status: 'ok', launched: ensured.launched,
     already_running: Boolean(ensured.already_running), restarted: Boolean(ensured.restarted),
     killed: ensured.killed || null, pid: ensured.pid || null,
@@ -1107,6 +1111,7 @@ export async function injectViaCdp(client, text, options = {}) {
     timeoutMs: readies.composer_timeout_ms, pollMs: readies.poll_ms,
     selector: (client.surface && client.surface.selector) || undefined,
   })
+  options.onPhase && options.onPhase('ready', { tag: composer.tag })
   steps.push({ step: 'ready:composer', status: 'ok', tag: composer.tag,
     editable: composer.editable })
 
@@ -1151,6 +1156,7 @@ export async function injectViaCdp(client, text, options = {}) {
       return true;
     })()`).catch(() => {})
     }
+    options.onPhase && options.onPhase('submitted', { confirmed: !after || after.length === 0 })
     const confirmed = !after || after.length === 0 || (before && after.length < before.length)
     steps.push({ step: 'submit-confirm', status: confirmed ? 'ok' : 'unconfirmed',
       before, after })
@@ -1343,6 +1349,7 @@ export async function injectViaCli(client, prompt, options = {}) {
     throw new DriverError('CLI_SPAWN_FAILED', 'CLI process did not start',
       { command, plan, log: logFile })
   }
+  options.onPhase && options.onPhase('spawned', { pid: child.pid, plan })
   return {
     steps: [{ step: 'cli-spawn', status: 'ok', pid: child.pid, plan, program: shim ? shim.program : command,
       argv: shim ? [...shim.prefixArgs, ...rendered] : [command, ...rendered],

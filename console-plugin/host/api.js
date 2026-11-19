@@ -1,7 +1,8 @@
 /** Minimal JSON API served on the Web GUI origin. */
 import {
-  act, dispatch, evolutionCollect, evolutionDistribute, evolutionGate,
-  listClients, listTasks, overview, readLogs,
+  act, beginDispatchProgress, dispatch, evolutionCollect, evolutionDistribute, evolutionGate,
+  listClients, listTasks, newTraceId, overview, readDispatchProgress, readLogs,
+  finishDispatchProgress,
 } from './console.js'
 import { loadConfig, saveConfig } from './config.js'
 import { dataDir } from './console.js'
@@ -96,7 +97,39 @@ export function createApi({ ctx, home }) {
       trace: url.searchParams.get('trace') || undefined,
       limit: Number(url.searchParams.get('limit') || 200),
     }),
-    'POST /dispatch': async (_url, payload) => dispatch(payload),
+    // async:true → 立刻返回 trace_id，前端轮询 /dispatch/progress 显示实时进度。
+    // 同步模式仍然保留（脚本/测试用），行为不变。
+    'POST /dispatch': async (_url, payload) => {
+      if (payload && payload.async) {
+        const trace = newTraceId()
+        const targets = Array.isArray(payload.targets) && payload.targets.length ? payload.targets : []
+        // 先建进度记录：dispatch() 可能在校验阶段就立刻失败（目标为空 / 没选目录），
+        // 那种失败也必须让面板看得见，否则前端会一直转圈。
+        try {
+          beginDispatchProgress({
+            trace,
+            prompt: '/agent-swarm ' + String(payload.goal || ''),
+            workdir: payload.workdir || null,
+            dryRun: false,
+            targets,
+            config: await loadConfig(dataDir()),
+          })
+        } catch { /* 进度记录失败不影响分发 */ }
+        dispatch({ ...payload, trace }).catch((error) => {
+          finishDispatchProgress(trace, { status: 'failed', error })
+        })
+        return { trace_id: trace, async: true, targets: payload.targets || null }
+      }
+      return dispatch(payload)
+    },
+    'GET /dispatch/progress': async (url) => {
+      const trace = url.searchParams.get('trace') || null
+      const record = readDispatchProgress(trace)
+      if (!record) {
+        return { found: false, trace_id: trace, message: '没有这次分发的进度（可能已重启或超过保留条数）' }
+      }
+      return { found: true, ...record }
+    },
     'POST /act': async (_url, payload) => act(payload),
     'GET /evolution/collect': async (url) => evolutionCollect({
       days: Number(url.searchParams.get('days') || 7),

@@ -45,16 +45,47 @@ window.__ModuleLoader__.load({
 
     async function call(path, options = {}) {
       await resolveApi()
-      const response = await fetch(`${API}${path}`, {
-        headers: { 'content-type': 'application/json' },
-        ...options,
-      })
+      let response
+      try {
+        response = await fetch(`${API}${path}`, {
+          headers: { 'content-type': 'application/json' },
+          ...options,
+        })
+      } catch (problem) {
+        // 「Failed to fetch」= 请求根本没到服务端：把地址和原因一起说清楚，别让用户猜
+        throw new Error(`连不上控制台 API（${API}${path}）：${problem.message || problem}。请确认 DSH 已重启并加载了最新插件。`)
+      }
+      const type = String(response.headers.get('content-type') || '')
+      if (!type.includes('application/json')) {
+        throw new Error(`API 返回的不是 JSON（HTTP ${response.status}，${type || '无 content-type'}）：${API}${path} —— 可能是插件版本不一致，重启 DSH 后再试`)
+      }
       const body = await response.json()
       if (!body.ok) {
         const error = body.error || {}
         throw new Error(`${error.code || 'ERROR'}: ${error.message || 'request failed'}`)
       }
       return body.data
+    }
+
+    // 进度状态 → 展示用的文字/颜色
+    const PROGRESS_LABEL = {
+      queued: '排队中',
+      'cli-check': '检查 CLI',
+      opening: '正在打开',
+      preparing: '准备目录/权限',
+      sent: '已发送，等待入群',
+      waiting: '等待入群',
+      joined: '已入群',
+      uncertain: '未确认',
+      failed: '失败',
+      skipped: '已跳过',
+    }
+    function progressColor(state) {
+      if (state === 'joined') return '#1a7f37'
+      if (state === 'failed') return '#b3261e'
+      if (state === 'uncertain') return '#9a6700'
+      if (state === 'queued' || state === 'skipped') return '#6b7280'
+      return '#247bbf'
     }
 
     const styles = {
@@ -223,6 +254,7 @@ window.__ModuleLoader__.load({
       const [result, setResult] = useState(null)
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
+      const [progress, setProgress] = useState(null)
 
       useEffect(() => {
         setSelected(enabled.map((client) => client.id))
@@ -310,13 +342,73 @@ window.__ModuleLoader__.load({
       }
 
 
+      // 轮询进度：直到 status 不再是 running
+      async function watchProgress(traceId) {
+        let misses = 0
+        for (let i = 0; i < 3000; i += 1) {
+          let snapshot = null
+          try {
+            snapshot = await call('/dispatch/progress?trace=' + encodeURIComponent(traceId))
+          } catch { /* 网络抖动就让下一轮再试 */ }
+          if (snapshot && snapshot.found) {
+            misses = 0
+            setProgress(snapshot)
+            if (snapshot.status !== 'running') return snapshot
+          } else {
+            // 连续 5 次都查不到这次分发 = 宿主根本没开始（进程重载/版本不一致）
+            misses += 1
+            if (misses >= 5) {
+              setError('宿主没有这次分发的进度记录（trace ' + traceId + '）——请重启 DSH 后再试')
+              return null
+            }
+          }
+          await new Promise((resolve) => setTimeout(resolve, 700))
+        }
+        return null
+      }
+
       async function run(dryRun) {
-        setBusy(true); setError('')
+        // 先在本地拦住最常见的误操作：没选工作目录（宿主也会拒，但这里提示更快更清楚）
+        if (!dryRun && !String(workdir || '').trim()) {
+          setError('请先在上方选择工作目录（点「选择工作目录」）')
+          return
+        }
+        setBusy(true); setError(''); setResult(null); setProgress(null)
         try {
-          setResult(await call('/dispatch', {
+          // 预览（dryRun）走同步，秒回；真实分发走异步 + 进度轮询
+          if (dryRun) {
+            const preview = await call('/dispatch', {
+              method: 'POST',
+              body: JSON.stringify({ goal, workdir, targets: selected, dryRun: true }),
+            })
+            setResult(preview)
+            return
+          }
+          const started = await call('/dispatch', {
             method: 'POST',
-            body: JSON.stringify({ goal, workdir, targets: selected, dryRun }),
-          }))
+            body: JSON.stringify({ goal, workdir, targets: selected, async: true }),
+          })
+          const finalSnapshot = await watchProgress(started.trace_id)
+          if (finalSnapshot) {
+            setProgress(finalSnapshot)
+            setResult({
+              trace_id: finalSnapshot.trace_id,
+              status: String(finalSnapshot.status || '').toUpperCase(),
+              workdir: finalSnapshot.workdir,
+              prompt: finalSnapshot.prompt,
+              joined: finalSnapshot.joined || [],
+              failed: finalSnapshot.failed || [],
+              states: Object.fromEntries(Object.entries(finalSnapshot.clients || {}).map(([id, value]) => [id, {
+                state: value.state === 'joined' ? 'JOINED'
+                  : value.state === 'failed' ? 'FAILED'
+                    : value.state === 'uncertain' ? 'INPUT_UNCERTAIN' : 'SENT',
+                reason: value.reason || value.detail || '',
+                project_id: value.project_id || '',
+              }])),
+            })
+          } else {
+            setError('进度轮询超时（>35 分钟），请到「日志」页看 trace ' + started.trace_id)
+          }
         } catch (problem) { setError(problem.message) } finally { setBusy(false) }
       }
 
@@ -396,6 +488,42 @@ window.__ModuleLoader__.load({
             }, busy ? '···' : '↑')),
         ),
       ),
+      // 进度清单：哪个客户端在打开、哪个已打开、哪个已入群
+      progress && progress.clients
+        ? h('div', { style: styles.card },
+          h('div', { style: styles.row },
+            h('strong', null, '分发进度'),
+            h('span', { style: styles.tag(progress.status === 'completed' ? 'ok' : progress.status === 'failed' ? 'bad' : 'warn') },
+              progress.status === 'running' ? '进行中' : progress.status === 'completed' ? '已完成' : progress.status === 'partial' ? '部分完成' : '失败'),
+            h('span', { style: { fontSize: 12, opacity: 0.55 } }, 'trace ' + progress.trace_id),
+            progress.phase === 'verifying'
+              ? h('span', { style: { fontSize: 12, opacity: 0.7 } }, '（等待各客户端入群…）')
+              : null),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+            Object.values(progress.clients).map((item) => h('div', {
+              key: item.id,
+              style: { display: 'flex', gap: 10, alignItems: 'center', padding: '4px 2px', fontSize: 13,
+                borderBottom: '1px solid var(--dsw-alias-border-l1, #f0f0f0)' },
+            },
+            h('span', { style: { width: 10, height: 10, borderRadius: 999, flex: '0 0 auto',
+              background: progressColor(item.state) } }),
+            h('span', { style: { width: 96, flex: '0 0 auto' } }, item.name || item.id),
+            h('span', { style: { width: 130, flex: '0 0 auto', whiteSpace: 'nowrap',
+              color: progressColor(item.state) } },
+              PROGRESS_LABEL[item.state] || item.state),
+            h('span', { style: { flex: '1 1 auto', minWidth: 0, opacity: 0.75, overflow: 'hidden',
+              textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              title: item.message || item.detail || '' },
+              // 状态文字已经说明了就不重复；有额外说明（失败原因/pid）才显示
+              (() => {
+                const detail = String(item.message || item.detail || '')
+                const label = PROGRESS_LABEL[item.state] || item.state
+                return detail === label ? '' : detail
+              })()),
+            item.duration_ms
+              ? h('span', { style: { fontSize: 11, opacity: 0.5, flex: '0 0 auto' } }, (item.duration_ms / 1000).toFixed(1) + 's')
+              : null))))
+        : null,
         error ? h('div', { style: { color: '#b3261e' } }, error) : null,
         result ? h('div', { style: styles.card },
           h('div', { style: styles.row },

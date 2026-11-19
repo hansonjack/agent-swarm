@@ -85,6 +85,45 @@ CDP 客户端（ZCode / WorkBuddy / 豆包）走 UI 里的权限控件：
 | 日志 | 插件侧分发步骤（steps.jsonl）+ 项目共识事件（board/events） |
 | 进化 | 分析最近 N 天 → 检测器信号；跑门禁（doctor + 全量测试）；分发预检 |
 
+## 分发进度（输入框下方实时清单）
+
+分发是**异步**的：面板 `POST /dispatch { async: true }` 拿到 `trace_id` 就返回，
+随后每 700ms 轮询 `GET /dispatch/progress?trace=`，把每个客户端的状态画成清单。
+
+状态机（宿主内存记录，保留最近 20 次）：
+
+| 状态 | 含义 | 由谁打点 |
+|---|---|---|
+| `queued` | 排队中 | dispatch 开始时 |
+| `cli-check` | 检查 CLI 能否运行 | CLI 闸门 |
+| `opening` | 正在打开客户端 | `injectViaCdp` 的 `onPhase('open')` |
+| `preparing` | 界面就绪，准备目录/权限 | `onPhase('ready')`（dsh-native 建好会话时同样报） |
+| `sent` | 已发送（含 pid） | `onPhase('submitted')` / `onPhase('spawned')` |
+| `waiting` | 已发送，等待入群 | verify 阶段开始 |
+| `joined` | 已入群（含 project_id / event_id） | verify 命中或对账通过 |
+| `uncertain` | 未确认（超时 / 不在项目参与者里） | verify 超时 / 对账降级 |
+| `failed` | 失败（带原因） | 各阶段错误 |
+
+要点：
+
+- 异步分支在**调用 dispatch 之前**就建进度记录，这样「没选目录 / 目标为空」这种
+  立刻失败也会出现在清单里（而不是让面板一直转圈）
+- 面板也会本地先拦一次「没选工作目录」，提示更快
+- 进度接口连续 5 次查不到 → 提示「宿主没有这次分发的进度记录，请重启 DSH」
+
+## 静默：不弹 cmd 窗口
+
+所有子进程都必须 `windowsHide: true`，否则 Windows 上会一闪而过一个黑窗
+（`shell: true` 会经 `cmd.exe`，最容易闪）。审计后修掉的三处：
+
+| 位置 | 场景 |
+|---|---|
+| `host/console.js` skill 检查的 `spawn(..., { shell: true })` | 环境健康 / act 跑技能脚本（主因） |
+| `host/console.js` `spawn('git', ...)` | 进化页读 git 历史 |
+| `host/drivers.js` `pickFolder` 的 PowerShell | 旧的原生目录对话框 |
+
+唯一保留 `windowsHide: false` 的是 `launchApp` —— 那是要你看得见桌面客户端窗口。
+
 ## 性能
 
 面板首屏**不等 CLI 自检**（首跑要 30~40s，会卡住整页）：

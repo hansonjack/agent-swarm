@@ -41,9 +41,17 @@ function isAllowedOrigin(origin) {
   }
 }
 
-/** 统一 JSON 响应；不回 ACAO（跨站浏览器既拿不到响应，预检也过不去）。 */
-function sendJson(res, status, payload) {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+/**
+ * 统一 JSON 响应。
+ *
+ * ACAO 策略：只回显 **loopback** 来源（页面在 127.0.0.1/localhost 上，跨端口访问本 API 时
+ * 浏览器需要它）。这样同源路由失效时面板还能退回端口探测，而任意外部网站仍然被挡在 403。
+ */
+function sendJson(res, status, payload, req) {
+  const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+  const origin = req && req.headers && req.headers.origin
+  if (origin && isAllowedOrigin(origin)) headers['access-control-allow-origin'] = origin
+  res.writeHead(status, headers)
   res.end(JSON.stringify(payload))
 }
 
@@ -53,8 +61,11 @@ function fail(res, error) {
   res.end(JSON.stringify({ ok: false, error: { code: 'INTERNAL', message: String(error && error.message || error) } }))
 }
 
-function send(res, response) {
-  res.writeHead(response.status, Object.fromEntries(response.headers.entries()))
+function send(res, response, origin) {
+  const headers = Object.fromEntries(response.headers.entries())
+  // 只对 loopback 来源回 ACAO：同源路由不可用时面板还能退回端口探测。
+  if (origin && isAllowedOrigin(origin)) headers['access-control-allow-origin'] = origin
+  res.writeHead(response.status, headers)
   response.arrayBuffer().then((buffer) => res.end(Buffer.from(buffer)))
     .catch(() => res.end())
 }
@@ -70,14 +81,25 @@ export function apply(ctx) {
   const server = http.createServer((req, res) => {
     // 跨站来源直接拒（浏览器发起的跨站请求一定带 Origin）
     if (!isAllowedOrigin(req.headers.origin)) {
-      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN_ORIGIN', message: 'cross-origin requests are not allowed' } })
+      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN_ORIGIN', message: 'cross-origin requests are not allowed' } }, req)
       return
     }
-    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return }
+    if (req.method === 'OPTIONS') {
+      // 预检：只对 loopback 来源放行（外部站点拿不到 ACAO，预检必失败）
+      const origin = req.headers.origin
+      const headers = { 'cache-control': 'no-store' }
+      if (origin && isAllowedOrigin(origin)) {
+        headers['access-control-allow-origin'] = origin
+        headers['access-control-allow-methods'] = 'GET, POST, OPTIONS'
+        headers['access-control-allow-headers'] = 'content-type'
+        headers['access-control-max-age'] = '600'
+      }
+      res.writeHead(204, headers); res.end(); return
+    }
     if (req.method === 'POST') {
       const type = String(req.headers['content-type'] || '')
       if (!type.includes('application/json')) {
-        sendJson(res, 415, { ok: false, error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'POST requires content-type: application/json' } })
+        sendJson(res, 415, { ok: false, error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'POST requires content-type: application/json' } }, req)
         return
       }
     }
@@ -91,7 +113,7 @@ export function apply(ctx) {
         aborted = true
         // 先把 413 发出去，响应写完后才断连接 —— 直接 destroy 会把响应也掐掉，
         // 调用方只会看到 ECONNRESET，拿不到明确的 413。
-        sendJson(res, 413, { ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'request body exceeds 1MB' } })
+        sendJson(res, 413, { ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'request body exceeds 1MB' } }, req)
         res.once('finish', () => { try { req.destroy() } catch { /* ignore */ } })
         return
       }
@@ -103,7 +125,7 @@ export function apply(ctx) {
       try {
         const request = toRequest(req, body)
         Promise.resolve(api.handle(request))
-          .then((response) => send(res, response))
+          .then((response) => send(res, response, req.headers.origin))
           .catch((error) => fail(res, error))
       } catch (error) {
         fail(res, error)
@@ -166,7 +188,7 @@ export function apply(ctx) {
         })
         await new Promise((resolve) => { req.on('end', resolve); req.on('error', resolve) })
         if (tooLarge) {
-          sendJson(res, 413, { ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'request body exceeds 1MB' } })
+          sendJson(res, 413, { ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'request body exceeds 1MB' } }, req)
           return
         }
         const buffer = Buffer.concat(chunks)

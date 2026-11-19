@@ -184,7 +184,7 @@ function findUserMessage(session, requestId, prompt) {
  * @param {{workdir:string, prompt:string, preset?:string}} input
  * @returns {Promise<{steps:Array, warnings:string[], confirmed:boolean, target:object}>}
  */
-export async function injectViaDshNative({ workdir, prompt, preset } = {}) {
+export async function injectViaDshNative({ workdir, prompt, preset, onPhase } = {}) {
   requireContext()
   if (!workdir || !String(workdir).trim()) {
     throw new NativeError('WORKDIR_REQUIRED', 'dsh-native 注入需要工作目录')
@@ -263,6 +263,7 @@ export async function injectViaDshNative({ workdir, prompt, preset } = {}) {
     throw new NativeError('SESSION_NOT_CREATED', 'sessionController.create 未返回会话 id',
       { workspace_id: String(workspace.id), result: created, steps })
   }
+  onPhase && onPhase('ready', { stage: 'session' })
   add('session', 'ok', {
     session_id: String(sessionId),
     ...(created.agentPreset ? { agent_preset: created.agentPreset } : {}),

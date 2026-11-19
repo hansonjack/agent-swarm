@@ -184,9 +184,129 @@ function isSkillDir(cwd) {
   return normalized.includes('/skills/agent-swarm')
 }
 
-function traceId() {
+export function newTraceId() {
   const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)
   return `T-${stamp}-${Math.random().toString(16).slice(2, 6)}`
+}
+
+/* ------------------------------------------------------- dispatch progress -- */
+
+/**
+ * 分发进度（内存）：面板靠它显示「谁在打开 / 谁已打开 / 谁在等入群」。
+ * 只保留最近 20 次，避免长跑进程无限增长。
+ */
+const DISPATCH_PROGRESS = new Map()
+const PROGRESS_KEEP = 20
+
+function touch(record) {
+  record.updated_at = nowIso()
+  return record
+}
+
+function pruneProgress() {
+  while (DISPATCH_PROGRESS.size > PROGRESS_KEEP) {
+    const oldest = DISPATCH_PROGRESS.keys().next().value
+    DISPATCH_PROGRESS.delete(oldest)
+  }
+}
+
+export function beginDispatchProgress({ trace, prompt, workdir, dryRun, targets, config }) {
+  const clients = {}
+  for (const id of targets) {
+    const client = (config && config.clients && config.clients[id]) || {}
+    clients[id] = {
+      id,
+      name: client.display_name || id,
+      method: client.method || null,
+      state: 'queued',
+      detail: '排队中',
+      started_at: null,
+      ended_at: null,
+    }
+  }
+  const record = touch({
+    trace_id: trace,
+    status: dryRun ? 'completed' : 'running',
+    phase: dryRun ? 'done' : 'dispatching',
+    prompt,
+    workdir: workdir || null,
+    dry_run: Boolean(dryRun),
+    started_at: nowIso(),
+    finished_at: dryRun ? nowIso() : null,
+    clients,
+  })
+  DISPATCH_PROGRESS.set(trace, record)
+  pruneProgress()
+  return record
+}
+
+/** 更新单个客户端的状态；detail 是给人看的一句话。 */
+export function markDispatchClient(trace, clientId, patch) {
+  const record = DISPATCH_PROGRESS.get(trace)
+  if (!record) return
+  const current = record.clients[clientId]
+  if (!current) return
+  const entering = patch.state && patch.state !== current.state
+  Object.assign(current, patch)
+  if (entering && !current.started_at && patch.state !== 'queued') current.started_at = nowIso()
+  if (['joined', 'uncertain', 'failed', 'skipped', 'sent'].includes(current.state) && !current.ended_at) {
+    current.ended_at = nowIso()
+    const from = Date.parse(current.started_at || record.started_at || '')
+    const to = Date.parse(current.ended_at)
+    if (Number.isFinite(from) && Number.isFinite(to)) current.duration_ms = to - from
+  }
+  if (current.state === 'failed' && !current.ended_at) current.ended_at = nowIso()
+  touch(record)
+}
+
+export function setDispatchPhase(trace, phase, extra = {}) {
+  const record = DISPATCH_PROGRESS.get(trace)
+  if (!record) return
+  record.phase = phase
+  Object.assign(record, extra)
+  touch(record)
+}
+
+export function finishDispatchProgress(trace, { status, joined = [], failed = [], error = null }) {
+  const record = DISPATCH_PROGRESS.get(trace)
+  if (!record) return
+  record.status = error ? 'failed' : (status || 'completed')
+  record.phase = 'done'
+  record.finished_at = nowIso()
+  record.joined = joined
+  record.failed = failed
+  if (error) record.error = { code: error.code || 'INTERNAL', message: String(error.message || error) }
+  const errorText = error ? String(error.message || error) : null
+  for (const [id, value] of Object.entries(record.clients)) {
+    if (errorText) {
+      // 立刻失败（目标为空 / 目录没选 / 校验失败）也要如实落到每一行上
+      value.state = 'failed'
+      value.detail = '分发未开始'
+      value.message = errorText
+      value.reason = error && error.code ? error.code : 'DISPATCH_FAILED'
+      value.ended_at = value.ended_at || nowIso()
+      continue
+    }
+    if (['joined', 'uncertain', 'failed', 'skipped', 'sent'].includes(value.state)) continue
+    value.state = 'uncertain'
+    value.detail = '未确认'
+    value.ended_at = nowIso()
+  }
+  touch(record)
+}
+
+export function readDispatchProgress(trace) {
+  if (!trace) {
+    // 没给 trace：返回最近一条，便于面板刷新后恢复
+    let latest = null
+    for (const record of DISPATCH_PROGRESS.values()) latest = record
+    return latest
+  }
+  return DISPATCH_PROGRESS.get(trace) || null
+}
+
+function traceId() {
+  return newTraceId()
 }
 
 /* ------------------------------------------------------------- dispatch -- */
@@ -205,7 +325,7 @@ export async function ensureCliVerified(client) {
   return { ...fresh, ok: false, reason }
 }
 
-export async function dispatch({ goal, workdir, targets, dryRun = false, initiator = 'dsh' }) {
+export async function dispatch({ goal, workdir, targets, dryRun = false, initiator = 'dsh', trace: presetTrace = null }) {
   if (!goal || !goal.trim()) throw new PluginError('USAGE', 'goal is required')
   // 目录必须在动手之前校验：空/相对路径/看起来像目标文本/不存在 → USAGE 拒绝。
   const checkedWorkdir = await validateWorkdir(workdir, dryRun)
@@ -221,20 +341,25 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
   // 用户明确要求：各客户端收到的内容必须与插件输入一致——
   // 只发送 `/agent-swarm <插件里输入的目标>`，不要塞调试命令/额外指令。
   const prompt = `/agent-swarm ${goal.trim().replace(/\s+/g, ' ')}`
-  const trace = traceId()
+  const trace = presetTrace || traceId()
   const startedAt = Date.now()
   const stepFile = path.join(dataDir(), 'steps', `${trace}.jsonl`)
   const states = {}
+  // 进度记录：面板据此显示每个客户端当前在做什么
+  beginDispatchProgress({ trace, prompt, workdir: checkedWorkdir, dryRun, targets: wanted, config })
+  const mark = (id, patch) => markDispatchClient(trace, id, patch)
 
   for (const clientId of wanted) {
     const client = config.clients[clientId]
-    if (!client) { states[clientId] = { state: 'FAILED', reason: 'UNKNOWN_CLIENT' }; continue }
-    if (!client.enabled) { states[clientId] = { state: 'SKIPPED', reason: 'DISABLED' }; continue }
-    if (dryRun) { states[clientId] = { state: 'DRY_RUN', prompt }; continue }
+    if (!client) { states[clientId] = { state: 'FAILED', reason: 'UNKNOWN_CLIENT' }; mark(clientId, { state: 'failed', detail: '未知客户端' }); continue }
+    if (!client.enabled) { states[clientId] = { state: 'SKIPPED', reason: 'DISABLED' }; mark(clientId, { state: 'skipped', detail: '未启用' }); continue }
+    if (dryRun) { states[clientId] = { state: 'DRY_RUN', prompt }; mark(clientId, { state: 'skipped', detail: '预览' }); continue }
     // CLI 闸门：先证明能真跑（--version 退出 0），未通过/过期则拒绝分发。
     if (client.method === 'cli') {
+      mark(clientId, { state: 'cli-check', detail: '检查 CLI 能否运行' })
       const verified = await ensureCliVerified(client)
       if (!verified.ok) {
+        mark(clientId, { state: 'failed', detail: 'CLI 自检未通过', reason: verified.reason || 'CLI_NOT_VERIFIED' })
         states[clientId] = { state: 'FAILED', reason: verified.reason || 'CLI_NOT_VERIFIED',
           message: verified.reason === 'CLI_NOT_INSTALLED'
             ? 'CLI 未安装或无法解析（' + ((client.launch && client.launch.command) || '') + '）'
@@ -251,24 +376,44 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
     const base = { trace_id: trace, attempt_id: attemptId, client_id: clientId, ts: nowIso() }
     try {
       await appendJsonl(stepFile, { ...base, step: 'dispatch.start', prompt, workdir: checkedWorkdir || null })
+      mark(clientId, {
+        state: 'opening',
+        detail: client.method === 'cli' ? '启动 CLI（后台静默）'
+          : client.method === 'dsh-native' ? '创建 DSH 会话'
+            : '打开客户端',
+      })
+      const onPhase = (phase, info = {}) => {
+        if (phase === 'open') {
+          mark(clientId, { state: 'opening', detail: info.restarted ? '已重启客户端（无调试端口）' : (info.already_running ? '复用已开的客户端' : '客户端已启动'), opened: true })
+        } else if (phase === 'ready') {
+          mark(clientId, { state: 'preparing', detail: '界面就绪，准备目录/权限', ready: true })
+        } else if (phase === 'submitted') {
+          mark(clientId, { state: 'sent', detail: '已发送，等待入群' })
+        } else if (phase === 'spawned') {
+          mark(clientId, { state: 'sent', detail: `CLI 已拉起（pid ${info.pid || '?'}）`, pid: info.pid || null })
+        }
+      }
       const result = client.method === 'cli'
-        ? await injectViaCli(client, prompt, { workdir: checkedWorkdir, traceId: trace, clientId })
+        ? await injectViaCli(client, prompt, { workdir: checkedWorkdir, traceId: trace, clientId, onPhase })
         : client.method === 'dsh-native'
           // DSH 自己：宿主原生建工作区 → 建会话 → 完全访问 → 首条用户消息。
           ? await injectViaDshNative({
             workdir: checkedWorkdir,
             prompt,
             preset: (client.permission && client.permission.preset) || undefined,
+            onPhase,
           })
           : await injectViaCdp(client, prompt, {
             launchTimeoutSeconds: config.console.inject_timeout_seconds,
             workdir: checkedWorkdir,
+            onPhase,
           })
       for (const step of result.steps) await appendJsonl(stepFile, { ...base, ...step })
       // 严格串行：一个客户端处理完，留一点时间让它的界面稳定，再处理下一个。
       await sleep(Number(config.console.client_settle_ms) || 1500)
       states[clientId] = { state: 'SENT', confirmed: result.confirmed, trace_id: trace,
         target: result.target || null, warnings: result.warnings || [] }
+      mark(clientId, { state: 'sent', detail: '已发送，等待入群', confirmed: result.confirmed })
     } catch (error) {
       // 先把失败前已完成的步骤写进 trace（否则看不到卡在哪一步）
       for (const step of (error.details && error.details.steps) || []) {
@@ -278,6 +423,7 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
         code: error.code || 'DRIVER_FAILED', message: error.message, details: error.details || {} })
       states[clientId] = { state: 'FAILED', reason: error.code || 'DRIVER_FAILED',
         message: error.message, trace_id: trace }
+      mark(clientId, { state: 'failed', detail: error.code || '失败', reason: error.code || 'DRIVER_FAILED', message: error.message })
     }
   }
 
@@ -294,6 +440,11 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
     // event after this dispatch defines the canonical project; heartbeats from
     // old projects must not count (Pi was once reported JOINED from a stale
     // heartbeat in a different project).
+    setDispatchPhase(trace, 'verifying')
+    for (const id of wanted) {
+      const value = states[id]
+      if (value && value.state === 'SENT') mark(id, { state: 'waiting', detail: '已发送，等待入群' })
+    }
     let canonicalProject = null
     // 推断归属时已认领的事件，避免一条 join 事件被多个客户端重复使用。
     const claimedEvents = new Set()
@@ -349,6 +500,7 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
             value.cwd = joinedCwd
             value.cwd_ok = cwdOk
             if (cwdOk === false) value.warning = 'WORKDIR_MISMATCH'
+            mark(clientId, { state: 'joined', detail: '已入群', project_id: canonicalProject, event_id: match.event_id })
             await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
               ts: nowIso(), step: 'verify', status: 'ok', event_id: match.event_id,
               project_id: canonicalProject, cwd: joinedCwd, cwd_ok: cwdOk,
@@ -373,6 +525,7 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
               value.declared_client = foreign[0].client || null
               value.declared_agent = foreign[0].agent_id || null
               value.event_id = foreign[0].event_id
+              mark(clientId, { state: 'joined', detail: '已入群（推断归属）', project_id: canonicalProject, inferred: true })
               await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
                 ts: nowIso(), step: 'verify', status: 'inferred', event_id: foreign[0].event_id,
                 project_id: canonicalProject, declared_client: foreign[0].client || null,
@@ -408,6 +561,7 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
           if (!present) {
             value.state = 'INPUT_UNCERTAIN'
             value.reason = 'NOT_IN_PROJECT'
+            mark(clientId, { state: 'uncertain', detail: '不在项目参与者中', reason: 'NOT_IN_PROJECT' })
             value.warning = 'JOINED_NOT_IN_PROJECT'
             value.project_participants = [...participants]
             await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
@@ -423,6 +577,7 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
       if (value.state !== 'SENT') continue
       value.state = 'INPUT_UNCERTAIN'
       value.reason = 'JOIN_TIMEOUT'
+      mark(clientId, { state: 'uncertain', detail: '等待入群超时', reason: 'JOIN_TIMEOUT' })
       await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
         ts: nowIso(), step: 'verify', status: 'timeout', reason: 'JOIN_TIMEOUT' })
     }
@@ -439,6 +594,11 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
   const joined = Object.entries(states).filter(([, v]) => v.state === 'JOINED').map(([k]) => k)
   const failed = Object.entries(states)
     .filter(([, v]) => ['FAILED', 'INPUT_UNCERTAIN'].includes(v.state)).map(([k]) => k)
+  finishDispatchProgress(trace, {
+    status: Object.values(states).some((v) => ['FAILED', 'INPUT_UNCERTAIN'].includes(v.state)) ? 'partial' : 'completed',
+    joined,
+    failed: Object.entries(states).filter(([, v]) => ['FAILED', 'INPUT_UNCERTAIN'].includes(v.state)).map(([k]) => k),
+  })
   return {
     trace_id: trace, prompt: `/agent-swarm ${goal.trim().replace(/\s+/g, ' ')}`,
     workdir: checkedWorkdir || null, dry_run: dryRun,
@@ -614,7 +774,8 @@ export async function evolutionGate() {
   const root = await findSkillRoot()
   const checks = []
   const run = (name, command, args) => new Promise((resolve) => {
-    const child = spawn(command, args, { cwd: root, shell: process.platform === 'win32' })
+    // shell:true 在 Windows 上会经 cmd.exe → 必须 windowsHide，否则每次检查都闪一下黑窗
+    const child = spawn(command, args, { cwd: root, shell: process.platform === 'win32', windowsHide: true })
     let output = ''
     child.stdout.on('data', (chunk) => { output += chunk })
     child.stderr.on('data', (chunk) => { output += chunk })
@@ -669,7 +830,7 @@ export async function evolutionDistribute({ version = '', mode = 'dry-run' } = {
 
 function git(cwd, args) {
   return new Promise((resolve, reject) => {
-    const child = spawn('git', args, { cwd })
+    const child = spawn('git', args, { cwd, windowsHide: true })
     let out = ''
     let err = ''
     child.stdout.on('data', (chunk) => { out += chunk })
