@@ -321,6 +321,29 @@ export async function runPrepare(ctx) {
       result = { ok: true, overlays_left: left }
       if (step.waitMs) await sleep(Number(step.waitMs))
       done.push({ step: action, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'pressKey') {
+      // 组合键（如 Ctrl+N）：逐个按下修饰键，再按主键，最后逆序释放。
+      const combo = String(step.keys || '').split('+').map((s) => s.trim()).filter(Boolean)
+      const main = combo.pop() || ''
+      const mods = combo.map((m) => (m.toLowerCase() === 'ctrl' ? 'Control' : m))
+      const codes = { Control: 17, Shift: 16, Alt: 18 }
+      const map = { n: 78, t: 84, k: 75, s: 83, w: 87 }
+      try {
+        for (const mod of mods) {
+          await session.call('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: mod, code: mod, windowsVirtualKeyCode: codes[mod] || 0, modifiers: 2 })
+        }
+        const keyCode = map[main.toLowerCase()] || main.toUpperCase().charCodeAt(0)
+        await session.call('Input.dispatchKeyEvent', { type: 'keyDown', key: main.toUpperCase(), code: 'Key' + main.toUpperCase(), windowsVirtualKeyCode: keyCode, modifiers: mods.length ? 2 : 0 })
+        await session.call('Input.dispatchKeyEvent', { type: 'keyUp', key: main.toUpperCase(), code: 'Key' + main.toUpperCase(), windowsVirtualKeyCode: keyCode, modifiers: mods.length ? 2 : 0 })
+        for (const mod of [...mods].reverse()) {
+          await session.call('Input.dispatchKeyEvent', { type: 'keyUp', key: mod, code: mod, windowsVirtualKeyCode: codes[mod] || 0 })
+        }
+        result = { ok: true, keys: step.keys }
+      } catch (error) {
+        result = { ok: false, reason: 'KEY_DISPATCH_FAILED', message: String(error.message).slice(0, 120) }
+      }
+      if (step.waitMs) await sleep(Number(step.waitMs))
+      done.push({ step: action, keys: step.keys, ...result, duration_ms: Date.now() - started })
     } else if (action === 'fillSelector' || action === 'typeInto') {
       const value = render(step.value || '{workdir}', workdir)
       const selector = render(step.selector || '[contenteditable="true"], textarea', workdir)

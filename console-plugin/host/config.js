@@ -35,12 +35,14 @@ export function defaultClients() {
       // 没有就「创建项目」→ 填项目名称 → 源文件夹「选择文件夹」（原生对话框）→「创建项目」。
       // `onlyIfSkipped` 保证「选已有项目」命中时不会白等一轮原生对话框超时。
       prepare: [
-        { action: 'clickText', text: '新建任务', optional: true, real: true, retry: 2, waitMs: 1500 },
-        // 权限芯片在「新建任务」视图的输入框工具栏里；先确认视图切换成功。
-        { action: 'waitText', text: '今天有什么工作', optional: true, timeoutMs: 8000, waitMs: 500 },
-        { action: 'openMenu', selector: '[class*="workspace-chip"]', readyText: '创建项目' },
+        // 实测：ZCode 侧边栏「新建任务」带快捷键 Ctrl+N；旧文案「今天有什么工作」已不存在，
+        // 所以用点击 + 快捷键双保险切换视图，再用 openMenu 轮询等 workspace 芯片出现（结构性就绪判断）。
+        // ZCode 的命令面板是常驻 DOM，Ctrl+N 会把它打开并挡住编辑区 → 先 Esc 关掉
+        { action: 'dismiss', times: 2, waitMs: 400 },
+        { action: 'clickText', text: '新建任务', optional: true, real: true, retry: 2, waitMs: 1200 },
+        { action: 'openMenu', selector: '[class*="workspace-chip"]', readyText: '创建项目', attempts: 8, retryMs: 1000 },
         { action: 'clickText', text: '{workdirBase}', minX: 600, optional: true, retry: 3, retryMs: 600, waitMs: 1000 },
-        { action: 'openMenu', selector: '[class*="workspace-chip"]', readyText: '创建项目', optional: true, onlyIfSkipped: '{workdirBase}' },
+        { action: 'openMenu', selector: '[class*="workspace-chip"]', readyText: '创建项目', attempts: 8, retryMs: 1000, optional: true, onlyIfSkipped: '{workdirBase}' },
         { action: 'clickText', text: '创建项目', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 2000 },
         { action: 'fillSelector', selector: 'input[placeholder="新项目"]', value: '{workdirBase}', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 500 },
         // 空态显示「选择文件夹」拖放区；已经带了文件夹时显示「添加文件夹」，两种都点一遍（只会有其一）
