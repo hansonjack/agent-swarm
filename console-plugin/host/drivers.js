@@ -867,6 +867,8 @@ export async function injectViaCli(client, prompt, options = {}) {
     // prompts with CJK/quote/path characters; a single command line is reliable.
     const quote = (value) => {
       const text = String(value)
+        // cmd 在带引号的字符串里仍会展开 %VAR%，先转义成无法展开的字面量再还原。
+        .replace(/%/g, '%%')
       if (!/[\s"&|<>^]/.test(text)) return text
       return '"' + text.replace(/"/g, '\\"') + '"'
     }

@@ -1,6 +1,7 @@
 /** Console operations: dispatch, health, logs, evolution, distribution. */
 import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
+import crypto from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -36,13 +37,42 @@ export async function validateWorkdir(workdir, dryRun = false) {
   }
   const isAbsolute = /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\')
   if (!isAbsolute) throw new PluginError('USAGE', `workdir is not an absolute path: ${raw}`)
-  if (raw.includes('/agent-swarm') || raw.includes('\n') || raw.includes(' ')) {
+  // 只拦截明确不是路径的东西；含空格的真实目录是合法的（由存在性检查兜底）。
+  if (raw.includes('/agent-swarm') || raw.includes('\n') || /[\u4e00-\u9fff]/.test(raw)) {
     throw new PluginError('USAGE', `workdir looks like a goal text, not a directory: ${raw}`)
   }
   let stat = null
   try { stat = await fs.stat(raw) } catch { stat = null }
   if (!stat || !stat.isDirectory()) throw new PluginError('USAGE', `workdir does not exist or is not a directory: ${raw}`)
   return path.resolve(raw)
+}
+
+const TRAILING_GOAL_PUNCT = /[\s\p{P}\p{S}]+$/u
+
+/**
+ * 与技能侧 swarmlib.normalize_goal 对齐：goal 文本 → 归一化形态。
+ * 两侧算法必须保持一致，否则 goal_key 对不上、canonical project 匹配会失效。
+ */
+export function normalizeGoal(text) {
+  let normalized = String(text || '').normalize('NFKC').trim().toLowerCase()
+  normalized = normalized.replaceAll('\\', '/')
+  normalized = normalized.replace(/\/+/, '/')
+  for (let round = 0; round < 2; round += 1) {
+    normalized = normalized.replace(/^\s*\/?\s*agent-swarm\b\s*[:：]?\s*/, '')
+    normalized = normalized.replace(/^\s*(?:请\s*)?(?:用|应用)\s*agent-swarm\s*执行\s*[:：]?\s*/, '')
+  }
+  normalized = normalized.replace(/\s+/g, ' ').replace(TRAILING_GOAL_PUNCT, '')
+  return normalized.trim()
+}
+
+/** 与技能侧 swarmlib.goal_key 对齐：sha256(normalize)[:16]。 */
+export function goalKeyOf(text) {
+  return crypto.createHash('sha256').update(normalizeGoal(text), 'utf8').digest('hex').slice(0, 16)
+}
+
+/** 本次分发期望的项目 id（技能侧 project_id = 'P-goal-' + goal_key[:12]）。 */
+export function expectedProjectId(goal) {
+  return 'P-goal-' + goalKeyOf(goal).slice(0, 12)
 }
 
 export function dataDir() {
@@ -101,13 +131,13 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
         : client.method === 'dsh-native'
           // DSH 自己：宿主原生建工作区 → 建会话 → 完全访问 → 首条用户消息。
           ? await injectViaDshNative({
-            workdir,
+            workdir: checkedWorkdir,
             prompt,
             preset: (client.permission && client.permission.preset) || undefined,
           })
           : await injectViaCdp(client, prompt, {
             launchTimeoutSeconds: config.console.inject_timeout_seconds,
-            workdir,
+            workdir: checkedWorkdir,
           })
       for (const step of result.steps) await appendJsonl(stepFile, { ...base, ...step })
       states[clientId] = { state: 'SENT', confirmed: result.confirmed, trace_id: trace,
@@ -132,20 +162,32 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
       if (!pending.length) break
       const joins = await recentJoins(home, startedAt - 2000)
       if (!canonicalProject) {
-        // Pick the project that the most wanted clients touched after this
-        // dispatch. A single stale client in an older project must not steal
-        // the canonical id (Pi was once reported JOINED in an unrelated one).
-        const byProject = new Map()
-        for (const join of joins) {
-          if (!wanted.includes(join.client)) continue
-          if (!byProject.has(join.project_id)) byProject.set(join.project_id, new Set())
-          byProject.get(join.project_id).add(join.client)
+        // 首选：goal_key 精确匹配。技能侧 project_id = 'P-goal-' + goal_key[:12]，
+        // 两侧 normalize 算法一致，所以这是确定性的归属，不受旧项目 stale join 干扰。
+        const expected = expectedProjectId(goal)
+        const exact = joins.find((join) => wanted.includes(join.client) && join.project_id === expected)
+        if (exact) {
+          canonicalProject = expected
+        } else {
+          // 回退：老版本技能写入的事件可能带不出可对齐的 goal_key——按客户端数投票，
+          // 并在 trace 里记下这是回退判定（不精确）。
+          const byProject = new Map()
+          for (const join of joins) {
+            if (!wanted.includes(join.client)) continue
+            if (!byProject.has(join.project_id)) byProject.set(join.project_id, new Set())
+            byProject.get(join.project_id).add(join.client)
+          }
+          let best = null
+          for (const [projectId, clients] of byProject) {
+            if (!best || clients.size > best.size) best = { projectId, size: clients.size }
+          }
+          if (best) {
+            canonicalProject = best.projectId
+            await appendJsonl(stepFile, { trace_id: trace, ts: nowIso(),
+              step: 'verify-canonical', status: 'fallback-vote', project_id: canonicalProject,
+              reason: 'no join matched expected ' + expected })
+          }
         }
-        let best = null
-        for (const [projectId, clients] of byProject) {
-          if (!best || clients.size > best.size) best = { projectId, size: clients.size }
-        }
-        if (best) canonicalProject = best.projectId
       }
       if (canonicalProject) {
         for (const [clientId, value] of pending) {
