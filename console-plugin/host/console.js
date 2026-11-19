@@ -108,6 +108,30 @@ async function rememberWorkdir(projectId, workdir, extra = {}) {
 }
 
 /**
+ * 分发前快照：所有项目里已存在的 agent_id。
+ * 推断归属时用它排除「项目里原来就有的 agent」——它们的 re-entered 心跳不是这次分发的新入群。
+ */
+async function collectKnownAgentIds(home) {
+  const projectsDir = path.join(home, 'projects')
+  const known = new Set()
+  let projects = []
+  try { projects = await fs.readdir(projectsDir) } catch { return known }
+  for (const projectId of projects) {
+    const agentsDir = path.join(projectsDir, projectId, 'agents')
+    let files = []
+    try { files = await fs.readdir(agentsDir) } catch { continue }
+    for (const file of files) {
+      if (file.endsWith('.json')) {
+        known.add(file.replace(/\.json$/, ''))
+      } else if (file.endsWith('.md')) {
+        known.add(file.replace(/\.md$/, ''))
+      }
+    }
+  }
+  return known
+}
+
+/**
  * 读项目里真实注册的参与者 client 集合（只读 agents/*.json）。
  * 返回 null 表示读不到（此时不做对账，避免误降级）。
  */
@@ -149,6 +173,15 @@ export function normalizeClientId(value) {
 
 function sameClient(a, b) {
   return normalizeClientId(a) === normalizeClientId(b)
+}
+
+/**
+ * 这个 cwd 是不是「客户端自己的技能目录」？
+ * 各客户端都会 cd 到 <client>/skills/agent-swarm 去跑 python，这不是选错目录。
+ */
+function isSkillDir(cwd) {
+  const normalized = String(cwd || '').replaceAll('\\', '/').toLowerCase()
+  return normalized.includes('/skills/agent-swarm')
 }
 
 function traceId() {
@@ -249,6 +282,8 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
   }
 
   if (!dryRun) {
+    // 快照：分发前项目里已存在的 agent（用于排除「老参与者的心跳」被当成本次入群）
+    const preexistingAgents = await collectKnownAgentIds(home)
     // 慢客户端（claude 实测 2~4 分钟）可单独指定 verify_seconds，取最大值。
     const verifySeconds = Math.max(
       Number(config.console.verify_timeout_seconds) || 120,
@@ -302,8 +337,10 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
             join.project_id === canonicalProject)
           if (match) {
             const joinedCwd = match.details?.cwd || null
+            // 客户端都 cd 到自己的技能目录跑 python：这是正常行为，不能算「目录不对」。
+            const skillDirCwd = isSkillDir(joinedCwd)
             let cwdOk = null
-            if (joinedCwd && checkedWorkdir) {
+            if (joinedCwd && checkedWorkdir && !skillDirCwd) {
               try { cwdOk = path.resolve(joinedCwd) === path.resolve(checkedWorkdir) } catch { cwdOk = null }
             }
             value.state = 'JOINED'
@@ -314,14 +351,19 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
             if (cwdOk === false) value.warning = 'WORKDIR_MISMATCH'
             await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId,
               ts: nowIso(), step: 'verify', status: 'ok', event_id: match.event_id,
-              project_id: canonicalProject, cwd: joinedCwd, cwd_ok: cwdOk })
+              project_id: canonicalProject, cwd: joinedCwd, cwd_ok: cwdOk,
+              cwd_kind: skillDirCwd ? 'skill-dir' : 'project' })
           } else {
             // 项目对了但没有该 client 名的 join：可能是 Agent 自报了别的 client 名。
             // 如实标为 inferred（不谎报、不静默超时），并把真实自称写进日志便于排查。
             // 一条 join 事件只能被一个客户端认领（否则多个 pending 会抢同一条事件）。
+            // 只认「这次分发之后新出现的 agent」：项目里原有的 agent 重新心跳不算新入群，
+            // 否则本次没派 workbuddy 却能把 pi 推断成 workbuddy 的入群。
             const foreign = joins.filter((join) => join.project_id === canonicalProject &&
               !wanted.some((want) => sameClient(want, join.client)) &&
-              !claimedEvents.has(join.event_id))
+              !claimedEvents.has(join.event_id) &&
+              !preexistingAgents.has(String(join.agent_id || '')) &&
+              (Number.isFinite(Date.parse(join.ts)) ? Date.parse(join.ts) >= startedAt - 2000 : true))
             if (foreign.length) {
               claimedEvents.add(foreign[0].event_id)
               value.state = 'JOINED'

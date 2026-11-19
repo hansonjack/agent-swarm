@@ -85,6 +85,25 @@ CDP 客户端（ZCode / WorkBuddy / 豆包）走 UI 里的权限控件：
 | 日志 | 插件侧分发步骤（steps.jsonl）+ 项目共识事件（board/events） |
 | 进化 | 分析最近 N 天 → 检测器信号；跑门禁（doctor + 全量测试）；分发预检 |
 
+## API 安全
+
+两个入口：
+
+| 入口 | 用途 | 鉴权 |
+|---|---|---|
+| `/agent-swarm-console/api/*`（同源，挂在 DSH webServer 上） | 面板正常调用 | 跟着 DSH 自己的会话鉴权 |
+| `http://127.0.0.1:18777-18780/agent-swarm-console/api/*`（loopback） | 旧宿主 / 本机脚本 | 见下 |
+
+loopback 的护栏：
+
+- **不返回任何 CORS 头**：跨站网页既拿不到响应，预检也过不去
+- **拒绝跨站 Origin**（只允许无 Origin 或 `127.0.0.1/localhost` 来源）→ `403 FORBIDDEN_ORIGIN`
+- **POST 必须 `content-type: application/json`**（`text/plain` 这类"简单请求"绕不过预检）→ `415`
+- **请求体上限 1MB** → `413`（先回响应再断连，调用方拿得到明确状态码）
+- 坏 JSON → `400 USAGE`，不会静默当成空对象
+
+目的：任意网页都不能通过 `POST /dispatch` 驱动本机客户端。
+
 ## 数据位置
 
 ```
@@ -107,10 +126,22 @@ CDP 客户端（ZCode / WorkBuddy / 豆包）走 UI 里的权限控件：
 ## 成功判据
 
 **`SENT ≠ JOINED`**。只有项目事件里出现该客户端的 `agent.joined` 才标绿；否则
-`INPUT_UNCERTAIN` 并保留步骤日志。`agent.joined.details.cwd` 与分发目录不一致时记
-`WORKDIR_MISMATCH` 警告：部分客户端（ZCode / WorkBuddy）是自己的 agent 在 skills 目录里
-执行 `enter`，`cwd` 反映的是那条命令的工作目录，不一定是会话目录；所以「目录是否切过去」
-以 `prepare` 的 `expectText` 断言为准。
+`INPUT_UNCERTAIN` 并保留步骤日志。
+
+判定顺序（三道闸，缺一不可）：
+
+1. **事件匹配**：`agent.joined` 的 `client` 与目标客户端同名（下划线/连字符等价、大小写不敏感），
+   且落在同一个 canonical 项目里。
+2. **推断归属（谨慎）**：找不到同名事件时，若项目里出现「本次分发之后新注册的 agent」，
+   标 `JOINED + attribution=inferred + CLIENT_NAME_MISMATCH` 并记录它真实自称的 client。
+   注意：项目里**原有的** agent 重新心跳（re-entered）不算新入群 —— 否则没派的客户端会被
+   错误推断成别人。一条事件只能被一个客户端认领。
+3. **对账**：分发结束前读项目真实参与者 `agents/*.json`，`JOINED` 但不在参与者里的
+   降级为 `INPUT_UNCERTAIN (NOT_IN_PROJECT)` 并写 `verify-reconcile` 步骤。
+
+`cwd` 说明：客户端都是在各自 `skills/agent-swarm` 目录里执行 `enter`，这种 `cwd`
+记 `cwd_kind=skill-dir`、**不告警**；只有落在别的真实项目目录才记 `WORKDIR_MISMATCH`。
+「目录是否切过去」以 `prepare` 的 `expectText` 断言为准。
 
 ## 安装
 

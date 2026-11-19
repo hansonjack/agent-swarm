@@ -6,7 +6,7 @@ import {
 import { loadConfig, saveConfig } from './config.js'
 import { dataDir } from './console.js'
 import { pickFolder } from './drivers.js'
-import { checkCli, checkAllClients, readCliChecks } from './cli-check.js'
+import { checkCli, readCliChecks } from './cli-check.js'
 import { readElections } from './election.js'
 import { listDshWorkspaces } from './dsh-native.js'
 import { readProjectDetail } from './projects.js'
@@ -23,6 +23,16 @@ async function checkCliCached(client) {
   return value
 }
 
+// 「全部客户端自检」也走缓存：串行拉起 5 个 CLI 要 ~2 分钟，不能被刷新按钮反复触发。
+async function checkAllClientsCached(config) {
+  const checks = {}
+  for (const [id, client] of Object.entries(config.clients || {})) {
+    if (client.method !== 'cli') continue
+    checks[id] = await checkCliCached({ ...client, id })
+  }
+  return checks
+}
+
 function json(status, body) {
   return new Response(JSON.stringify(body), {
     status,
@@ -31,11 +41,18 @@ function json(status, body) {
 }
 
 async function body(request) {
+  const text = await request.text()
+  if (!text.trim()) return {}
   try {
-    const text = await request.text()
-    return text ? JSON.parse(text) : {}
-  } catch {
-    return {}
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw Object.assign(new Error('request body must be a JSON object'), { code: 'USAGE' })
+    }
+    return parsed
+  } catch (error) {
+    if (error.code === 'USAGE') throw error
+    // 坏 JSON 要明确报 400，而不是当成 {} 让下游报「goal is required」误导人。
+    throw Object.assign(new Error('invalid JSON body: ' + String(error.message).slice(0, 120)), { code: 'USAGE' })
   }
 }
 
@@ -80,7 +97,7 @@ export function createApi({ ctx, home }) {
         if (!client) throw Object.assign(new Error('unknown client: ' + id), { code: 'USAGE' })
         return { checks: { [id]: await checkCli({ ...client, id }, dataDir()) } }
       }
-      return { checks: await checkAllClients(config, dataDir()) }
+      return { checks: await checkAllClientsCached(config) }
     },
     'GET /cli/checks': async () => readCliChecks(dataDir()),
     // 竞选溯源（只读）：每轮的 状态/参选文档/选票/计票/digest 全量来自技能侧落盘文件。

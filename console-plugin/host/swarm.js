@@ -122,7 +122,54 @@ export async function watchdog(home, project) {
   return runSkill('swarm.py', args, { home })
 }
 
-/** Read agent.joined events straight from the board (read-only). */
+/**
+ * Read agent.joined events straight from the board (read-only).
+ *
+ * 性能：事件文件按天滚动，只解析「不早于 since 那天」的文件；解析结果按
+ * (路径, mtime, size) 缓存，verify 循环里每 1.5s 的轮询不会重复解析没变的文件。
+ */
+const JOIN_FILE_CACHE = new Map()
+
+function eventFilesSince(files, sinceEpochMs) {
+  // 文件名形如 2026-11-19.jsonl；无日期的文件（老格式/异常）一律保留。
+  const sinceDay = new Date(sinceEpochMs).toISOString().slice(0, 10)
+  return files
+    .filter((name) => name.endsWith('.jsonl'))
+    .filter((name) => {
+      const day = /^(\d{4}-\d{2}-\d{2})/.exec(name)
+      return day ? day[1] >= sinceDay : true
+    })
+    .sort()
+    .slice(-3)
+}
+
+async function parseJoinFile(filePath) {
+  let stat = null
+  try { stat = await fs.stat(filePath) } catch { return [] }
+  const cached = JOIN_FILE_CACHE.get(filePath)
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.events
+  let text = ''
+  try { text = await fs.readFile(filePath, 'utf8') } catch { return [] }
+  const events = []
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.includes('agent.joined') && !line.includes('re-entered')) continue
+    try {
+      const event = JSON.parse(line)
+      const reentered = event.type === 'agent.heartbeat' &&
+        /re-entered|following the board/.test(String(event.summary || ''))
+      if (event.type !== 'agent.joined' && !reentered) continue
+      events.push(event)
+    } catch { /* skip malformed */ }
+  }
+  JOIN_FILE_CACHE.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, events })
+  // 缓存上限：避免长期运行无限增长
+  if (JOIN_FILE_CACHE.size > 2000) {
+    const oldest = JOIN_FILE_CACHE.keys().next().value
+    JOIN_FILE_CACHE.delete(oldest)
+  }
+  return events
+}
+
 export async function recentJoins(home, sinceEpochMs, limit = 400) {
   const projectsDir = path.join(home, 'projects')
   let dirs = []
@@ -132,21 +179,12 @@ export async function recentJoins(home, sinceEpochMs, limit = 400) {
     const eventsDir = path.join(projectsDir, projectId, 'board', 'events')
     let files = []
     try { files = await fs.readdir(eventsDir) } catch { continue }
-    for (const file of files.filter((name) => name.endsWith('.jsonl')).sort().slice(-3)) {
-      let text = ''
-      try { text = await fs.readFile(path.join(eventsDir, file), 'utf8') } catch { continue }
-      for (const line of text.split(/\r?\n/)) {
-        if (!line.includes('agent.joined') && !line.includes('re-entered')) continue
-        try {
-          const event = JSON.parse(line)
-          const reentered = event.type === 'agent.heartbeat' &&
-            /re-entered|following the board/.test(String(event.summary || ''))
-          if (event.type !== 'agent.joined' && !reentered) continue
-          const ts = Date.parse(event.ts)
-          if (Number.isFinite(ts) && ts < sinceEpochMs) continue
-          joins.push({ project_id: projectId, ...event })
-          if (joins.length >= limit) return joins
-        } catch { /* skip malformed */ }
+    for (const file of eventFilesSince(files, sinceEpochMs)) {
+      for (const event of await parseJoinFile(path.join(eventsDir, file))) {
+        const ts = Date.parse(event.ts)
+        if (Number.isFinite(ts) && ts < sinceEpochMs) continue
+        joins.push({ project_id: projectId, ...event })
+        if (joins.length >= limit) return joins
       }
     }
   }

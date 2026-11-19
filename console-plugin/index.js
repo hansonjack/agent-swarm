@@ -25,17 +25,26 @@ function toRequest(req, body) {
   })
 }
 
-const CORS = {
-  'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET, POST, OPTIONS',
-  'access-control-allow-headers': 'content-type, authorization',
-  'access-control-max-age': '600',
+const MAX_BODY_BYTES = 1024 * 1024
+
+/**
+ * 允许的调用方：无 Origin（本机脚本 / 测试）或 DSH 自己的 Web GUI（127.0.0.1/localhost）。
+ * 跨站网页一律拒绝 —— 否则任意网站都能 POST /dispatch 驱动本机客户端。
+ */
+function isAllowedOrigin(origin) {
+  if (!origin) return true
+  try {
+    const host = new URL(origin).hostname
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+  } catch {
+    return false
+  }
 }
 
-function withCors(response) {
-  const headers = new Headers(response.headers)
-  for (const [key, value] of Object.entries(CORS)) headers.set(key, value)
-  return new Response(response.body, { status: response.status, headers })
+/** 统一 JSON 响应；不回 ACAO（跨站浏览器既拿不到响应，预检也过不去）。 */
+function sendJson(res, status, payload) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  res.end(JSON.stringify(payload))
 }
 
 function fail(res, error) {
@@ -59,16 +68,42 @@ export function apply(ctx) {
   const home = resolveHome()
   const api = createApi({ ctx, home })
   const server = http.createServer((req, res) => {
-    for (const [key, value] of Object.entries(CORS)) res.setHeader(key, value)
+    // 跨站来源直接拒（浏览器发起的跨站请求一定带 Origin）
+    if (!isAllowedOrigin(req.headers.origin)) {
+      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN_ORIGIN', message: 'cross-origin requests are not allowed' } })
+      return
+    }
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return }
+    if (req.method === 'POST') {
+      const type = String(req.headers['content-type'] || '')
+      if (!type.includes('application/json')) {
+        sendJson(res, 415, { ok: false, error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'POST requires content-type: application/json' } })
+        return
+      }
+    }
     const chunks = []
-    req.on('data', (chunk) => chunks.push(chunk))
+    let size = 0
+    let aborted = false
+    req.on('data', (chunk) => {
+      if (aborted) return
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) {
+        aborted = true
+        // 先把 413 发出去，响应写完后才断连接 —— 直接 destroy 会把响应也掐掉，
+        // 调用方只会看到 ECONNRESET，拿不到明确的 413。
+        sendJson(res, 413, { ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'request body exceeds 1MB' } })
+        res.once('finish', () => { try { req.destroy() } catch { /* ignore */ } })
+        return
+      }
+      chunks.push(chunk)
+    })
     req.on('end', () => {
+      if (aborted) return
       const body = Buffer.concat(chunks)
       try {
         const request = toRequest(req, body)
         Promise.resolve(api.handle(request))
-          .then((response) => send(res, withCors(response)))
+          .then((response) => send(res, response))
           .catch((error) => fail(res, error))
       } catch (error) {
         fail(res, error)
@@ -107,8 +142,6 @@ export function apply(ctx) {
 
   // 同源注册到 DSH 自己的 webServer：客户端直接 fetch('/agent-swarm-console/api/...')，
   // 不用再猜端口（猜错会打到另一个 DSH 实例上，表现为 404 或数据串台）。
-  // 同源注册到 DSH 自己的 webServer：客户端直接 fetch('/agent-swarm-console/api/...')，
-  // 不用再猜端口（猜错会打到另一个 DSH 实例上，表现为 404 或数据串台）。
   // 注意：webServer 可能晚于本插件 apply 才激活，所以用 ctx.inject 等它就绪，绝不在 apply 时快照。
   ctx.inject(['webServer'], (serviceCtx) => {
     const webServer = serviceCtx.get('webServer') || serviceCtx.webServer
@@ -123,8 +156,19 @@ export function apply(ctx) {
       path: '/agent-swarm-console/api',
       handler: async (req, res) => {
         const chunks = []
-        req.on('data', (chunk) => chunks.push(chunk))
+        let size = 0
+        let tooLarge = false
+        req.on('data', (chunk) => {
+          if (tooLarge) return
+          size += chunk.length
+          if (size > MAX_BODY_BYTES) { tooLarge = true; return }
+          chunks.push(chunk)
+        })
         await new Promise((resolve) => { req.on('end', resolve); req.on('error', resolve) })
+        if (tooLarge) {
+          sendJson(res, 413, { ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: 'request body exceeds 1MB' } })
+          return
+        }
         const buffer = Buffer.concat(chunks)
         const hasBody = buffer.length > 0 && req.method !== 'GET' && req.method !== 'HEAD'
         try {

@@ -12,18 +12,26 @@ window.__ModuleLoader__.load({
     const API_CANDIDATES = [18777, 18778, 18779, 18780].map((port) => `http://127.0.0.1:${port}/agent-swarm-console/api`)
     let API = SAME_ORIGIN
     let apiProbe = null
+    // 探针必须验「确实是我们的 API」：只看 response.ok 会把 SPA fallback 的
+    // 200 index.html 当成成功（旧宿主没挂路由时就是这样），随后 JSON 解析全炸。
+    async function probeApi(base, timeoutMs) {
+      try {
+        const response = await fetch(`${base}/capabilities`, { signal: AbortSignal.timeout(timeoutMs) })
+        if (!response.ok) return false
+        const type = String(response.headers.get('content-type') || '')
+        if (!type.includes('application/json')) return false
+        const body = await response.json()
+        return Boolean(body && body.ok === true && body.data)
+      } catch {
+        return false
+      }
+    }
     async function resolveApi() {
       if (apiProbe) return apiProbe
       apiProbe = (async () => {
-        try {
-          const response = await fetch(`${SAME_ORIGIN}/capabilities`, { signal: AbortSignal.timeout(2000) })
-          if (response.ok) { API = SAME_ORIGIN; return API }
-        } catch { /* fall through */ }
+        if (await probeApi(SAME_ORIGIN, 2000)) { API = SAME_ORIGIN; return API }
         for (const base of API_CANDIDATES) {
-          try {
-            const response = await fetch(`${base}/capabilities`, { signal: AbortSignal.timeout(1500) })
-            if (response.ok) { API = base; return base }
-          } catch { /* try next */ }
+          if (await probeApi(base, 1500)) { API = base; return base }
         }
         API = SAME_ORIGIN
         return API

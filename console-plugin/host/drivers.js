@@ -967,22 +967,52 @@ export async function ensureCdpRunning(client, timeoutSeconds = 90) {
   }
 }
 
-/** 粗略判断某个可执行文件是否已有同名进程在运行（Windows 用 tasklist）。 */
-function appProcesses(client) {
+/** 找到该客户端的运行中进程（Windows）。返回 [{ pid, name, path }]。 */
+function appProcessesDetailed(client) {
   const exe = (client.launch && client.launch.executable) || ''
   const name = exe.split(/[\\/]/).pop()
   if (!name) return []
+  // 1) 先按镜像名粗筛（tasklist 很快）
+  let pids = []
   try {
     const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq ' + name, '/FO', 'CSV', '/NH'],
       { encoding: 'utf8', windowsHide: true, timeout: 8000 })
-    return out.split(/\r?\n/)
+    pids = out.split(/\r?\n/)
       .map((line) => /^"([^"]+)","(\d+)"/.exec(line))
       .filter(Boolean)
       .map((m) => Number(m[2]))
   } catch {
     return []
   }
+  if (!pids.length) return []
+  // 2) 再拿可执行路径，只保留「确实是同一条安装路径」的进程：
+  //    同名不同目录的实例（用户另装的副本）不该被我们杀掉。
+  const targetPath = String(exe).replaceAll('/', '\\').toLowerCase()
+  try {
+    const script = 'Get-CimInstance Win32_Process -Filter "Name=\'' + name.replace(/'/g, "''") + '\'" | ' +
+      'Select-Object ProcessId,ExecutablePath | ConvertTo-Json -Compress'
+    const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script],
+      { encoding: 'utf8', windowsHide: true, timeout: 8000 })
+    const parsed = JSON.parse(out.trim() || '[]')
+    const rows = Array.isArray(parsed) ? parsed : [parsed]
+    const matched = rows
+      .filter((row) => row && typeof row.ProcessId === 'number')
+      .filter((row) => {
+        const path = String(row.ExecutablePath || '').replaceAll('/', '\\').toLowerCase()
+        return !path || path === targetPath
+      })
+      .map((row) => ({ pid: row.ProcessId, name, path: row.ExecutablePath || null }))
+    if (matched.length) return matched
+    // 路径都对不上：可能是升级后路径变了，退回按名字（否则单实例锁会让新实例起不来）
+    return pids.map((pid) => ({ pid, name, path: null }))
+  } catch {
+    return pids.map((pid) => ({ pid, name, path: null }))
+  }
+}
 
+/** 兼容旧调用：只要 pid 列表。 */
+function appProcesses(client) {
+  return appProcessesDetailed(client).map((item) => item.pid)
 }
 
 /**
