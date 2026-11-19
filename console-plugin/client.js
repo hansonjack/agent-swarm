@@ -76,6 +76,25 @@ window.__ModuleLoader__.load({
         display: 'flex', flexDirection: 'column', gap: 8, background: 'var(--dsh-color-bg, #fff)' },
       composerTop: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap',
         borderBottom: '1px dashed var(--dsh-color-border-weak, #eee)', paddingBottom: 8 },
+      workdirMenu: {
+        position: 'absolute', top: 'calc(100% + 6px)', left: 0, zIndex: 40, minWidth: 320, maxWidth: 460,
+        padding: 6, borderRadius: 10, background: 'var(--dsh-color-bg-elevated, #fff)',
+        border: '1px solid var(--dsh-color-border, #ddd)',
+        boxShadow: '0 8px 24px rgba(0,0,0,0.16)',
+      },
+      workdirMenuHead: { padding: '6px 10px 4px', fontSize: 11, opacity: 0.6, fontWeight: 600 },
+      workdirMenuItem: {
+        display: 'flex', width: '100%', alignItems: 'center', gap: 8, padding: '7px 10px',
+        border: 'none', borderRadius: 8, background: 'transparent', cursor: 'pointer',
+        textAlign: 'left', fontSize: 13, color: 'inherit', lineHeight: 1.3,
+      },
+      workdirMenuItemActive: { background: 'var(--dsh-color-bg-hover, rgba(0,0,0,0.06))' },
+      workdirMenuPath: {
+        marginLeft: 'auto', fontSize: 11, opacity: 0.5, maxWidth: 220,
+        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+      },
+      workdirMenuSep: { height: 1, margin: '6px 4px', background: 'var(--dsh-color-border-weak, #eee)' },
+      workdirMenuEmpty: { padding: '6px 10px', fontSize: 12, opacity: 0.5 },
       workdirChip: { display: 'inline-flex', gap: 6, alignItems: 'center', padding: '4px 10px',
         borderRadius: 999, cursor: 'pointer', maxWidth: 260,
         border: '1px solid var(--dsh-color-border, #ccc)', background: 'transparent',
@@ -84,6 +103,15 @@ window.__ModuleLoader__.load({
         textOverflow: 'ellipsis', whiteSpace: 'nowrap', direction: 'rtl', textAlign: 'left' },
       link: { padding: 0, border: 'none', background: 'transparent', color: 'inherit',
         opacity: 0.6, cursor: 'pointer', fontSize: 11 },
+    }
+
+    // 客户端 Cordis Context（apply 时注入）；宿主服务必须惰性取，不能固化成值。
+    let SHARED_CTX = null
+    function clientService(name) {
+      try {
+        const service = SHARED_CTX && SHARED_CTX.get ? SHARED_CTX.get(name) : null
+        return service || null
+      } catch { return null }
     }
 
     function stateColor(value) {
@@ -136,6 +164,9 @@ window.__ModuleLoader__.load({
       })
       const [selected, setSelected] = useState([])
       const [picking, setPicking] = useState(false)
+      const [menuOpen, setMenuOpen] = useState(false)
+      const [dshWorkspaces, setDshWorkspaces] = useState([])
+      const [manualMode, setManualMode] = useState(false)
       const [result, setResult] = useState(null)
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
@@ -160,16 +191,57 @@ window.__ModuleLoader__.load({
       }, [workdir])
 
       // 输入框上方的目录选择器：弹宿主原生文件夹对话框，选中的目录就是每个客户端要注入的工作目录。
-      async function chooseFolder() {
+      // 选中目录：写入状态（各客户端分发时会切到这个目录）
+      function applyWorkdir(path) {
+        if (!path) return
+        setWorkdir(path)
+        setMenuOpen(false)
+        setManualMode(false)
+      }
+
+      // 打开下拉时刷新 DSH 工作区列表（与原生侧边栏同一份数据）
+      useEffect(() => {
+        if (!menuOpen) return
+        call('/workspaces')
+          .then((data) => setDshWorkspaces((data && data.items) || []))
+          .catch(() => setDshWorkspaces([]))
+      }, [menuOpen])
+
+      // 原生目录选择器：和 DSH「添加工作区目录」完全同一个选择器
+      async function pickWithNativePicker() {
         setPicking(true); setError('')
         try {
+          const ui = clientService('uiWorkspace')
+          if (ui && typeof ui.pickDirectory === 'function') {
+            const path = await ui.pickDirectory()
+            if (path) { applyWorkdir(path); return }
+            return
+          }
+          // 退化路径：宿主原生对话框
           const picked = await call('/pick-folder', {
             method: 'POST',
             body: JSON.stringify({ initial: workdir, title: '选择蜂群工作目录' }),
           })
-          if (picked && picked.ok && picked.path) setWorkdir(picked.path)
+          if (picked && picked.ok && picked.path) applyWorkdir(picked.path)
         } catch (problem) { setError(problem.message) } finally { setPicking(false) }
       }
+
+      // 把当前目录添加为 DSH 工作区（出现在侧边栏「工作区」里，和原生一致）
+      async function addAsWorkspace(path) {
+        const target = path || workdir
+        if (!target) return
+        setPicking(true); setError('')
+        try {
+          const workspaces = clientService('workspaces')
+          if (workspaces && typeof workspaces.create === 'function') {
+            await workspaces.create({ path: target })
+            setMenuOpen(false)
+          } else {
+            setError('当前环境下无法创建 DSH 工作区')
+          }
+        } catch (problem) { setError(problem.message) } finally { setPicking(false) }
+      }
+
 
       async function run(dryRun) {
         setBusy(true); setError('')
@@ -184,15 +256,48 @@ window.__ModuleLoader__.load({
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('div', { style: styles.composer },
           h('div', { style: styles.composerTop },
-            h('button', { type: 'button', style: styles.workdirChip, disabled: picking,
-              title: workdir || '点击选择工作目录（各客户端会自动切到同一个目录）',
-              onClick: chooseFolder },
-              h('span', null, '📁'),
-              h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-                picking ? '选择中…' : (workdirName || '选择工作目录')),
-              h('span', { style: { opacity: 0.5 } }, '⌄')),
+            // 目录选择器（对齐 DSH 原生「选择 / 添加工作区目录」）
+            h('div', { style: { position: 'relative' } },
+              h('button', { type: 'button', style: styles.workdirChip, disabled: picking,
+                title: workdir || '选择工作目录（与 DSH 工作区同一套选择器）',
+                onClick: () => setMenuOpen((open) => !open) },
+                h('span', { 'aria-hidden': true, style: { opacity: 0.75 } }, '📁'),
+                h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                  picking ? '选择中…' : (workdirName || '选择工作目录')),
+                h('span', { style: { opacity: 0.5 } }, '⌄')),
+              menuOpen ? h('div', { style: styles.workdirMenu },
+                h('div', { style: styles.workdirMenuHead }, 'DSH 工作区'),
+                dshWorkspaces.length
+                  ? dshWorkspaces.slice(0, 12).map((item) => h('button', {
+                    key: item.id || item.path,
+                    type: 'button',
+                    style: { ...styles.workdirMenuItem, ...(workdir === item.path ? styles.workdirMenuItemActive : {}) },
+                    title: item.path || '',
+                    onClick: () => applyWorkdir(item.path),
+                  },
+                  h('span', { style: { fontWeight: 500 } }, item.title || (item.path || '').split(/[\\/]/).filter(Boolean).pop()),
+                  h('span', { style: styles.workdirMenuPath }, item.path || '')))
+                  : h('div', { style: styles.workdirMenuEmpty }, '还没有工作区'),
+                h('div', { style: styles.workdirMenuSep }),
+                h('button', { type: 'button', style: styles.workdirMenuItem, disabled: picking,
+                  onClick: pickWithNativePicker },
+                h('span', null, '＋ 选择文件夹…'),
+                h('span', { style: styles.workdirMenuPath }, '系统目录选择器')),
+                workdir ? h('button', { type: 'button', style: styles.workdirMenuItem, disabled: picking,
+                  onClick: () => addAsWorkspace(workdir) },
+                h('span', null, '＋ 添加为 DSH 工作区'),
+                h('span', { style: styles.workdirMenuPath }, workdirName)) : null,
+                h('button', { type: 'button', style: styles.workdirMenuItem,
+                  onClick: () => { setManualMode((current) => !current) } },
+                h('span', null, '⌨ 手动输入路径…')),
+                manualMode ? h('div', { style: { padding: '6px 10px 10px' } },
+                  h('input', { type: 'text', value: workdir, placeholder: 'D:\\path\\to\\project',
+                    style: { ...styles.input, width: '100%', fontSize: 12 },
+                    onChange: (event) => setWorkdir(event.target.value),
+                    onKeyDown: (event) => { if (event.key === 'Enter') setMenuOpen(false) } }),
+                  h('div', { style: { fontSize: 11, opacity: 0.55, marginTop: 4 } }, '回车确认')) : null,
+              ) : null),
             workdir ? h('span', { style: styles.workdirPath, title: workdir }, workdir) : null,
-            workdir ? h('button', { type: 'button', style: styles.link, onClick: () => setWorkdir('') }, '清除') : null,
             h('span', { style: { marginLeft: 'auto', fontSize: 11, opacity: 0.6 } },
               '分发时各客户端会自动切到这个目录')),
           h('textarea', { value: goal, rows: 4, style: { ...styles.input, resize: 'vertical' },
@@ -799,6 +904,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
+        SHARED_CTX = ctx
         const slots = ctx && ctx.slots
         if (!slots || typeof slots.inject !== 'function') {
           console.warn('[agent-swarm-console] slots service unavailable')

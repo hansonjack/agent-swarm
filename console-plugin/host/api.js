@@ -8,6 +8,7 @@ import { dataDir } from './console.js'
 import { pickFolder } from './drivers.js'
 import { checkCli, checkAllClients, readCliChecks } from './cli-check.js'
 import { readElections } from './election.js'
+import { listDshWorkspaces } from './dsh-native.js'
 import { readProjectDetail } from './projects.js'
 
 const CLI_CHECK_MEMO = new Map()
@@ -68,6 +69,8 @@ export function createApi({ ctx, home }) {
     'GET /config': async () => ({ config: await loadConfig(dataDir()) }),
     'POST /config': async (_url, payload) => ({ config: await saveConfig(dataDir(), payload) }),
     'GET /capabilities': async () => ({ ok: true, home }),
+    // DSH 原生工作区列表：面板的目录选择器与原生「添加工作区目录」保持一致
+    'GET /workspaces': async () => listDshWorkspaces(),
     // CLI 自检：真跑 --version 作为「能运行」的证据；分发前必须通过。
     'GET /cli/check': async (url) => {
       const id = url.searchParams.get('client')

@@ -28,6 +28,27 @@ export function getHostContext() {
   return HOST_CTX
 }
 
+/**
+ * DSH 自己的工作区列表（侧边栏「工作区」那一栏）。
+ * 面板的目录选择器用它来展示"选择已有工作区"，与原生体验一致。
+ */
+export async function listDshWorkspaces() {
+  const registry = resolveService('workspaceRegistry')
+  if (!registry || typeof registry.list !== 'function') return { ok: false, reason: 'WORKSPACE_REGISTRY_UNAVAILABLE', items: [] }
+  try {
+    const rows = await registry.list() || []
+    const items = rows.map((row) => ({
+      id: row && (row.id || row.workspaceId) || null,
+      title: row && (row.title || row.name) || null,
+      path: row && (row.path || row.directory) || null,
+      archived: Boolean(row && row.archived),
+    })).filter((item) => item.path)
+    return { ok: true, items }
+  } catch (error) {
+    return { ok: false, reason: 'WORKSPACE_LIST_FAILED', message: String(error.message || error), items: [] }
+  }
+}
+
 export class NativeError extends Error {
   constructor(code, message, details = {}) {
     super(message)
