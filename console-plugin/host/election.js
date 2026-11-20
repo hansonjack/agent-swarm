@@ -35,10 +35,15 @@ export async function readElections(projectId) {
           author_agent: doc.author_agent || null,
           version: doc.version || null,
           updated_at: doc.updated_at || null,
-          tasks: Array.isArray(doc.tasks) ? doc.tasks.length : 0,
-          outcomes: Array.isArray(doc.goal_refinement?.outcomes) ? doc.goal_refinement.outcomes.length : 0,
-          acceptance_criteria: Array.isArray(doc.goal_refinement?.acceptance_criteria) ? doc.goal_refinement.acceptance_criteria.length : 0,
-          rationale: String(doc.rationale || '').slice(0, 300),
+          // 全文保留：参选方案是各客户端智能体写的，面板要能点开看完整方案
+          //（目标细化 outcomes/验收/约束/风险、任务草案、理由、假设、非目标）。
+          tasks_count: Array.isArray(doc.tasks) ? doc.tasks.length : 0,
+          tasks: Array.isArray(doc.tasks) ? doc.tasks : [],
+          goal_refinement: (doc.goal_refinement && typeof doc.goal_refinement === 'object') ? doc.goal_refinement : {},
+          rationale: String(doc.rationale || ''),
+          assumptions: Array.isArray(doc.assumptions) ? doc.assumptions : [],
+          non_goals: Array.isArray(doc.non_goals) ? doc.non_goals : [],
+          capabilities: Array.isArray(doc.capabilities) ? doc.capabilities : [],
           file: path.join(platformsDir, file),
         })
       }
@@ -53,7 +58,7 @@ export async function readElections(projectId) {
           voter_client: doc.voter_client || null,
           voter_agent: doc.voter_agent || null,
           voted_for: doc.voted_for || null,
-          reason: String(doc.reason || '').slice(0, 200),
+          reason: String(doc.reason || ''),
           voted_at: doc.voted_at || null,
           file: path.join(ballotsDir, file),
         })

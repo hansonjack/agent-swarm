@@ -1013,11 +1013,63 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 单个参选方案的全文视图：目标细化 / 交付物 / 验收 / 约束 / 风险 / 任务草案 / 理由 / 假设 / 非目标。
+     * 方案内容全部由各客户端智能体撰写，这里只做展示。
+     */
+    function PlatformDetail({ platform }) {
+      const gr = platform.goal_refinement || {}
+      const section = (title, items, render) => {
+        const list = Array.isArray(items) ? items : []
+        if (!list.length) return null
+        return h('div', null,
+          h('div', { style: { fontWeight: 600, fontSize: 12, margin: '6px 0 3px' } }, title + '（' + list.length + '）'),
+          h('ul', { style: { margin: 0, paddingLeft: 18 } },
+            list.map((item, i) => h('li', { key: i, style: { fontSize: 12, lineHeight: 1.6 } },
+              render ? render(item, i) : String(item)))))
+      }
+      const taskRow = (task) => h('li', { key: task.draft_id || task.title, style: { fontSize: 12, lineHeight: 1.6 } },
+        h('strong', null, (task.draft_id || '?') + ' ' + (task.title || '')),
+        task.objective ? h('div', { style: { opacity: 0.8 } }, task.objective) : null,
+        h('div', { style: { opacity: 0.6, fontSize: 11 } },
+          '产出: ' + ((task.outputs || []).join(', ') || '—')
+          + ' · 验收: ' + ((task.acceptance_criteria || []).length) + ' 条'
+          + (task.estimated_cost ? ' · 预估 ' + task.estimated_cost : '')
+          + (task.risk_level ? ' · 风险 ' + task.risk_level : '')))
+      return h('div', {
+        style: { borderTop: '1px solid var(--dsw-alias-border-l1, #eee)', padding: '8px 4px 4px',
+          display: 'flex', flexDirection: 'column', gap: 4 },
+      },
+      h('div', { style: styles.row },
+        h('strong', null, '竞选方案全文'),
+        h('span', { style: { fontSize: 11, opacity: 0.55 } },
+          '作者 ' + (platform.author_client || '?') + ' / ' + (platform.author_agent || '?')
+          + ' · v' + (platform.version || '?') + ' · 更新 ' + fmtTime(platform.updated_at))),
+      (gr.rationale || platform.rationale)
+        ? h('div', { style: { fontSize: 12, lineHeight: 1.7, padding: '6px 8px',
+          background: 'var(--dsw-alias-bg-layer-2, #f7f8fa)', borderRadius: 6 } },
+          h('strong', null, '参选理由：'), gr.rationale || platform.rationale)
+        : null,
+      section('目标 outcomes', gr.outcomes),
+      section('交付物 deliverables', gr.deliverables),
+      section('验收标准 acceptance_criteria', gr.acceptance_criteria),
+      section('约束 constraints', gr.constraints),
+      section('风险与对策 risks', gr.risks || [], (r) => String((r && r.risk) || '') + (r && r.mitigation ? ' → 对策: ' + r.mitigation : '')),
+      section('假设 assumptions', platform.assumptions),
+      section('非目标 non_goals', platform.non_goals),
+      (platform.tasks || []).length ? h('div', null,
+        h('div', { style: { fontWeight: 600, fontSize: 12, margin: '6px 0 3px' } },
+          '任务草案 tasks（' + platform.tasks.length + '）'),
+        h('ul', { style: { margin: 0, paddingLeft: 18 } }, platform.tasks.map(taskRow))) : null,
+      section('能力 capabilities', platform.capabilities))
+    }
+
+    /**
      * 竞选过程 + 结果（挂在项目详情顶部）。
      * 数据全量来自技能侧落盘的 election.json / result.json / platforms / ballots / events（只读）。
      */
     function ElectionBlock({ projectId }) {
       const [rounds, setRounds] = useState(null)
+      const [expanded, setExpanded] = useState('')
       const [error, setError] = useState('')
       const load = useCallback(() => {
         setError('')
@@ -1028,76 +1080,128 @@ window.__ModuleLoader__.load({
       useEffect(() => { setRounds(null); load() }, [load])
 
       if (!projectId) return null
-      if (error) return h('div', { style: styles.card },
-        h('div', { style: styles.row },
+      if (error) {
+        return h('div', { style: styles.card },
+          h('div', { style: styles.row },
+            h('strong', null, '竞选'),
+            h('span', { style: { color: '#b3261e', fontSize: 12 } }, error),
+            h('button', { style: { ...styles.ghost, marginLeft: 'auto' }, onClick: load }, '重试')))
+      }
+      if (!rounds) {
+        return h('div', { style: styles.card },
           h('strong', null, '竞选'),
-          h('span', { style: { color: '#b3261e', fontSize: 12 } }, error),
-          h('button', { style: { ...styles.ghost, marginLeft: 'auto' }, onClick: load }, '重试')))
-      if (!rounds) return h('div', { style: styles.card },
-        h('div', { style: styles.row }, h('strong', null, '竞选'), h('span', { style: { opacity: 0.6 } }, '加载中…')))
-      if (!rounds.length) return h('div', { style: styles.card },
-        h('div', { style: styles.row },
+          h('span', { style: { opacity: 0.6 } }, '加载中…'))
+      }
+      if (!rounds.length) {
+        return h('div', { style: styles.card },
           h('strong', null, '竞选'),
-          h('span', { style: { opacity: 0.6, fontSize: 12 } }, '该项目没有竞选记录（老版本技能未开启竞选，或尚未进入选举阶段）。')))
+          h('span', { style: { opacity: 0.6, fontSize: 12 } }, '该项目没有竞选记录（老版本技能未开启竞选，或尚未进入选举阶段）。'))
+      }
 
-      // 最近一轮的结论做成顶部摘要，其余轮次按时间倒序展开
-      const latest = rounds.slice().sort((a, b) => Number(b.round) - Number(a.round))[0]
+      const sorted = rounds.slice().sort((a, b) => Number(b.round) - Number(a.round))
+      const latest = sorted[0]
       const outcome = latest && latest.result
+
+      // —— 单轮卡片：把 children 分步构建，避免深层嵌套括号错位 ——
+      const renderRound = (round) => {
+        const kids = []
+
+        // 头部行
+        kids.push(h('div', { style: styles.row },
+          h('strong', null, '第 ' + round.round + ' 轮'),
+          h('span', { style: styles.tag(stateColor(round.election && round.election.phase === 'execution' ? 'ok' : 'warn')) },
+            (round.election && round.election.phase) || '?'),
+          round.result ? h('span', { style: styles.tag(stateColor('ok')) },
+            '胜出: ' + (round.result.winner_client || '?') + '（' + (round.result.method || '?') + '）') : null,
+          h('span', { style: { opacity: 0.6, fontSize: 12 } },
+            '发起 ' + ((round.election && round.election.opened_by) || '?')
+            + ' @ ' + fmtTime(round.election && round.election.opened_at))))
+
+        // 窗口
+        kids.push(h('div', { style: { fontSize: 12, opacity: 0.6 } },
+          '窗口：竞选至 ' + fmtTime(round.election && round.election.campaign_deadline)
+          + ' / 投票至 ' + fmtTime(round.election && round.election.vote_deadline)))
+
+        // 参选人列表（可点展开方案全文）
+        const platforms = round.platforms || []
+        if (!platforms.length) {
+          kids.push(h('div', { style: { fontSize: 12, opacity: 0.6, padding: '4px 0' } },
+            '本轮无参选文档（acclamation / fallback：单候选或未交 platform）'))
+        } else {
+          const cards = []
+          for (const pf of platforms) {
+            const openId = 'platform:' + round.round + ':' + (pf.platform_id || pf.author_client)
+            const open = expanded === openId
+            const gr = pf.goal_refinement || {}
+            const card = h('div', { key: openId, style: { border: '1px solid var(--dsw-alias-border-l1, #eee)', borderRadius: 8 } },
+              h('div', {
+                style: { display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px', cursor: 'pointer' },
+                title: '点击查看该客户端智能体撰写的竞选方案全文',
+                onClick: () => setExpanded((current) => (current === openId ? '' : openId)),
+              },
+                h('span', { style: { fontSize: 11, opacity: 0.6 } }, open ? '▾' : '▸'),
+                h('strong', { style: { fontSize: 13 } }, pf.author_client || pf.platform_id || '?'),
+                h('span', { style: { fontSize: 11, opacity: 0.6 } }, pf.author_agent || ''),
+                h('span', { style: { marginLeft: 'auto', fontSize: 11, opacity: 0.6 } },
+                  '任务草案 ' + ((pf.tasks || []).length || pf.tasks_count || 0)
+                  + ' · 目标 ' + (gr.outcomes || []).length
+                  + ' · 方案 ' + String(pf.rationale || '').length + ' 字')),
+              open ? h(PlatformDetail, { platform: pf }) : null)
+            cards.push(card)
+          }
+          kids.push(h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } }, cards))
+        }
+
+        // 选票
+        kids.push(h(Table, {
+          columns: [['voter_client', '投票客户端'], ['voted_for', '投给'],
+            ['reason', '理由'], ['voted_at', '时间', (row) => fmtTime(row.voted_at)]],
+          rows: round.ballots || [],
+          empty: '本轮无选票（未进入投票环节，见当选方式）',
+        }))
+
+        // 计票 + digest
+        if (round.result) {
+          kids.push(h('div', { style: styles.row },
+            h('span', { style: { opacity: 0.6, fontSize: 12 } }, '计票 tally:'),
+            h('code', { style: { fontSize: 12 } }, JSON.stringify(round.result.tally || {})),
+            h('span', { style: { opacity: 0.5, fontSize: 11 }, title: '防篡改摘要（sha256，可复算）' },
+              'digest: ' + String((round.election && round.election.result_digest) || (round.result.result_digest || '')).slice(7, 19)
+              + ' / platforms: ' + String(round.result.platforms_digest || '').slice(7, 19)
+              + ' / ballots: ' + String(round.result.ballots_digest || '').slice(7, 19))))
+        }
+
+        // 事件轨迹
+        if (round.events && round.events.length) {
+          kids.push(h('div', null,
+            h('div', { style: { fontWeight: 600, fontSize: 12 } }, '竞选事件轨迹'),
+            h('pre', { style: styles.pre },
+              round.events.map((event) => fmtTime(event.ts) + '  ' + event.type + '  ' + (event.agent_id || '')
+                + '  ' + fmtText(event.summary)).join('\n'))))
+        }
+
+        return h('div', {
+          key: round.round,
+          style: { border: '1px solid var(--dsw-alias-border-l1, #eee)', borderRadius: 8, padding: 10,
+            display: 'flex', flexDirection: 'column', gap: 8 },
+        }, kids)
+      }
+
+      const roundCards = sorted.map(renderRound)
+
       return h('div', { style: styles.card },
         h('div', { style: styles.row },
           h('strong', null, '竞选'),
-          h('span', { style: { opacity: 0.6, fontSize: 12 } }, `${rounds.length} 轮`),
+          h('span', { style: { opacity: 0.6, fontSize: 12 } }, rounds.length + ' 轮'),
           outcome
             ? h('span', { style: styles.tag(stateColor('ok')) },
               '第 ' + latest.round + ' 轮胜出: ' + (outcome.winner_client || '?')
               + '（' + (outcome.method || '?') + '）')
             : h('span', { style: styles.tag(stateColor('warn')) }, '第 ' + latest.round + ' 轮进行中'),
           h('button', { style: { ...styles.ghost, marginLeft: 'auto' }, onClick: load }, '刷新')),
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
-          rounds.slice().sort((a, b) => Number(b.round) - Number(a.round)).map((round) => h('div', {
-            key: round.round,
-            style: { border: '1px solid var(--dsw-alias-border-l1, #eee)', borderRadius: 8, padding: 10,
-              display: 'flex', flexDirection: 'column', gap: 8 },
-          },
-          h('div', { style: styles.row },
-            h('strong', null, '第 ' + round.round + ' 轮'),
-            h('span', { style: styles.tag(stateColor(round.election && round.election.phase === 'execution' ? 'ok' : 'warn')) },
-              (round.election && round.election.phase) || '?'),
-            round.result ? h('span', { style: styles.tag(stateColor('ok')) },
-              '胜出: ' + (round.result.winner_client || '?') + '（' + (round.result.method || '?') + '）') : null,
-            h('span', { style: { opacity: 0.6, fontSize: 12 } },
-              '发起 ' + ((round.election && round.election.opened_by) || '?')
-              + ' @ ' + fmtTime(round.election && round.election.opened_at))),
-          h('div', { style: { fontSize: 12, opacity: 0.6 } },
-            '窗口：竞选至 ' + ((round.election && round.election.campaign_deadline) || '-')
-            + ' / 投票至 ' + ((round.election && round.election.vote_deadline) || '-')),
-          h(Table, {
-            columns: [['author_client', '参选客户端'], ['author_agent', 'Agent'],
-              ['tasks', '任务数'], ['outcomes', '产出条目'], ['rationale', '参选理由']],
-            rows: round.platforms || [],
-            empty: '本轮无参选文档（acclamation / fallback：单候选或未交 platform）',
-          }),
-          h(Table, {
-            columns: [['voter_client', '投票客户端'], ['voted_for', '投给'],
-              ['reason', '理由'], ['voted_at', '时间', (row) => fmtTime(row.voted_at)]],
-            rows: round.ballots || [],
-            empty: '本轮无选票（未进入投票环节，见当选方式）',
-          }),
-          round.result ? h('div', { style: styles.row },
-            h('span', { style: { opacity: 0.6, fontSize: 12 } }, '计票 tally:'),
-            h('code', { style: { fontSize: 12 } }, JSON.stringify(round.result.tally || {})),
-            h('span', { style: { opacity: 0.5, fontSize: 11 }, title: '防篡改摘要（sha256，可复算）' },
-              'digest: ' + String((round.election && round.election.result_digest) || (round.result.result_digest || '')).slice(7, 19)
-              + ' / platforms: ' + String(round.result.platforms_digest || '').slice(7, 19)
-              + ' / ballots: ' + String(round.result.ballots_digest || '').slice(7, 19))) : null,
-          (round.events && round.events.length) ? h('div', null,
-            h('div', { style: { fontWeight: 600, fontSize: 12 } }, '竞选事件轨迹'),
-            h('pre', { style: styles.pre },
-              round.events.map((event) => fmtTime(event.ts) + '  ' + event.type + '  ' + (event.agent_id || '')
-                + '  ' + fmtText(event.summary)).join('\n'))) : null,
-          )),
-        ))
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, roundCards))
     }
+
     function EvolutionTab() {
       const [report, setReport] = useState(null)
       const [gate, setGate] = useState(null)
