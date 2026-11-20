@@ -3,7 +3,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-export const CONFIG_VERSION = 1
+// v2：修「存下来的旧默认值永远盖住新默认」——见 SUPERSEDED_LAUNCH_ARGS。
+export const CONFIG_VERSION = 2
 
 /** The ten clients the console knows about; `enabled` means "auto dispatch". */
 export function defaultClients() {
@@ -180,10 +181,31 @@ export function configPath(pluginDir) {
   return path.join(pluginDir, 'clients.json')
 }
 
-function normalizeClient(value, fallback) {
+/**
+ * v1 时代保存配置时，会把「当时的默认值」原样写进 clients.json；而下面的合并
+ * 顺序是「存储值盖默认值」，于是数组字段一旦落盘就再也不会跟着代码升级。
+ * 实测踩到：agy 的 launch.arguments 被固化成 ["{prompt}"]（缺 -p/--print），
+ * 界面勾上一切正常，但 CLI 自检直接 exit 2，用户看到的就是「勾了不生效」。
+ *
+ * 这里只升级「确认是历史默认值」的写法；用户自己改过的参数一律不动。
+ */
+const SUPERSEDED_LAUNCH_ARGS = {
+  agy: [['{prompt}']],
+}
+
+function sameStringArray(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  return a.every((item, index) => item === b[index])
+}
+
+function normalizeClient(id, value, fallback) {
   const base = JSON.parse(JSON.stringify(fallback))
   const merged = { ...base, ...(value || {}) }
   merged.launch = { ...base.launch, ...((value && value.launch) || {}) }
+  const superseded = SUPERSEDED_LAUNCH_ARGS[id]
+  if (superseded && superseded.some((args) => sameStringArray(args, merged.launch.arguments))) {
+    merged.launch = { ...merged.launch, arguments: [...(base.launch.arguments || [])] }
+  }
   merged.target = { ...base.target, ...((value && value.target) || {}) }
   merged.surface = { ...base.surface, ...((value && value.surface) || {}) }
   merged.submit = { ...base.submit, ...((value && value.submit) || {}) }
@@ -198,7 +220,7 @@ export function normalizeConfig(raw) {
   const incoming = (raw && raw.clients) || {}
   const clients = {}
   for (const [id, fallback] of Object.entries(defaults)) {
-    clients[id] = normalizeClient(incoming[id], fallback)
+    clients[id] = normalizeClient(id, incoming[id], fallback)
   }
   return {
     version: CONFIG_VERSION,
@@ -239,11 +261,25 @@ export function validateConfig(config) {
   return errors
 }
 
+async function writeConfig(pluginDir, config) {
+  await fs.mkdir(pluginDir, { recursive: true })
+  const target = configPath(pluginDir)
+  const temp = `${target}.${process.pid}.tmp`
+  await fs.writeFile(temp, JSON.stringify(config, null, 2), 'utf8')
+  await fs.rename(temp, target)
+  return config
+}
+
 export async function loadConfig(pluginDir) {
   const file = configPath(pluginDir)
   try {
     const raw = JSON.parse(await fs.readFile(file, 'utf8'))
-    return normalizeConfig(raw)
+    const config = normalizeConfig(raw)
+    // 老版本配置读进来就顺手升级落盘（只写一次；写不进去也不影响本次使用）
+    if ((raw && raw.version) !== CONFIG_VERSION) {
+      writeConfig(pluginDir, config).catch(() => {})
+    }
+    return config
   } catch (error) {
     if (error.code === 'ENOENT') return normalizeConfig(null)
     throw error
@@ -259,12 +295,7 @@ export async function saveConfig(pluginDir, raw) {
     err.details = { errors }
     throw err
   }
-  await fs.mkdir(pluginDir, { recursive: true })
-  const target = configPath(pluginDir)
-  const temp = `${target}.${process.pid}.tmp`
-  await fs.writeFile(temp, JSON.stringify(config, null, 2), 'utf8')
-  await fs.rename(temp, target)
-  return config
+  return writeConfig(pluginDir, config)
 }
 
 export function enabledClients(config) {

@@ -595,8 +595,9 @@ window.__ModuleLoader__.load({
 
       async function save() {
         try {
-          await call('/config', { method: 'POST', body: JSON.stringify(draft) })
-          setMessage('已保存（下次分发即生效）')
+          const saved = await call('/config', { method: 'POST', body: JSON.stringify(draft) })
+          const count = Object.values((saved && saved.config && saved.config.clients) || {}).filter((item) => item.enabled).length
+          setMessage(`已保存：${count} 个客户端启用（下次分发即生效）`)
           if (reload) reload()
         } catch (problem) { setMessage(problem.message) }
       }
@@ -610,7 +611,18 @@ window.__ModuleLoader__.load({
           h('th', { key: label, style: styles.th }, label))))
       const body = h('tbody', null, Object.entries(clients).map(([id, client]) => {
         const launch = client.launch || {}
-        return h('tr', { key: id },
+        return h('tr', {
+          key: id,
+          style: { cursor: 'pointer' },
+          title: '点整行切换启用 / 停用',
+          // 整行可点：实测用户会去点客户端名字，而只有那个小方框绑了事件，
+          // 结果「选了没反应」→ 保存写回的仍是旧值。行内控件自己的点击要放过。
+          onClick: (event) => {
+            const tag = String(((event && event.target) || {}).tagName || '').toUpperCase()
+            if (tag === 'INPUT' || tag === 'SELECT' || tag === 'OPTION' || tag === 'BUTTON' || tag === 'TEXTAREA') return
+            patch(id, { enabled: !client.enabled })
+          },
+        },
           h('td', { style: styles.td }, h('input', {
             type: 'checkbox', checked: !!client.enabled,
             onChange: (event) => patch(id, { enabled: event.target.checked }),
