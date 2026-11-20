@@ -1,5 +1,5 @@
 {
-  "title": "Agent Swarm Console",
+  "title": "Swarm",
   "description": "Dispatch one goal to every client, and inspect config, health, logs and evolution proposals.",
   "tabs": {
     "input": "Input",
@@ -15,5 +15,10 @@
     "save": "Save",
     "refresh": "Refresh",
     "detect": "Re-detect"
+  },
+  "meta": {
+    "title": "Swarm",
+    "description": "Dispatch one goal to every client (DSH / ZCode / WorkBuddy / CLI) so they converge on the same project and collaborate; includes config, health, logs, election and evolution pages.",
+    "detail": "docs/DETAIL.md"
   }
 }

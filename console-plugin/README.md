@@ -1,4 +1,4 @@
-# console-plugin（Agent Swarm 控制台 · DSH 插件）
+# console-plugin（蜂群 · DSH 插件）
 
 这是 `agent-swarm` 技能的 DSH 控制台插件：**输入框上方选一个工作目录 + 完全访问权限，一次「分发」把
 `/agent-swarm <目标>` 注入到每个客户端**（ZCode / WorkBuddy / 豆包 / DSH 自身 / CLI 客户端），
@@ -14,7 +14,7 @@
 # 或者用 DSH 的 Plugins → Add plugin，选本目录
 ```
 
-- 入口：**右侧栏「自动化任务」下方 → Agent Swarm 控制台**
+- 入口：**右侧栏「自动化任务」下方 → 蜂群**
 - 宿主 API：`http://127.0.0.1:18777`（被占用时依次回退到 18778/18779/18780，客户端按同顺序探测）
 - bundle 在进程启动时加载，**装完/改完需要重启一次 DSH**
 

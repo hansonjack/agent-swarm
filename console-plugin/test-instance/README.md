@@ -44,7 +44,7 @@ New Session 行还有一个「蜂群」快捷按钮。
 
 | 检查 | 期望 |
 |---|---|
-| 首页入口 | 输入框下方 / New Session 行出现「Agent Swarm 控制台」 |
+| 首页入口 | 输入框下方 / New Session 行出现「蜂群」 |
 | 展开面板 | 六个页签：输入 / 配置 / 列表 / 健康 / 日志 / 进化 |
 | 列表 | 项目数与 `python scripts/swarm.py status --json` 一致 |
 | 健康 | 每个客户端显示 已安装 / 端口 / 可注入 / 原因码 |

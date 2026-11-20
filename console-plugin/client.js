@@ -191,6 +191,16 @@ window.__ModuleLoader__.load({
 
     // 客户端 Cordis Context（apply 时注入）；宿主服务必须惰性取，不能固化成值。
     let SHARED_CTX = null
+    /** 当前语言是不是英文（决定入口名用 Swarm 还是 蜂群）。 */
+    function localeIsEnglish() {
+      try {
+        const service = clientService('locale')
+        const snapshot = service && service.getLocale ? service.getLocale() : null
+        const id = String((snapshot && (snapshot.id || snapshot.locale)) || '')
+        return id.toLowerCase().startsWith('en')
+      } catch { return false }
+    }
+
     function clientService(name) {
       try {
         const service = SHARED_CTX && SHARED_CTX.get ? SHARED_CTX.get(name) : null
@@ -1105,43 +1115,69 @@ window.__ModuleLoader__.load({
     }
 
         function SwarmIcon({ size = 16 }) {
+          // 与包根 icon.svg 同款：36×36 透明底、不画底板（DSH 自己画方块）、单色系 restrained 渐变。
           const id = React.useId ? React.useId().replace(/[:]/g, '') : 'asc'
           return h('svg', {
-            width: size, height: size, viewBox: '0 0 64 64', 'aria-hidden': true,
+            width: size, height: size, viewBox: '0 0 36 36', 'aria-hidden': true, fill: 'none',
             style: { display: 'block', flex: '0 0 auto' },
           },
           h('defs', null,
-            h('linearGradient', { id: `ascBg-${id}`, x1: '0', y1: '0', x2: '1', y2: '1' },
-              h('stop', { offset: '0', stopColor: '#0b1220' }),
-              h('stop', { offset: '0.55', stopColor: '#122238' }),
-              h('stop', { offset: '1', stopColor: '#1b2f4f' })),
-            h('linearGradient', { id: `ascHub-${id}`, x1: '0.1', y1: '0', x2: '0.9', y2: '1' },
-              h('stop', { offset: '0', stopColor: '#7dd3fc' }),
-              h('stop', { offset: '0.45', stopColor: '#38bdf8' }),
-              h('stop', { offset: '1', stopColor: '#818cf8' }))),
-          h('rect', { width: 64, height: 64, rx: 15, fill: `url(#ascBg-${id})` }),
-          h('g', { stroke: '#7dd3fc', strokeOpacity: 0.5, strokeWidth: 2.6, strokeLinecap: 'round' },
-            h('path', { d: 'M32 32 L32 13 M32 32 L48.5 23 M32 32 L48.5 41 M32 32 L32 51 M32 32 L15.5 41 M32 32 L15.5 23' })),
+            h('linearGradient', { id: `ascHub-${id}`, x1: '12', y1: '11', x2: '24', y2: '25',
+              gradientUnits: 'userSpaceOnUse' },
+              h('stop', { stopColor: '#69B9FF' }),
+              h('stop', { offset: '1', stopColor: '#324DE2' })),
+            h('linearGradient', { id: `ascNode-${id}`, x1: '18', y1: '4', x2: '18', y2: '9',
+              gradientUnits: 'userSpaceOnUse' },
+              h('stop', { stopColor: '#45E7A4' }),
+              h('stop', { offset: '1', stopColor: '#05909D' }))),
+          // 分发连线
+          h('g', { stroke: '#69B9FF', strokeOpacity: 0.55, strokeWidth: 1.4, strokeLinecap: 'round' },
+            h('path', { d: 'M18 12.4 V 10.6' }),
+            h('path', { d: 'M13.9 20.6 L 8.4 24.2' }),
+            h('path', { d: 'M22.1 20.6 L 27.6 24.2' })),
+          // 中枢六边形（蜂巢单元）
           h('path', {
-            d: 'M41 32 L36.5 39.8 L27.5 39.8 L23 32 L27.5 24.2 L36.5 24.2 Z',
-            fill: `url(#ascHub-${id})`, stroke: '#e0f2fe', strokeOpacity: 0.85, strokeWidth: 2,
-            strokeLinejoin: 'round',
+            d: 'M18 11.2 L 23.9 14.6 L 23.9 21.4 L 18 24.8 L 12.1 21.4 L 12.1 14.6 Z',
+            fill: `url(#ascHub-${id})`, fillOpacity: 0.9,
           }),
-          h('g', { fill: '#0b1220', fillOpacity: 0.75 },
-            h('circle', { cx: 32, cy: 31.4, r: 2.4 }),
-            h('circle', { cx: 28.8, cy: 35.6, r: 2.4 }),
-            h('circle', { cx: 35.2, cy: 35.6, r: 2.4 })),
-          h('g', { fill: '#7dd3fc' },
-            h('circle', { cx: 32, cy: 13, r: 4.2 }),
-            h('circle', { cx: 48.5, cy: 23, r: 4.2 }),
-            h('circle', { cx: 48.5, cy: 41, r: 4.2 }),
-            h('circle', { cx: 32, cy: 51, r: 4.2 }),
-            h('circle', { cx: 15.5, cy: 41, r: 4.2 }),
-            h('circle', { cx: 15.5, cy: 23, r: 4.2 })),
-          h('g', { fill: '#6ee7b7' },
-            h('circle', { cx: 32, cy: 13, r: 4.2 }),
-            h('circle', { cx: 15.5, cy: 41, r: 4.2 })))
+          // 中枢里的三个 Agent
+          h('g', { fill: '#FFFFFF', fillOpacity: 0.92 },
+            h('circle', { cx: 18, cy: 16.4, r: 1.25 }),
+            h('circle', { cx: 15.6, cy: 19.9, r: 1.25 }),
+            h('circle', { cx: 20.4, cy: 19.9, r: 1.25 })),
+          // 环绕节点：上=已入群（绿），左右=待分发（蓝）
+          h('circle', { cx: 18, cy: 7.4, r: 2.3, fill: `url(#ascNode-${id})` }),
+          h('circle', { cx: 6.6, cy: 25.6, r: 2.3, fill: '#69B9FF', fillOpacity: 0.85 }),
+          h('circle', { cx: 29.4, cy: 25.6, r: 2.3, fill: '#69B9FF', fillOpacity: 0.85 }))
         }
+    /** 侧栏入口图标：与内置/九星同一规格（24×24 viewBox、18px、currentColor 描线）。 */
+    function SwarmPanelIcon() {
+      return h('svg', {
+        viewBox: '0 0 24 24', width: 16, height: 16, 'aria-hidden': true,
+        style: { display: 'block' },
+      },
+      // 分发连线
+      h('g', { fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeOpacity: 0.65, strokeLinecap: 'round' },
+        h('path', { d: 'M12 7 V 5.2' }),
+        h('path', { d: 'M8.4 15.4 L 6.2 17.2' }),
+        h('path', { d: 'M15.6 15.4 L 17.8 17.2' })),
+      // 中枢六边形（蜂巢单元）
+      h('path', {
+        d: 'M12 7 L16.3 9.5 V14.5 L12 17 L7.7 14.5 V9.5 Z',
+        fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinejoin: 'round',
+      }),
+      // 三个 Agent 点
+      h('g', { fill: 'currentColor', fillOpacity: 0.85 },
+        h('circle', { cx: 12, cy: 11, r: 0.9 }),
+        h('circle', { cx: 10.3, cy: 13.4, r: 0.9 }),
+        h('circle', { cx: 13.7, cy: 13.4, r: 0.9 })),
+      // 环绕节点
+      h('g', { fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
+        h('circle', { cx: 12, cy: 3.6, r: 1.7 }),
+        h('circle', { cx: 4.6, cy: 18.8, r: 1.7 }),
+        h('circle', { cx: 19.4, cy: 18.8, r: 1.7 })))
+    }
+
     function Console() {
       const [tab, setTab] = useState('input')
       const [config, setConfig] = useState(null)
@@ -1182,7 +1218,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 8 } },
             h(SwarmIcon, { size: 18 }),
-            h('strong', null, 'Agent Swarm 控制台')),
+            h('strong', null, localeIsEnglish() ? 'Swarm' : '蜂群')),
           h('span', { style: { opacity: 0.6 } }, '配置驱动的分发 / 健康 / 日志 / 进化')),
         h('div', { style: styles.tabs }, TABS.map(([key, label]) =>
           h('div', { key, style: styles.tab(tab === key), onClick: () => setTab(key) }, label))),
@@ -1217,21 +1253,13 @@ window.__ModuleLoader__.load({
           return h('div', { style: { padding: '0 16px', height: '100%', overflow: 'auto' } },
             h(Console, null))
         }))
-        // 入口图标：与 icon.svg 同款（蜂巢中枢 + 环绕节点），内联 SVG 便于在侧栏/标题里直接用。
-
-        // Entry row: under 自动化任务 in the sidebar panel list.
+        // 侧栏入口：注册参数里的第二个参数就是「图标组件」（与九星同规格：
+        // 24×24 viewBox、18px、currentColor 描线）。文字由侧栏自己渲染 label，这里只画图标，
+        // 否则会出现两个入口名，且图标位置/尺寸与其它入口对不齐。
         slots.inject('sidebar.panellist', () => slots.register({
           name: 'sidebar.panellist', id: 'agent-swarm-console', order: 30,
-          label: () => 'Agent Swarm 控制台',
-          // 宿主若支持 icon 字段就用它（与其它面板插件一致：传元素）
-          icon: h(SwarmIcon, { size: 16 }),
-        }, function SwarmConsoleEntry() {
-          return h('div', {
-            style: { display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px',
-              fontSize: 13 },
-          }, h(SwarmIcon, { size: 16 }),
-            h('span', null, 'Agent Swarm 控制台'))
-        }))
+          label: () => (localeIsEnglish() ? 'Swarm' : '蜂群'),
+        }, SwarmPanelIcon))
       },
     }
   },

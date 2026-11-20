@@ -2,52 +2,41 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>Agent Swarm 控制台 · 图标预览</title>
+<title>蜂群图标预览</title>
 <style>
-  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
-  .row { display: flex; align-items: center; gap: 26px; padding: 20px 26px; }
-  .light { background: #f6f8fb; color: #0b1220; }
-  .dark { background: #11141a; color: #e8eef7; }
-  .label { font-size: 13px; opacity: .62; width: 104px; }
-  .sizes { display: flex; align-items: flex-end; gap: 18px; }
-  .chip { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 9px; font-size: 13px; }
-  .light .chip { background: #fff; box-shadow: 0 1px 3px rgba(15,23,42,.12); }
-  .dark .chip { background: #1b2230; box-shadow: 0 1px 3px rgba(0,0,0,.5); }
-  img { display: block; }
+  body { font: 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; margin: 24px; color: #1c1c1c; background: #fff; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  p.note { margin: 0 0 20px; color: #666; font-size: 12px; }
+  section { margin-bottom: 24px; padding: 16px; border-radius: 10px; }
+  .light { background: #ffffff; border: 1px solid #e5e5e5; }
+  .dark { background: #14171c; border: 1px solid #2a2f37; color: #e8eaed; }
+  .row { display: flex; align-items: flex-end; gap: 22px; }
+  .cell { text-align: center; font-size: 11px; opacity: .7; }
+  .tile { display: inline-flex; align-items: center; justify-content: center; padding: 6px; border-radius: 18%; background: rgba(127,127,127,.14); }
 </style>
 </head>
 <body>
-  <div class="row light">
-    <div class="label">浅色 / 16→96px</div>
-    <div class="sizes">
-      <img src="../icon.svg" width="16" height="16" alt="">
-      <img src="../icon.svg" width="20" height="20" alt="">
-      <img src="../icon.svg" width="24" height="24" alt="">
-      <img src="../icon.svg" width="32" height="32" alt="">
-      <img src="../icon.svg" width="48" height="48" alt="">
-      <img src="../icon.svg" width="96" height="96" alt="">
+  <h1>蜂群图标（icon.svg）</h1>
+  <p class="note">透明底、36×36 viewBox；底板与显示尺寸由 Plugin Manager 决定。下方按 16/20/24/36px 实际尺寸并排。</p>
+
+  <section class="light">
+    <div class="row">
+      <div class="cell"><div class="tile"><img src="../icon.svg" width="16" height="16" alt=""></div><div>16px</div></div>
+      <div class="cell"><div class="tile"><img src="../icon.svg" width="20" height="20" alt=""></div><div>20px</div></div>
+      <div class="cell"><div class="tile"><img src="../icon.svg" width="24" height="24" alt=""></div><div>24px</div></div>
+      <div class="cell"><img src="../icon.svg" width="36" height="36" alt=""><div>36px</div></div>
+      <div class="cell"><img src="../icon.svg" width="72" height="72" alt=""><div>72px</div></div>
     </div>
-  </div>
-  <div class="row light">
-    <div class="label">列表项</div>
-    <div class="chip"><img src="../icon.svg" width="18" height="18" alt=""><span>Agent Swarm 控制台</span></div>
-    <div class="chip"><img src="../icon.svg" width="22" height="22" alt=""><span>Agent Swarm 控制台</span></div>
-  </div>
-  <div class="row dark">
-    <div class="label">深色 / 16→96px</div>
-    <div class="sizes">
-      <img src="../icon.svg" width="16" height="16" alt="">
-      <img src="../icon.svg" width="20" height="20" alt="">
-      <img src="../icon.svg" width="24" height="24" alt="">
-      <img src="../icon.svg" width="32" height="32" alt="">
-      <img src="../icon.svg" width="48" height="48" alt="">
-      <img src="../icon.svg" width="96" height="96" alt="">
+  </section>
+
+  <section class="dark">
+    <div class="row">
+      <div class="cell"><div class="tile"><img src="../icon.svg" width="16" height="16" alt=""></div><div>16px</div></div>
+      <div class="cell"><div class="tile"><img src="../icon.svg" width="20" height="20" alt=""></div><div>20px</div></div>
+      <div class="cell"><div class="tile"><img src="../icon.svg" width="24" height="24" alt=""></div><div>24px</div></div>
+      <div class="cell"><img src="../icon.svg" width="36" height="36" alt=""><div>36px</div></div>
+      <div class="cell"><img src="../icon.svg" width="72" height="72" alt=""><div>72px</div></div>
     </div>
-  </div>
-  <div class="row dark">
-    <div class="label">列表项</div>
-    <div class="chip"><img src="../icon.svg" width="18" height="18" alt=""><span>Agent Swarm 控制台</span></div>
-    <div class="chip"><img src="../icon.svg" width="22" height="22" alt=""><span>Agent Swarm 控制台</span></div>
-  </div>
+  </section>
 </body>
 </html>

@@ -1,4 +1,4 @@
-# Agent Swarm 控制台
+# 蜂群
 
 给 `agent-swarm` 技能用的 DSH 控制台插件。职责边界（见
 `agent-swarm-console-final-design-20261118.md`）：
@@ -222,7 +222,7 @@ loopback 的护栏：
 
 把本目录作为 bundle 安装（DSH：**Plugins → Add plugin**，或 `plugin_manager`
 `action: install_bundle`，`target` 传本目录绝对路径）。安装后**新开会话**生效。
-入口在**右侧栏「自动化任务」下方**（`sidebar.panellist`，order 30）。
+入口在**右侧栏「自动化任务」下方**，名字是 **蜂群**（`sidebar.panellist`，order 30，入口名 **蜂群**）。
 
 ## CLI 客户端：后台静默运行 + 「先验证再启用」
 
