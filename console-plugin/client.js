@@ -40,7 +40,7 @@ window.__ModuleLoader__.load({
     }
     const TABS = [
       ['input', '输入'], ['config', '配置'], ['lists', '列表'],
-      ['health', '健康'], ['logs', '日志'], ['elections', '竞选'], ['evolution', '进化'],
+      ['health', '健康'], ['logs', '日志'], ['evolution', '进化'],
     ]
 
     async function call(path, options = {}) {
@@ -785,6 +785,8 @@ window.__ModuleLoader__.load({
           h('span', { style: styles.tag(projectTag(project.status)) }, project.status || '?'),
           project.phase ? h('span', { style: { opacity: 0.6 } }, `阶段 ${project.phase}`) : null,
           h('button', { style: { ...styles.ghost, marginLeft: 'auto' }, onClick: load }, '刷新')),
+        // 项目详情顶部：竞选过程与结果（原来是一个独立的「竞选」页签）
+        h(ElectionBlock, { projectId }),
         h('div', { style: styles.card },
           h('div', { style: { fontWeight: 600 } }, '目标（插件里输入的）'),
           h('div', { style: { whiteSpace: 'pre-wrap', lineHeight: 1.6, fontSize: 14 } }, project.goal || '—'),
@@ -1010,36 +1012,53 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function ElectionsTab({ projectId, onProjectChange }) {
-      const [projectInput, setProjectInput] = useState(projectId || '')
+    /**
+     * 竞选过程 + 结果（挂在项目详情顶部）。
+     * 数据全量来自技能侧落盘的 election.json / result.json / platforms / ballots / events（只读）。
+     */
+    function ElectionBlock({ projectId }) {
       const [rounds, setRounds] = useState(null)
       const [error, setError] = useState('')
-      const reload = useCallback(() => {
+      const load = useCallback(() => {
+        setError('')
         call('/elections?project=' + encodeURIComponent(projectId || ''))
-          .then((data) => setRounds(data.rounds))
+          .then((data) => setRounds(data.rounds || []))
           .catch((problem) => setError(problem.message))
       }, [projectId])
-      useEffect(() => { reload() }, [reload])
+      useEffect(() => { setRounds(null); load() }, [load])
 
-      if (!projectId) return h('div', { style: styles.card },
+      if (!projectId) return null
+      if (error) return h('div', { style: styles.card },
         h('div', { style: styles.row },
-          h('span', { style: { opacity: 0.6 } }, '输入项目 ID（P-goal-…）后查看竞选：'),
-          h('input', { value: projectInput, style: { ...styles.input, flex: 1 },
-            placeholder: 'P-goal-0fd9ad84b3c0',
-            onChange: (event) => setProjectInput(event.target.value) }),
-          h('button', { style: styles.button, disabled: !projectInput.trim(),
-            onClick: () => onProjectChange(projectInput.trim()) }, '查看')))
-      if (error) return h('div', { style: { color: '#b3261e' } }, error)
-      if (!rounds) return h('div', { style: { opacity: 0.6 } }, '加载中…')
+          h('strong', null, '竞选'),
+          h('span', { style: { color: '#b3261e', fontSize: 12 } }, error),
+          h('button', { style: { ...styles.ghost, marginLeft: 'auto' }, onClick: load }, '重试')))
+      if (!rounds) return h('div', { style: styles.card },
+        h('div', { style: styles.row }, h('strong', null, '竞选'), h('span', { style: { opacity: 0.6 } }, '加载中…')))
       if (!rounds.length) return h('div', { style: styles.card },
-        h('span', { style: { opacity: 0.6 } }, '该项目没有竞选记录（老版本技能未开启竞选）。'))
-
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('div', { style: styles.row },
-          h('span', { style: { opacity: 0.6 } }, '项目'),
-          h('code', null, projectId),
-          h('button', { style: styles.ghost, onClick: () => onProjectChange('') }, '切换项目')),
-        rounds.slice().reverse().map((round) => h('div', { key: round.round, style: styles.card },
+          h('strong', null, '竞选'),
+          h('span', { style: { opacity: 0.6, fontSize: 12 } }, '该项目没有竞选记录（老版本技能未开启竞选，或尚未进入选举阶段）。')))
+
+      // 最近一轮的结论做成顶部摘要，其余轮次按时间倒序展开
+      const latest = rounds.slice().sort((a, b) => Number(b.round) - Number(a.round))[0]
+      const outcome = latest && latest.result
+      return h('div', { style: styles.card },
+        h('div', { style: styles.row },
+          h('strong', null, '竞选'),
+          h('span', { style: { opacity: 0.6, fontSize: 12 } }, `${rounds.length} 轮`),
+          outcome
+            ? h('span', { style: styles.tag(stateColor('ok')) },
+              '第 ' + latest.round + ' 轮胜出: ' + (outcome.winner_client || '?')
+              + '（' + (outcome.method || '?') + '）')
+            : h('span', { style: styles.tag(stateColor('warn')) }, '第 ' + latest.round + ' 轮进行中'),
+          h('button', { style: { ...styles.ghost, marginLeft: 'auto' }, onClick: load }, '刷新')),
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+          rounds.slice().sort((a, b) => Number(b.round) - Number(a.round)).map((round) => h('div', {
+            key: round.round,
+            style: { border: '1px solid var(--dsw-alias-border-l1, #eee)', borderRadius: 8, padding: 10,
+              display: 'flex', flexDirection: 'column', gap: 8 },
+          },
           h('div', { style: styles.row },
             h('strong', null, '第 ' + round.round + ' 轮'),
             h('span', { style: styles.tag(stateColor(round.election && round.election.phase === 'execution' ? 'ok' : 'warn')) },
@@ -1047,31 +1066,38 @@ window.__ModuleLoader__.load({
             round.result ? h('span', { style: styles.tag(stateColor('ok')) },
               '胜出: ' + (round.result.winner_client || '?') + '（' + (round.result.method || '?') + '）') : null,
             h('span', { style: { opacity: 0.6, fontSize: 12 } },
-              '发起 ' + ((round.election && round.election.opened_by) || '?') + ' @ ' + ((round.election && fmtTime(round.election.opened_at)) || '?'))),
-          h('div', { style: styles.row },
-            h('span', { style: { opacity: 0.6, fontSize: 12 } },
-              '窗口: 竞选至 ' + ((round.election && round.election.campaign_deadline) || '-')
-              + ' / 投票至 ' + ((round.election && round.election.vote_deadline) || '-'))),
-          h(Table, { columns: [['author_client', '参选客户端'], ['author_agent', 'Agent'],
-            ['tasks', '任务数'], ['outcomes', '产出条目'], ['rationale', '参选理由']],
-            rows: round.platforms, empty: '本轮无参选文档（acclamation / fallback：单候选或未交 platform）' }),
-          h(Table, { columns: [['voter_client', '投票客户端'], ['voted_for', '投给'],
-            ['reason', '理由'], ['voted_at', '时间', (row) => fmtTime(row.voted_at)]],
-            rows: round.ballots, empty: '本轮无选票（未进入投票环节，见当选方式）' }),
+              '发起 ' + ((round.election && round.election.opened_by) || '?')
+              + ' @ ' + fmtTime(round.election && round.election.opened_at))),
+          h('div', { style: { fontSize: 12, opacity: 0.6 } },
+            '窗口：竞选至 ' + ((round.election && round.election.campaign_deadline) || '-')
+            + ' / 投票至 ' + ((round.election && round.election.vote_deadline) || '-')),
+          h(Table, {
+            columns: [['author_client', '参选客户端'], ['author_agent', 'Agent'],
+              ['tasks', '任务数'], ['outcomes', '产出条目'], ['rationale', '参选理由']],
+            rows: round.platforms || [],
+            empty: '本轮无参选文档（acclamation / fallback：单候选或未交 platform）',
+          }),
+          h(Table, {
+            columns: [['voter_client', '投票客户端'], ['voted_for', '投给'],
+              ['reason', '理由'], ['voted_at', '时间', (row) => fmtTime(row.voted_at)]],
+            rows: round.ballots || [],
+            empty: '本轮无选票（未进入投票环节，见当选方式）',
+          }),
           round.result ? h('div', { style: styles.row },
             h('span', { style: { opacity: 0.6, fontSize: 12 } }, '计票 tally:'),
             h('code', { style: { fontSize: 12 } }, JSON.stringify(round.result.tally || {})),
             h('span', { style: { opacity: 0.5, fontSize: 11 }, title: '防篡改摘要（sha256，可复算）' },
-              'digest: ' + String((round.election && round.election.result_digest) || (round.result.result_digest || '')).slice(0, 20) + '…'
+              'digest: ' + String((round.election && round.election.result_digest) || (round.result.result_digest || '')).slice(7, 19)
               + ' / platforms: ' + String(round.result.platforms_digest || '').slice(7, 19)
               + ' / ballots: ' + String(round.result.ballots_digest || '').slice(7, 19))) : null,
-          round.events.length ? h('div', null,
-            h('div', { style: { fontWeight: 600 } }, '竞选事件轨迹'),
+          (round.events && round.events.length) ? h('div', null,
+            h('div', { style: { fontWeight: 600, fontSize: 12 } }, '竞选事件轨迹'),
             h('pre', { style: styles.pre },
-              round.events.map((event) => fmtTime(event.ts) + '  ' + event.type + '  ' + (event.agent_id || '') + '  ' + fmtText(event.summary)).join('\n'))) : null,
-        )))
+              round.events.map((event) => fmtTime(event.ts) + '  ' + event.type + '  ' + (event.agent_id || '')
+                + '  ' + fmtText(event.summary)).join('\n'))) : null,
+          )),
+        ))
     }
-
     function EvolutionTab() {
       const [report, setReport] = useState(null)
       const [gate, setGate] = useState(null)
@@ -1182,23 +1208,6 @@ window.__ModuleLoader__.load({
       const [tab, setTab] = useState('input')
       const [config, setConfig] = useState(null)
       const [error, setError] = useState('')
-      // 竞选页需要项目 id：默认取最近一个 active 项目，并记住上次选择（localStorage）。
-      const [projectId, setProjectId] = useState(() => {
-        try { return window.localStorage.getItem('agent-swarm-console.project') || '' } catch { return '' }
-      })
-      const saveProjectId = (id) => {
-        setProjectId(id)
-        try { window.localStorage.setItem('agent-swarm-console.project', id) } catch { /* ignore */ }
-      }
-      useEffect(() => {
-        if (projectId) return
-        call('/overview').then((data) => {
-          const projects = data.projects || []
-          if (!projects.length) return
-          const active = projects.find((p) => p.status === 'active') || projects[0]
-          if (active && active.id) saveProjectId(active.id)
-        }).catch(() => {})
-      }, [])
 
       // 首屏只要配置和「装没装」，不要等 CLI 自检（首跑 30~40s 会卡住整个面板）。
       // 自检证据在「健康」页按需查看/按需触发。
@@ -1231,7 +1240,7 @@ window.__ModuleLoader__.load({
         tab === 'config' ? h(ConfigTab, { config, reload }) : null,
         tab === 'lists' ? h(ListsTab, null) : null,
         tab === 'health' ? h(HealthTab, null) : null,
-        tab === 'elections' ? h(ElectionsTab, { projectId: projectId || null, onProjectChange: saveProjectId }) : null,
+
         tab === 'logs' ? h(LogsTab, null) : null,
         tab === 'evolution' ? h(EvolutionTab, null) : null,
       )
