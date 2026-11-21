@@ -8,13 +8,102 @@ import os from 'node:os'
 const read = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')) } catch { return null } }
 
 /**
+ * 项目里的 coordinator 智能体（谁到场、什么时候入群）。
+ * 面板要显示「应到 / 到场 / 参选」三组人，光有 platform 是不够的：
+ * 没提交方案的人也得看得见，否则只有 1 个参选人的轮次看起来像没办竞选。
+ */
+function readAgents(pdir) {
+  const dir = path.join(pdir, 'agents')
+  const rows = []
+  let files = []
+  try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')) } catch { return rows }
+  for (const file of files) {
+    const doc = read(path.join(dir, file))
+    if (!doc) continue
+    const role = String((doc.metadata && doc.metadata.role) || doc.role || '')
+    if (role && role !== 'coordinator') continue
+    rows.push({
+      agent_id: doc.agent_id || file.replace(/\.json$/, ''),
+      client: String(doc.client || '').trim(),
+      role: role || 'coordinator',
+      joined_at: doc.joined_at || null,
+      last_seen: doc.last_seen || null,
+    })
+  }
+  return rows
+}
+
+/** 同一个客户端的多种写法：控制台配置用下划线（claude_code），Agent 自报连字符（claude-code）。 */
+const normClient = (value) => String(value || '').trim().toLowerCase().replaceAll('_', '-')
+
+/** 入群时间不晚于这一轮封盘 = 赶上了这轮竞选。 */
+function joinedBy(agent, cutoffMs) {
+  const ts = Date.parse(agent.joined_at || '')
+  if (!Number.isFinite(ts)) return false
+  return cutoffMs === null || ts <= cutoffMs
+}
+
+/**
+ * 每轮的参选者名单 = 应到（election.expected_clients）∪ 到场（agents）∪ 已提交 platform。
+ * 每个条目都带 submitted 标记；提交了的才可点开方案全文。
+ */
+function buildParticipants(round, agents) {
+  const election = round.election || {}
+  const result = round.result || {}
+  const cutoff = Date.parse(result.sealed_at || election.sealed_at || '')
+  const windowEnd = Number.isFinite(cutoff) ? cutoff : null
+  const expected = Array.isArray(election.expected_clients) ? election.expected_clients : []
+  const expectedSet = new Set(expected.map(normClient))
+  const winner = normClient(result.winner_client || '')
+  const byPlatform = new Map()
+  for (const pf of round.platforms || []) {
+    const client = normClient(pf.author_client || pf.platform_id || '')
+    if (client) byPlatform.set(client, pf)
+  }
+  const joined = new Map()
+  for (const agent of agents) {
+    if (windowEnd !== null && !joinedBy(agent, windowEnd)) continue
+    const key = normClient(agent.client || '')
+    if (!key) continue
+    if (!joined.has(key)) joined.set(key, [])
+    joined.get(key).push(agent)
+  }
+  const ids = new Set([...expectedSet, ...joined.keys(), ...byPlatform.keys()])
+  const rows = []
+  for (const client of ids) {
+    if (!client) continue
+    const platform = byPlatform.get(client) || null
+    const arrivals = joined.get(client) || []
+    rows.push({
+      client,
+      expected: expectedSet.has(client),
+      joined: arrivals.length > 0,
+      joined_at: arrivals.length ? arrivals.map((item) => item.joined_at).filter(Boolean).sort()[0] : null,
+      agents: arrivals.map((item) => item.agent_id).filter(Boolean),
+      submitted: Boolean(platform),
+      platform_id: platform ? (platform.platform_id || client) : null,
+      winner: Boolean(winner) && winner === client,
+    })
+  }
+  // 排序：提交了方案的在前（就是真正的参选人），其次到场，最后只应到没来。
+  rows.sort((a, b) => {
+    if (a.submitted !== b.submitted) return a.submitted ? -1 : 1
+    if (a.joined !== b.joined) return a.joined ? -1 : 1
+    return String(a.client).localeCompare(String(b.client))
+  })
+  return rows
+}
+
+/**
  * 汇总一个项目所有轮次的竞选数据。
  * 返回 [{ round, election, result, platforms: [...], ballots: [...], events: [...] }]
  */
 export async function readElections(projectId) {
   const home = path.join(os.homedir(), '.agent-swarm', 'projects')
   const base = path.join(home, projectId, 'board', 'election')
+  const projectDir = path.join(home, projectId)
   const rounds = []
+  const agents = readAgents(projectDir)
   let dirs = []
   try { dirs = fs.readdirSync(base).filter((name) => /^\d+$/.test(name)).sort((a, b) => Number(a) - Number(b)) } catch { return rounds }
 
@@ -66,6 +155,9 @@ export async function readElections(projectId) {
     } catch { /* no ballots dir */ }
     rounds.push({
       round, election, result, platforms, ballots, events: [],
+      // 参选者名单：应到 ∪ 到场 ∪ 已提交，每项带 submitted/joined/winner 标记。
+      // 面板据此把「谁参选了、谁到场没交方案、谁没来」一次列全，而不是只列交了方案的。
+      participants: buildParticipants({ election, result, platforms }, agents),
       // 统一摘要字段：result_digest 写在 election.json，platforms/ballots 摘要在 result.json。
       // 消费者不需要知道文件布局，直接读 digests 即可复算防篡改。
       digests: {

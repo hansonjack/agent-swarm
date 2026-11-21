@@ -50,6 +50,9 @@ DEFAULT_POLICY = {
 
 PLATFORM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
+# 同一个客户端的多种写法（控制台配置 id 用下划线，Agent 自报用连字符）。
+CLIENT_ALIASES = {"claude_code": "claude-code"}
+
 
 # ---------------------------------------------------------------------------
 # 配置 / 项目字段
@@ -228,7 +231,7 @@ def read_dispatch_roster(pdir, project: dict, pol: dict) -> list[str]:
         ts = _epoch(row.get("created_at") or row.get("ts"))
         if ts is None or now_ts - ts > ttl:
             continue
-        clients = sorted({safe_client(item) for item in (row.get("clients") or []) if item})
+        clients = sorted({canonical_client(item) for item in (row.get("clients") or []) if item})
         if clients and ts > best_ts:
             best, best_ts = clients, ts
     return best
@@ -247,13 +250,31 @@ def quorum_for(count: int, pol: dict) -> int:
     return (num * count) // den + 1
 
 
+def canonical_client(value) -> str:
+    """把同一个客户端的多种写法归一，且不把陌生名字塌缩成 "other"。
+
+    实测两个坑：① 控制台配置用 ``claude_code``（下划线），Agent 自报 ``claude-code``；
+    ② ``agy`` 当时不在 lib.CLIENTS 里，``lib.normalize_client`` 会把它变成 ``other``，
+    于是「应到 7」里混进一个假客户端、真正的人反而被算漏。法定人数依赖这份名单，
+    所以这里必须精确：已知别名归一，未知名字保留原名。
+    """
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return "unknown"
+    raw = CLIENT_ALIASES.get(raw, raw)
+    if raw in lib.CLIENTS:
+        return raw
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", raw).strip("-._")
+    return (cleaned or "unknown")[:64]
+
+
 def joined_clients(pdir) -> list[str]:
     """已入群的客户端（coordinator 角色，按 client 去重，不看到场时长）。"""
     seen = set()
     for agent in _agents(pdir):
         if lib.agent_role(agent) != "coordinator":
             continue
-        client = lib.normalize_client(agent.get("client"))
+        client = canonical_client(agent.get("client"))
         if client:
             seen.add(client)
     return sorted(seen)
@@ -810,6 +831,14 @@ def _reelect_locked(pdir, project: dict, agent: str, client: str, session_id: st
         "inherited_platforms": copied,
         "version": 1,
     }
+    # 应到名单/法定人数必须跟着继承到新一轮：否则重选举轮就退回「先到先封盘」，
+    # 实测踩到（第 2 轮 election.json 没有 expected_clients/quorum）。
+    inherited_expected = [canonical_client(item) for item in (old.get("expected_clients") or [])]
+    if not inherited_expected:
+        inherited_expected = read_dispatch_roster(pdir, fresh, pol)
+    if len(inherited_expected) >= 2:
+        election["expected_clients"] = inherited_expected
+        election["quorum"] = quorum_for(len(inherited_expected), pol)
     path = election_path(pdir, new_round)
     path.parent.mkdir(parents=True, exist_ok=True)
     lib.create_json_exclusive(path, election)
@@ -988,7 +1017,7 @@ def _hold_for_quorum(pdir, project: dict, election: dict, agent: str, client: st
     until = min(hard, now_ts + step)
     campaign_deadline = lib.ts_add(lib.ts_str(now_dt), until - now_ts)
     vote_deadline = lib.ts_add(campaign_deadline, int(pol["vote_window_seconds"]))
-    expected = [safe_client(item) for item in (election.get("expected_clients") or [])]
+    expected = [canonical_client(item) for item in (election.get("expected_clients") or [])]
     missing = [item for item in expected if item not in joined]
     election["campaign_deadline"] = campaign_deadline
     election["vote_deadline"] = vote_deadline
@@ -1017,7 +1046,7 @@ def _abort_quorum(pdir, project: dict, election: dict, agent: str, client: str,
     now_iso = lib.ts_str(now_dt)
     opened = _epoch(election.get("opened_at")) or int(now_dt.timestamp())
     waited = max(0, int(now_dt.timestamp()) - opened)
-    expected = [safe_client(item) for item in (election.get("expected_clients") or [])]
+    expected = [canonical_client(item) for item in (election.get("expected_clients") or [])]
     missing = [item for item in expected if item not in joined]
     election["phase"] = PHASE_ABORTED
     election["aborted_at"] = now_iso

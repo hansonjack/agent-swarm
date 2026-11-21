@@ -1148,32 +1148,81 @@ window.__ModuleLoader__.load({
           + ' / 投票至 ' + fmtTime(round.election && round.election.vote_deadline)
           + quorumText(round.election)))
 
-        // 参选人列表（可点展开方案全文）
+        // 参选者名单：应到 ∪ 到场 ∪ 已提交，一个不漏。
+        // 以前只列「交了 platform 的人」→ 单参选轮次看着像没人参选，用户没法判断
+        // 是没人来还是没人交。现在每个人一行，交了方案的可点开全文。
         const platforms = round.platforms || []
-        if (!platforms.length) {
+        const platformByClient = {}
+        for (const pf of platforms) {
+          const who = pf.author_client || pf.platform_id
+          if (who) platformByClient[who] = pf
+        }
+        const participants = round.participants && round.participants.length
+          ? round.participants
+          : // host 没给新字段时退回旧的「只列 platform」，保证老版本照常能看
+            platforms.map((pf) => ({
+              client: pf.author_client || pf.platform_id || '?', expected: false,
+              joined: true, joined_at: null, agents: [pf.author_agent].filter(Boolean),
+              submitted: true, platform_id: pf.platform_id || null, winner: false,
+            }))
+
+        const submittedCount = participants.filter((item) => item.submitted).length
+        const joinedCount = participants.filter((item) => item.joined).length
+        const expectedCount = participants.filter((item) => item.expected).length
+
+        if (!participants.length) {
           kids.push(h('div', { style: { fontSize: 12, opacity: 0.6, padding: '4px 0' } },
-            '本轮无人提交参选方案（单候选 / 到点没人交 platform）'))
+            '本轮无人到场（没有客户端在竞选窗口内入群）'))
         } else {
+          kids.push(h('div', { style: { fontSize: 12, opacity: 0.6 } },
+            '参选者 ' + submittedCount + ' · 到场 ' + joinedCount
+            + (expectedCount ? ' · 应到 ' + expectedCount : '')
+            + '（点参选者查看方案全文）'))
+
           const cards = []
-          for (const pf of platforms) {
-            const openId = 'platform:' + round.round + ':' + (pf.platform_id || pf.author_client)
-            const open = expanded === openId
-            const gr = pf.goal_refinement || {}
-            const card = h('div', { key: openId, style: { border: '1px solid var(--dsw-alias-border-l1, #eee)', borderRadius: 8 } },
-              h('div', {
-                style: { display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px', cursor: 'pointer' },
-                title: '点击查看该客户端智能体撰写的竞选方案全文',
-                onClick: () => setExpanded((current) => (current === openId ? '' : openId)),
-              },
-                h('span', { style: { fontSize: 11, opacity: 0.6 } }, open ? '▾' : '▸'),
-                h('strong', { style: { fontSize: 13 } }, pf.author_client || pf.platform_id || '?'),
-                h('span', { style: { fontSize: 11, opacity: 0.6 } }, pf.author_agent || ''),
-                h('span', { style: { marginLeft: 'auto', fontSize: 11, opacity: 0.6 } },
-                  '任务草案 ' + ((pf.tasks || []).length || pf.tasks_count || 0)
-                  + ' · 目标 ' + (gr.outcomes || []).length
-                  + ' · 方案 ' + String(pf.rationale || '').length + ' 字')),
-              open ? h(PlatformDetail, { platform: pf }) : null)
-            cards.push(card)
+          for (const item of participants) {
+            const who = item.client || '?'
+            const pf = platformByClient[who] || null
+            const openId = 'platform:' + round.round + ':' + (item.platform_id || who)
+            const open = Boolean(pf) && expanded === openId
+            const gr = (pf && pf.goal_refinement) || {}
+            // 状态标签：已提交方案 / 到场但没交 / 压根没到场
+            const stateTag = item.submitted
+              ? h('span', { style: styles.tag(stateColor('ok')) }, '已提交方案')
+              : item.joined
+                ? h('span', { style: styles.tag(stateColor('warn')) }, '到场未提交')
+                : h('span', { style: styles.tag(stateColor('bad')) }, '未到场')
+            const winnerTag = item.winner
+              ? h('span', { style: styles.tag(stateColor('ok')) }, '当选 planner')
+              : null
+            const rightText = pf
+              ? '任务草案 ' + ((pf.tasks || []).length || pf.tasks_count || 0)
+                + ' · 目标 ' + (gr.outcomes || []).length
+                + ' · 方案 ' + String(pf.rationale || '').length + ' 字'
+              : item.joined
+                ? '入群 ' + fmtTime(item.joined_at)
+                : '未在竞选窗口内入群'
+            cards.push(h('div', {
+              key: openId,
+              style: { border: '1px solid var(--dsw-alias-border-l1, #eee)', borderRadius: 8,
+                opacity: pf ? 1 : 0.75 },
+            },
+            h('div', {
+              style: { display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px',
+                cursor: pf ? 'pointer' : 'default' },
+              title: pf ? '点击查看该客户端智能体撰写的竞选方案全文' : '这个客户端没有提交参选方案',
+              onClick: pf ? () => setExpanded((current) => (current === openId ? '' : openId)) : undefined,
+            },
+              h('span', { style: { fontSize: 11, opacity: 0.6, width: 10, flex: '0 0 auto' } },
+                pf ? (open ? '▾' : '▸') : '·'),
+              h('strong', { style: { fontSize: 13 } }, who),
+              (item.agents || []).length
+                ? h('span', { style: { fontSize: 11, opacity: 0.6 } }, (item.agents || []).join(','))
+                : null,
+              stateTag,
+              winnerTag,
+              h('span', { style: { marginLeft: 'auto', fontSize: 11, opacity: 0.6 } }, rightText)),
+            open ? h(PlatformDetail, { platform: pf }) : null))
           }
           kids.push(h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } }, cards))
         }

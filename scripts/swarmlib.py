@@ -270,7 +270,7 @@ RISK_LEVELS = ["low", "medium", "high"]
 CLAIM_STATUSES = ["active", "released", "expired", "taken_over", "completed"]
 CLIENTS = [
     "dsh", "zcode", "workbuddy", "qwen", "claude-code", "codex", "doubao",
-    "claude_code", "pi", "opencode", "zhipu_autoclaw", "qianwen_office", "other",
+    "claude_code", "pi", "opencode", "agy", "zhipu_autoclaw", "qianwen_office", "other",
 ]
 APPROVAL_STATUSES = ["asked", "approved", "rejected", "cancelled", "expired"]
 APPROVAL_DECISIONS = ["approve", "reject"]

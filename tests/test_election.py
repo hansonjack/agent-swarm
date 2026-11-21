@@ -251,6 +251,13 @@ class ElectionTests(helpers.SwarmTestCase):
         self.assertIn("election.skipped", types)
         self.assertNotIn("election.acclaimed", types)
 
+        # 重选举轮必须继承应到名单/法定人数，不能退回「先到先封盘」
+        self.tick(400)
+        self.assertEqual(self.phase(), "campaign")
+        doc2 = election.read_election(pdir, 2)
+        self.assertEqual(doc2.get("quorum"), 3)
+        self.assertEqual(sorted(doc2.get("expected_clients") or []), ["dsh", "pi", "zcode"])
+
     def test_quorum_timeout_stops_project(self):
         """等满上限（15 分钟）仍不足 >2/3：终止项目并报错，绝不降级封盘。"""
         goal = "quorum timeout"
