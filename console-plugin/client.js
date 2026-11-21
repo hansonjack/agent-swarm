@@ -672,12 +672,70 @@ window.__ModuleLoader__.load({
         )
       }))
       const table = h('table', { style: styles.table }, head, body)
+
+      // 评分权重：metrics 决胜/平票决胜时按这些权重算总分。
+      // 存进 defaults.election.score_weights，同时写技能侧 swarm.config.json；
+      // 新项目创建时随 policy 冻结，老项目保持自己的历史权重。
+      const weights = (draft.defaults && draft.defaults.election
+        && draft.defaults.election.score_weights) || {}
+      const weightItems = [
+        ['outcomes', '目标 outcomes', '有目标结果描述就给满分'],
+        ['acceptance', '验收标准', '有可验证的验收条件就给满分'],
+        ['task_count', '任务草案数量', '任务越多分越高（按权重等比）'],
+        ['atomic', '任务原子性', '单任务输出≤4、验收≤6、目标≤400 字算原子'],
+        ['deps', '无阻塞依赖', '任务间无依赖给满，有依赖给 2/3'],
+        ['risks', '风险与对策', '每条风险都有 mitigation 给满'],
+        ['rationale', '参选理由', '有 rationale 给满'],
+      ]
+      const weightTotal = weightItems.reduce((sum, [key]) => sum + (Number(weights[key]) || 0), 0)
+      function patchWeight(key, value) {
+        setDraft((current) => ({
+          ...current,
+          defaults: {
+            ...(current.defaults || {}),
+            election: {
+              ...((current.defaults && current.defaults.election) || {}),
+              score_weights: {
+                ...((current.defaults && current.defaults.election
+                  && current.defaults.election.score_weights) || {}),
+                [key]: Number(value),
+              },
+            },
+          },
+        }))
+      }
+      const weightCard = h('div', { style: styles.card },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+          h('div', { style: { fontWeight: 600 } }, '评分权重（metrics 决胜 / 平票决胜）'),
+          h('div', { style: { fontSize: 12, opacity: 0.6 } },
+            '票数相同（或没人投票）时按总分高者当选。权重即该项满分，0-50；'
+            + '保存后写入技能侧 swarm.config.json，新项目创建时冻结进 policy。'
+            + '当前满分合计 ' + weightTotal + '（超过 100 的部分不计入总分）。')),
+        h('div', {
+          style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 8 },
+        }, weightItems.map(([key, label, hint]) =>
+          h('label', {
+            key,
+            title: hint,
+            style: { display: 'flex', flexDirection: 'column', gap: 2, fontSize: 12 },
+          },
+          h('span', null, label),
+          h('input', {
+            type: 'number', min: 0, max: 50, step: 1,
+            value: weights[key] === undefined ? '' : weights[key],
+            style: { ...styles.input, width: 90 },
+            onChange: (event) => patchWeight(key, event.target.value),
+          })))),
+        h('div', { style: { fontSize: 11, opacity: 0.55 } },
+          '提示：权重改动只影响之后创建的项目；已封盘的轮次显示当时冻结的权重（面板标注「封盘时冻结」）。'))
+
       const actions = h('div', { style: styles.row },
         h('button', { style: styles.button, onClick: save }, '保存'),
         h('span', { style: { opacity: 0.7 } }, message))
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
-        h('div', { style: styles.card }, header, table, actions))
+        h('div', { style: styles.card }, header, table, actions),
+        weightCard)
     }
 
     /* 任务详情：只读展示 分派（created_by）→ 处理（交付/认领）→ 验证（verified_by）。

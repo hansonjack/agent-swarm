@@ -399,6 +399,29 @@ class ElectionTests(helpers.SwarmTestCase):
         self.tick(400)
         self.assertEqual(self.phase(), "integrating")
 
+    def test_score_weights_come_from_policy(self):
+        """评分权重可由配置（defaults.election.score_weights）调整，并进入封盘评分。"""
+        pol = election.policy({"defaults": {"election": {"score_weights": {
+            "outcomes": 40, "acceptance": 0, "task_count": 0,
+            "atomic": 0, "deps": 0, "risks": 0, "rationale": 0,
+        }}}})
+        self.assertEqual(pol["score_weights"]["outcomes"], 40)
+        self.assertEqual(pol["score_weights"]["acceptance"], 0)
+        doc = {"goal_refinement": {"outcomes": ["a"], "acceptance_criteria": ["b"]},
+               "tasks": [{"title": "t", "outputs": ["x"]}], "rationale": "r"}
+        custom = election.score_breakdown(doc, pol["score_weights"])
+        self.assertEqual(custom["parts"][0]["max"], 40)     # outcomes 权重
+        self.assertEqual(custom["total"], 40)               # 只有 outcomes 得分
+        self.assertEqual(custom["weights"]["outcomes"], 40)
+        # 越界/非法值：clamp 到 0..50；全 0 回退默认
+        clamped = election.normalize_score_weights({"outcomes": 999, "acceptance": -5})
+        self.assertEqual(clamped["outcomes"], 50)
+        self.assertEqual(clamped["acceptance"], 0)
+        # 全部为 0 时回退默认（否则总分恒为 0，metrics 退化成永远按 client 名排序）
+        zeros = {key: 0 for key in election.SCORE_WEIGHT_KEYS}
+        self.assertEqual(election.normalize_score_weights(zeros),
+                         election.DEFAULT_SCORE_WEIGHTS)
+
     def test_metrics_seal_records_score_breakdown(self):
         """metrics 决胜时必须把评分明细冻结进 result.json（面板要能解释凭什么是它）。"""
         goal = "metrics detail"

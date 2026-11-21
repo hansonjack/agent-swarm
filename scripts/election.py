@@ -33,6 +33,18 @@ PHASE_ABORTED = "aborted"
 PHASES = (PHASE_NONE, PHASE_CAMPAIGN, PHASE_VOTE, PHASE_SEALED,
           PHASE_INTEGRATING, PHASE_EXECUTION, PHASE_OFF, PHASE_ABORTED)
 
+# 平台评分的分项权重（可在控制台配置页调整）。分值即该项满分，总分上限 100。
+DEFAULT_SCORE_WEIGHTS = {
+    "outcomes": 20.0,     # 有目标 outcomes 就给满
+    "acceptance": 10.0,   # 有验收标准就给满
+    "task_count": 10.0,   # 任务数量：每个 1.5 分，上限 10
+    "atomic": 20.0,       # 原子任务占比 × 20
+    "deps": 15.0,         # 任务间无阻塞依赖给满，有依赖只给 2/3
+    "risks": 10.0,        # 每个风险都有 mitigation 给满
+    "rationale": 10.0,    # 有参选理由给满
+}
+SCORE_WEIGHT_KEYS = tuple(DEFAULT_SCORE_WEIGHTS)
+
 DEFAULT_POLICY = {
     "mode": "auto",
     "campaign_window_seconds": 120,
@@ -53,6 +65,8 @@ DEFAULT_POLICY = {
     # 投票期若还有参选者没投，就在 vote_max_seconds 内每 vote_poll_seconds 顺延一次。
     "vote_max_seconds": 300,
     "vote_poll_seconds": 30,
+    # metrics 决胜的评分权重（配置页可调；封盘时随 result.scores 冻结）。
+    "score_weights": dict(DEFAULT_SCORE_WEIGHTS),
 }
 
 PLATFORM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -67,6 +81,25 @@ CLIENT_ALIASES = {"claude_code": "claude-code"}
 # ---------------------------------------------------------------------------
 # 配置 / 项目字段
 # ---------------------------------------------------------------------------
+
+
+def normalize_score_weights(raw) -> dict:
+    """Validate 0-50 per item; unknown keys dropped; all-zero falls back to defaults."""
+    out = dict(DEFAULT_SCORE_WEIGHTS)
+    if isinstance(raw, dict):
+        for key in SCORE_WEIGHT_KEYS:
+            if key not in raw:
+                continue
+            try:
+                value = float(raw[key])
+            except (TypeError, ValueError):
+                continue
+            if value != value:  # NaN
+                continue
+            out[key] = max(0.0, min(50.0, round(value, 3)))
+    if sum(out.values()) <= 0:
+        out = dict(DEFAULT_SCORE_WEIGHTS)
+    return out
 
 
 def policy(config: dict | None) -> dict:
@@ -126,6 +159,7 @@ def policy(config: dict | None) -> dict:
         out["vote_poll_seconds"] = max(5, min(300, int(out["vote_poll_seconds"])))
     except (TypeError, ValueError):
         out["vote_poll_seconds"] = DEFAULT_POLICY["vote_poll_seconds"]
+    out["score_weights"] = normalize_score_weights(out.get("score_weights"))
     out["mode"] = str(out.get("mode") or "auto").lower()
     if out["mode"] not in ("auto", "on", "off"):
         out["mode"] = "auto"
@@ -133,12 +167,18 @@ def policy(config: dict | None) -> dict:
 
 
 def policy_for_project(config: dict | None, project: dict | None = None) -> dict:
-    """Project policy.election if frozen, else config defaults."""
+    """Project policy.election if frozen, else config defaults.
+
+    评分权重例外：老项目（policy 里没有 score_weights 字段）保留默认权重，
+    不让「之后在配置页改权重」回溯改变历史项目的判定依据。
+    """
     if isinstance(project, dict):
         frozen = (project.get("policy") or {}).get("election")
         if isinstance(frozen, dict) and frozen:
             merged = policy(config)
             merged.update({k: v for k, v in frozen.items() if k in DEFAULT_POLICY})
+            if "score_weights" not in frozen:
+                merged["score_weights"] = dict(DEFAULT_SCORE_WEIGHTS)
             return policy({"defaults": {"election": merged}})
     return policy(config)
 
@@ -575,22 +615,24 @@ def submit_platform(pdir, project: dict, agent: str, client: str, session_id: st
 
 
 SCORE_LABELS = [
-    ("outcomes", "目标 outcomes", 20.0),
-    ("acceptance", "验收标准", 10.0),
-    ("task_count", "任务草案数量", 10.0),
-    ("atomic", "任务原子性", 20.0),
-    ("deps", "无阻塞依赖", 15.0),
-    ("risks", "风险与对策", 10.0),
-    ("rationale", "参选理由", 10.0),
+    ("outcomes", "目标 outcomes"),
+    ("acceptance", "验收标准"),
+    ("task_count", "任务草案数量"),
+    ("atomic", "任务原子性"),
+    ("deps", "无阻塞依赖"),
+    ("risks", "风险与对策"),
+    ("rationale", "参选理由"),
 ]
 
 
-def score_breakdown(doc: dict) -> dict:
+def score_breakdown(doc: dict, weights: dict | None = None) -> dict:
     """平台评分的分项明细（确定性、可复算）。
 
     面板「评分明细」直接用它，_score_platform 的总分也由它求和 —— 只有一份算法，
-    不会出现「面板 87.5 但实际按 82 决胜」的分歧。
+    不会出现「面板 87.5 但实际按 82 决胜」的分歧。weights 来自 project policy，
+    控制台配置页可调（默认见 DEFAULT_SCORE_WEIGHTS）。
     """
+    weight = normalize_score_weights(weights)
     goal = doc.get("goal_refinement") if isinstance(doc.get("goal_refinement"), dict) else {}
     outcomes = [x for x in (goal.get("outcomes") or []) if str(x).strip()]
     acceptance = [x for x in (goal.get("acceptance_criteria") or []) if str(x).strip()]
@@ -606,29 +648,34 @@ def score_breakdown(doc: dict) -> dict:
     risks = [r for r in (goal.get("risks") or [])
              if isinstance(r, dict) and r.get("mitigation")]
     parts = {
-        "outcomes": 20.0 if outcomes else 0.0,
-        "acceptance": 10.0 if acceptance else 0.0,
-        "task_count": min(10.0, len(tasks) * 1.5),
-        "atomic": 20.0 * (atomic / len(tasks) if tasks else 0.0),
-        "deps": 15.0 if tasks and not deps else (10.0 if tasks else 0.0),
-        "risks": 10.0 if risks else 0.0,
-        "rationale": 10.0 if doc.get("rationale") else 0.0,
+        "outcomes": weight["outcomes"] if outcomes else 0.0,
+        "acceptance": weight["acceptance"] if acceptance else 0.0,
+        # 任务数量：按权重等比缩放（默认权重 10 时每任务 1.5 分）
+        "task_count": min(weight["task_count"],
+                          len(tasks) * (weight["task_count"] / 10.0) * 1.5),
+        "atomic": weight["atomic"] * (atomic / len(tasks) if tasks else 0.0),
+        # 无依赖给满，有依赖给 2/3（与默认 15/10 的 2/3 比例一致）
+        "deps": weight["deps"] if tasks and not deps else (
+            round(weight["deps"] * 2.0 / 3.0, 3) if tasks else 0.0),
+        "risks": weight["risks"] if risks else 0.0,
+        "rationale": weight["rationale"] if doc.get("rationale") else 0.0,
     }
     total = round(min(100.0, sum(parts.values())), 3)
     return {
         "total": total,
-        "parts": [{"key": key, "label": label, "max": limit,
+        "parts": [{"key": key, "label": label, "max": weight[key],
                    "points": round(parts[key], 3)}
-                  for key, label, limit in SCORE_LABELS],
+                  for key, label in SCORE_LABELS],
         "facts": {"tasks": len(tasks), "atomic_tasks": atomic,
                   "dependencies": len(deps), "outcomes": len(outcomes),
                   "acceptance": len(acceptance), "risks": len(risks)},
+        "weights": dict(weight),
     }
 
 
-def _score_platform(doc: dict) -> float:
-    """确定性 0-100 平台评分（平票时用于决胜）。"""
-    return score_breakdown(doc)["total"]
+def _score_platform(doc: dict, weights: dict | None = None) -> float:
+    """确定性评分（平票/metrics 决胜用）；weights 来自 project policy。"""
+    return score_breakdown(doc, weights)["total"]
 
 
 def _platform_newer(left: dict, right: dict) -> bool:
@@ -750,7 +797,8 @@ def cast_ballot(pdir, project: dict, agent: str, client: str, session_id: str,
         return ballot
 
 
-def _select_winner(pdir, round_no: int, project: dict, election: dict):
+def _select_winner(pdir, round_no: int, project: dict, election: dict,
+                   weights: dict | None = None):
     candidates = _candidate_map(pdir, round_no, project)
     ballots = _valid_ballots(pdir, round_no, candidates, election)
     tally = {cid: 0 for cid in candidates}
@@ -767,12 +815,12 @@ def _select_winner(pdir, round_no: int, project: dict, election: dict):
     if best_votes == 0:
         scored = sorted(
             candidates.items(),
-            key=lambda item: (-_score_platform(item[1]), item[0]))
+            key=lambda item: (-_score_platform(item[1], weights), item[0]))
         return candidates[scored[0][0]], tally, ballots, "metrics"
     top = [cid for cid, count in tally.items() if count == best_votes]
     if len(top) == 1:
         return candidates[top[0]], tally, ballots, "plurality"
-    top.sort(key=lambda cid: (-_score_platform(candidates[cid]), cid))
+    top.sort(key=lambda cid: (-_score_platform(candidates[cid], weights), cid))
     return candidates[top[0]], tally, ballots, "metrics"
 
 
@@ -965,17 +1013,21 @@ def _seal_locked(pdir, project: dict, agent: str, client: str, session_id: str,
                  config: dict, now=None) -> dict:
     election = read_election(pdir)
     round_no = int(election.get("round") or 1)
-    winner_platform, tally, ballots, method = _select_winner(pdir, round_no, project, election)
+    # 评分权重来自 project policy（控制台配置页可调，创建项目时冻结）
+    weights = policy_for_project(config, project).get("score_weights")
+    winner_platform, tally, ballots, method = _select_winner(
+        pdir, round_no, project, election, weights)
     platforms = read_platforms(pdir, round_no)
     # 评分明细随结果冻结：metrics 决胜/平票决胜时，面板要能解释「凭什么是它」，
     # 而不是只显示 method=metrics。与 _score_platform 同一份实现，可复算。
     score_detail = {}
     for doc in platforms:
         cid = canonical_client(doc.get("author_client"))
-        detail = score_breakdown(doc)
+        detail = score_breakdown(doc, weights)
         score_detail[cid] = {"total": detail["total"],
                              "parts": detail["parts"],
-                             "facts": detail["facts"]}
+                             "facts": detail["facts"],
+                             "weights": detail["weights"]}
     pdigest = _hash_docs(platforms)
     bdigest = _hash_docs(ballots)
     now_iso = lib.ts_str(now)

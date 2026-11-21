@@ -136,8 +136,8 @@
         },
         "election": {
           "type": "object",
-          "additionalProperties": false,
-          "description": "v1.12 pre-planning election / campaign policy.",
+          "additionalProperties": true,
+          "description": "v1.12 pre-planning election / campaign policy. Unknown keys are ignored by policy() so a newer console adding election knobs cannot invalidate an older skill copy.",
           "properties": {
             "mode": {
               "type": "string",
@@ -171,6 +171,103 @@
               "minimum": 30,
               "maximum": 3600,
               "description": "Recency window for planner/closure liveness."
+            },
+            "quorum_numerator": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9,
+              "description": "Quorum fraction numerator; must be strictly greater than numerator/denominator of expected participants."
+            },
+            "quorum_denominator": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 10,
+              "description": "Quorum fraction denominator (default 3 = two thirds)."
+            },
+            "campaign_max_seconds": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 7200,
+              "description": "Hard cap for holding campaign open while quorum is unmet; abort the project afterwards."
+            },
+            "quorum_poll_seconds": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 300,
+              "description": "Poll interval while waiting for quorum."
+            },
+            "roster_ttl_seconds": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 21600,
+              "description": "How long a dispatch roster (expected clients) stays authoritative."
+            },
+            "planner_grace_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 900,
+              "description": "After sealing, wait this long for the planner to come back before re-electing."
+            },
+            "vote_max_seconds": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 1800,
+              "description": "Hard cap for extending the vote window while candidates have not voted."
+            },
+            "vote_poll_seconds": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 300,
+              "description": "Vote window extension step while waiting for missing ballots."
+            },
+            "score_weights": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Platform score weights used when votes tie (metrics). Console config page edits these; they are frozen into each new project's policy.",
+              "properties": {
+                "outcomes": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 50,
+                  "description": "Has goal outcomes (full points)."
+                },
+                "acceptance": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 50,
+                  "description": "Has acceptance criteria (full points)."
+                },
+                "task_count": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 50,
+                  "description": "Task count ladder (1.5/10 of weight per task)."
+                },
+                "atomic": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 50,
+                  "description": "Atomic-task ratio times weight."
+                },
+                "deps": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 50,
+                  "description": "No blocking dependencies (full), some (2/3)."
+                },
+                "risks": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 50,
+                  "description": "Every risk has a mitigation (full points)."
+                },
+                "rationale": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 50,
+                  "description": "Has a platform rationale (full points)."
+                }
+              }
             }
           }
         }

@@ -3,8 +3,33 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-// v2：修「存下来的旧默认值永远盖住新默认」——见 SUPERSEDED_LAUNCH_ARGS。
-export const CONFIG_VERSION = 2
+// v3：新增 defaults.election.score_weights（metrics 决胜的评分权重，配置页可调）。
+export const CONFIG_VERSION = 3
+
+// 评分分项默认权重 —— 与 scripts/election.py 的 DEFAULT_SCORE_WEIGHTS 保持一致。
+export const DEFAULT_SCORE_WEIGHTS = {
+  outcomes: 20, acceptance: 10, task_count: 10, atomic: 20,
+  deps: 15, risks: 10, rationale: 10,
+}
+export const SCORE_WEIGHT_ITEMS = [
+  ['outcomes', '目标 outcomes'], ['acceptance', '验收标准'],
+  ['task_count', '任务草案数量'], ['atomic', '任务原子性'],
+  ['deps', '无阻塞依赖'], ['risks', '风险与对策'], ['rationale', '参选理由'],
+]
+
+/** 0-50 per item；未知键丢弃；全 0 回退默认（与 skill 侧 normalize_score_weights 同规则）。 */
+export function normalizeScoreWeights(raw) {
+  const out = { ...DEFAULT_SCORE_WEIGHTS }
+  if (raw && typeof raw === 'object') {
+    for (const [key] of SCORE_WEIGHT_ITEMS) {
+      const value = Number(raw[key])
+      if (raw[key] === undefined || raw[key] === null || raw[key] === '' || !Number.isFinite(value)) continue
+      out[key] = Math.max(0, Math.min(50, Math.round(value * 1000) / 1000))
+    }
+  }
+  const total = Object.values(out).reduce((a, b) => a + b, 0)
+  return total > 0 ? out : { ...DEFAULT_SCORE_WEIGHTS }
+}
 
 /** The ten clients the console knows about; `enabled` means "auto dispatch". */
 export function defaultClients() {
@@ -235,11 +260,32 @@ export function normalizeConfig(raw) {
       ...(raw && raw.console ? raw.console : {}),
     },
     clients,
+    // metrics 决胜的评分权重：面板配置页可调；保存时同时写进技能侧 swarm.config.json，
+    // 新项目创建时随 policy 冻结（老项目保持自己的权重，不回溯改历史判断）。
+    defaults: {
+      election: {
+        score_weights: normalizeScoreWeights(
+          raw && raw.defaults && raw.defaults.election
+            ? raw.defaults.election.score_weights : null),
+      },
+    },
   }
 }
 
 export function validateConfig(config) {
   const errors = []
+  const weights = (config && config.defaults && config.defaults.election)
+    ? config.defaults.election.score_weights : null
+  if (weights) {
+    for (const [key, label] of SCORE_WEIGHT_ITEMS) {
+      const value = weights[key]
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 50) {
+        errors.push('score_weights.' + key + ' (' + label + ') must be 0..50')
+      }
+    }
+    const total = Object.values(weights).reduce((a, b) => a + b, 0)
+    if (total <= 0) errors.push('score_weights: at least one weight must be > 0')
+  }
   if (!config || typeof config !== 'object') errors.push('config must be an object')
   const clients = (config && config.clients) || {}
   for (const [id, client] of Object.entries(clients)) {
@@ -289,8 +335,26 @@ export async function loadConfig(pluginDir) {
   }
 }
 
-export async function saveConfig(pluginDir, raw) {
-  const config = normalizeConfig(raw)
+/**
+ * 把评分权重写进技能侧 `<swarmHome>/swarm.config.json` 的 defaults.election。
+ * 技能创建新项目时从这里读 policy 并冻结权重；老项目不受影响。
+ */
+async function writeSwarmScoreWeights(weights) {
+  const home = process.env.AGENT_SWARM_HOME || path.join(os.homedir(), '.agent-swarm')
+  const file = path.join(home, 'swarm.config.json')
+  let doc = {}
+  try {
+    const parsed = JSON.parse(await fs.readFile(file, 'utf8'))
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) doc = parsed
+  } catch { /* 不存在/损坏时就新建 */ }
+  if (!doc.defaults || typeof doc.defaults !== 'object') doc.defaults = {}
+  if (!doc.defaults.election || typeof doc.defaults.election !== 'object') doc.defaults.election = {}
+  doc.defaults.election.score_weights = weights
+  await fs.mkdir(home, { recursive: true }).catch(() => {})
+  await fs.writeFile(file, JSON.stringify(doc, null, 2) + '\n', 'utf8')
+}
+
+export async function saveConfig(pluginDir, raw) {  const config = normalizeConfig(raw)
   const errors = validateConfig(config)
   if (errors.length) {
     const err = new Error(`invalid config: ${errors.join('; ')}`)
@@ -298,7 +362,12 @@ export async function saveConfig(pluginDir, raw) {
     err.details = { errors }
     throw err
   }
-  return writeConfig(pluginDir, config)
+  const written = await writeConfig(pluginDir, config)
+  // 同步到技能侧配置（失败不阻断保存：面板已存，下次保存会重试）
+  try {
+    await writeSwarmScoreWeights(config.defaults.election.score_weights)
+  } catch { /* 技能 home 不可写时保存配置仍然成功 */ }
+  return written
 }
 
 export function enabledClients(config) {

@@ -1,6 +1,7 @@
 // 控制台新增：竞选溯源。汇总每个项目每轮选举的
 // 状态/参选文档（含任务数与理由）/选票/计票/当选方式/digest/事件轨迹，
 // 供「列表」页新 tab 展示；数据全部来自技能侧已落盘文件，只读。
+import { DEFAULT_SCORE_WEIGHTS } from './config.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -34,20 +35,29 @@ function readAgents(pdir) {
 }
 
 const SCORE_LABELS = [
-  ['outcomes', '目标 outcomes', 20],
-  ['acceptance', '验收标准', 10],
-  ['task_count', '任务草案数量', 10],
-  ['atomic', '任务原子性', 20],
-  ['deps', '无阻塞依赖', 15],
-  ['risks', '风险与对策', 10],
-  ['rationale', '参选理由', 10],
+  ['outcomes', '目标 outcomes'],
+  ['acceptance', '验收标准'],
+  ['task_count', '任务草案数量'],
+  ['atomic', '任务原子性'],
+  ['deps', '无阻塞依赖'],
+  ['risks', '风险与对策'],
+  ['rationale', '参选理由'],
 ]
 
 /**
  * 平台评分明细分项 —— 与 scripts/election.py 的 score_breakdown 同一套规则。
- * 面板要解释「metrics 决胜凭什么是它」；老轮次 result.json 没冻结分数时用这里实时复算。
+ * weights 来自配置页（defaults.election.score_weights），与 skill 冻结时用的权重一致；
+ * 老轮次 result.json 没冻结分数时用这里实时复算。
  */
-function scoreBreakdown(doc) {
+export function scoreBreakdown(doc, weights = DEFAULT_SCORE_WEIGHTS) {
+  const weight = {}
+  for (const [key] of SCORE_LABELS) {
+    const value = Number(weights && weights[key])
+    weight[key] = Number.isFinite(value) ? Math.max(0, Math.min(50, value)) : DEFAULT_SCORE_WEIGHTS[key]
+  }
+  if (Object.values(weight).reduce((a, b) => a + b, 0) <= 0) {
+    for (const [key] of SCORE_LABELS) weight[key] = DEFAULT_SCORE_WEIGHTS[key]
+  }
   const goal = (doc && doc.goal_refinement && typeof doc.goal_refinement === 'object') ? doc.goal_refinement : {}
   const outcomes = (goal.outcomes || []).filter((x) => String(x || '').trim())
   const acceptance = (goal.acceptance_criteria || []).filter((x) => String(x || '').trim())
@@ -62,24 +72,27 @@ function scoreBreakdown(doc) {
   const deps = tasks.reduce((sum, task) => sum + ((task.dependencies || []).length), 0)
   const risks = (goal.risks || []).filter((r) => r && typeof r === 'object' && r.mitigation)
   const parts = {
-    outcomes: outcomes.length ? 20 : 0,
-    acceptance: acceptance.length ? 10 : 0,
-    task_count: Math.min(10, tasks.length * 1.5),
-    atomic: tasks.length ? 20 * (atomic / tasks.length) : 0,
-    deps: tasks.length ? (deps ? 10 : 15) : 0,
-    risks: risks.length ? 10 : 0,
-    rationale: doc.rationale ? 10 : 0,
+    outcomes: outcomes.length ? weight.outcomes : 0,
+    acceptance: acceptance.length ? weight.acceptance : 0,
+    // 任务数量按权重等比缩放（默认权重 10 时每任务 1.5 分）
+    task_count: Math.min(weight.task_count, tasks.length * (weight.task_count / 10) * 1.5),
+    atomic: tasks.length ? weight.atomic * (atomic / tasks.length) : 0,
+    // 无依赖给满，有依赖给 2/3（与默认 15/10 的比例一致）
+    deps: tasks.length ? (deps ? Math.round(weight.deps * 2 / 3 * 1000) / 1000 : weight.deps) : 0,
+    risks: risks.length ? weight.risks : 0,
+    rationale: doc.rationale ? weight.rationale : 0,
   }
   const total = Math.round(Math.min(100, Object.values(parts).reduce((a, b) => a + b, 0)) * 1000) / 1000
   return {
     total,
-    parts: SCORE_LABELS.map(([key, label, max]) => ({
-      key, label, max, points: Math.round(parts[key] * 1000) / 1000,
+    parts: SCORE_LABELS.map(([key, label]) => ({
+      key, label, max: weight[key], points: Math.round(parts[key] * 1000) / 1000,
     })),
     facts: {
       tasks: tasks.length, atomic_tasks: atomic, dependencies: deps,
       outcomes: outcomes.length, acceptance: acceptance.length, risks: risks.length,
     },
+    weights: { ...weight },
   }
 }
 
@@ -180,7 +193,8 @@ function swarmHome() {
   return process.env.AGENT_SWARM_HOME || path.join(os.homedir(), '.agent-swarm')
 }
 
-export async function readElections(projectId) {
+export async function readElections(projectId, options = {}) {
+  const weights = (options && options.weights) || DEFAULT_SCORE_WEIGHTS
   const home = path.join(swarmHome(), 'projects')
   const base = path.join(home, projectId, 'board', 'election')
   const projectDir = path.join(home, projectId)
@@ -215,7 +229,7 @@ export async function readElections(projectId) {
           // 面板「方案 N 字」用这个：正文实际字数（含目标/验收/任务草案），不是 rationale 长度。
           content_chars: platformContentChars(doc),
           // 评分明细：面板「metrics 决胜」时展示（与 skill 的 score_breakdown 同规则）
-          score_detail: scoreBreakdown(doc),
+          score_detail: scoreBreakdown(doc, weights),
           assumptions: Array.isArray(doc.assumptions) ? doc.assumptions : [],
           non_goals: Array.isArray(doc.non_goals) ? doc.non_goals : [],
           capabilities: Array.isArray(doc.capabilities) ? doc.capabilities : [],

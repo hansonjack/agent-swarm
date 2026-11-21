@@ -165,7 +165,11 @@ export function createApi({ ctx, home }) {
     'GET /elections': async (url) => {
       const project = url.searchParams.get('project')
       if (!project) throw Object.assign(new Error('project is required'), { code: 'USAGE' })
-      return { project, rounds: await readElections(project) }
+      // 评分权重（配置页可调）：host 用同一套权重复算老轮次，保证和 skill 决胜一致。
+      const config = await loadConfig(dataDir())
+      const weights = (config && config.defaults && config.defaults.election)
+        ? config.defaults.election.score_weights : null
+      return { project, rounds: await readElections(project, { weights }) }
     },
     'GET /elections/trace': async (url) => {
       const project = url.searchParams.get('project')
