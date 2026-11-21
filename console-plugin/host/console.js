@@ -373,6 +373,83 @@ async function clientCwdFromEvents(projectDir, clientId) {
   return found
 }
 
+/** 把一个项目里「该来还没来」的候选者叫回来（有界，避免刷屏）。 */
+async function nudgeMissingCandidates({ home, dataDir, config, state }) {
+  const projectsDir = path.join(home, 'projects')
+  let names = []
+  try { names = await fs.readdir(projectsDir) } catch { return [] }
+  const nudged = []
+  const now = Date.now()
+  for (const id of names) {
+    const projectDir = path.join(projectsDir, id)
+    let project
+    try { project = JSON.parse(await fs.readFile(path.join(projectDir, 'PROJECT.json'), 'utf8')) } catch { continue }
+    if (!project || project.status !== 'active') continue
+    const electionState = project.election || {}
+    if (electionState.phase !== 'campaign') continue
+    const round = Number(electionState.round || 1)
+    let election
+    try { election = JSON.parse(await fs.readFile(path.join(projectDir, 'board', 'election', String(round), 'election.json'), 'utf8')) } catch { continue }
+    const quorum = Number(election.quorum || 0)
+    if (!quorum) continue
+    const openedAt = Date.parse(election.opened_at || '')
+    const windowMs = Number((election.policy || {}).campaign_window_seconds || 120) * 1000
+    if (!Number.isFinite(openedAt) || now - openedAt < windowMs + NUDGE_AFTER_CAMPAIGN_MS) continue
+    const expected = Array.isArray(election.expected_clients) ? election.expected_clients : []
+    let submitted = []
+    try {
+      submitted = (await fs.readdir(path.join(projectDir, 'board', 'election', String(round), 'platforms')))
+        .filter((f) => f.endsWith('.json')).map((f) => f.replace(/^platform-/, '').replace(/\.json$/, ''))
+    } catch { /* 还没有 platforms 目录 */ }
+    const submittedSet = new Set(submitted.map((name) => String(name).replaceAll('_', '-')))
+    // 只看「入群了但没交方案」的人（没入群的补发也没意义，它压根没起来）
+    let agentDocs = []
+    try { agentDocs = await fs.readdir(path.join(projectDir, 'agents')) } catch { continue }
+    const joinedClients = new Map()
+    for (const file of agentDocs) {
+      try {
+        const agent = JSON.parse(await fs.readFile(path.join(projectDir, 'agents', file), 'utf8'))
+        const client = String(agent.client || '')
+        if (!client) continue
+        const seen = Date.parse(agent.last_seen || '')
+        const prev = joinedClients.get(client) || { live: false, lastSeen: 0 }
+        joinedClients.set(client, {
+          live: prev.live || (Number.isFinite(seen) && now - seen < WAKE_IDLE_MS),
+          lastSeen: Math.max(prev.lastSeen, Number.isFinite(seen) ? seen : 0),
+        })
+      } catch { /* skip */ }
+    }
+    const goal = String(project.name || (project.goal && project.goal.statement) || '').trim()
+    if (!goal) continue
+    for (const clientId of expected) {
+      const key = String(clientId).replaceAll('_', '-')
+      if (submittedSet.has(key)) continue
+      const joined = joinedClients.get(key) || joinedClients.get(String(clientId))
+      if (!joined) continue          // 没入群 → 不是「没交」，是没起来
+      if (joined.live) continue      // 还活着 → 它可能正在写，别打断
+      const client = (config.clients || {})[String(clientId)]
+        || (config.clients || {})[String(clientId).replaceAll('-', '_')]
+      if (!client || client.method !== 'cli' || !(client.launch && client.launch.command)) continue
+      const stateKey = `${id}:${election.round || 1}:candidate:${key}`
+      const record = state[stateKey] || { count: 0, last_at: 0 }
+      if (record.count >= NUDGE_LIMIT) continue
+      if (now - Number(record.last_at || 0) < NUDGE_INTERVAL_MS) continue
+      const cwd = await clientCwdFromEvents(projectDir, joined && agentDocs.length ? key : key)
+      try {
+        await injectViaCli(client, `/agent-swarm ${goal}`, {
+          workdir: cwd || home,
+          traceId: `nudge-${Date.now()}`,
+          clientId: key,
+          onPhase: () => {},
+        })
+        state[stateKey] = { count: record.count + 1, last_at: now, goal, kind: 'candidate' }
+        nudged.push({ project: id, client: key })
+      } catch { /* 下一轮再试 */ }
+    }
+  }
+  return nudged
+}
+
 /** 唤醒状态（每个项目每轮最多唤醒 WAKE_LIMIT 次，避免刷屏）。 */
 async function readWakeState(dataDir) {
   try { return JSON.parse(await fs.readFile(path.join(dataDir, 'wakes.json'), 'utf8')) } catch { return {} }
@@ -392,6 +469,11 @@ const WAKE_LIMIT = 2
 const WAKE_MIN_INTERVAL_MS = 180000   // 两次唤醒之间至少 3 分钟
 const WAKE_AFTER_SEAL_MS = 90000      // 封盘 90s 仍没人整合才唤醒
 const WAKE_IDLE_MS = 120000           // planner 客户端 2 分钟没有活动就算「不在」
+// 候选者补发：竞选窗口过后仍有人「入群但没交方案」时，把这些客户端叫回来交方案。
+// 实测：pi 80s 交了，opencode/claude 入群后十几分钟都不交，最后只能到点终止。
+const NUDGE_AFTER_CAMPAIGN_MS = 60000 // 窗口过期 60s 后开始补发
+const NUDGE_INTERVAL_MS = 240000      // 同一个客户端至少间隔 4 分钟
+const NUDGE_LIMIT = 1                 // 每轮每个客户端只补发一次
 
 /**
  * 封盘后唤醒 planner：一次性 CLI（claude -p / pi -p / agy -p）在交完方案/投完票后
@@ -402,11 +484,10 @@ const WAKE_IDLE_MS = 120000           // planner 客户端 2 分钟没有活动�
  * 完全一致，不塞额外指令），当选客户端入场后看到 wait_status=integrating 且
  * planner==自己，就会按 SKILL 的表格去整合。
  */
-async function wakePlanners({ home, dataDir, config }) {
+async function wakePlanners({ home, config, state }) {
   const projectsDir = path.join(home, 'projects')
   let names = []
   try { names = await fs.readdir(projectsDir) } catch { return [] }
-  const state = await readWakeState(dataDir)
   const woke = []
   const now = Date.now()
   for (const id of names) {
@@ -454,10 +535,8 @@ async function wakePlanners({ home, dataDir, config }) {
       woke.push({ project: id, client: plannerClient, round: electionState.round || 1 })
     } catch { /* 唤醒失败留待下一轮 */ }
   }
-  if (woke.length) await writeWakeState(dataDir, state)
   return woke
 }
-
 /**
  * 宿主侧竞选推进器：一次性 CLI 跑完就退出，而选举的 tick 只在 enter/status 时发生，
  * 没有活着的 agent 时截止时间与 15 分钟上限永远不会触发。这里定期推进 + 唤醒 planner。
@@ -480,12 +559,17 @@ export async function advanceElections({ home, dataDir } = {}) {
       advanced.push(id)
     } catch { /* 单个项目推进失败不影响其它项目 */ }
   }
+  const stateDir = dataDir || resolveHome()
   let woke = []
+  let nudged = []
   try {
-    const config = await loadConfig(dataDir || resolveHome())
-    woke = await wakePlanners({ home: root, dataDir: dataDir || resolveHome(), config })
-  } catch { /* 唤醒失败不影响推进 */ }
-  return { advanced, woke }
+    const config = await loadConfig(stateDir)
+    const state = await readWakeState(stateDir)
+    woke = await wakePlanners({ home: root, config, state })
+    nudged = await nudgeMissingCandidates({ home, config, state })
+    if (woke.length || nudged.length) await writeWakeState(stateDir, state)
+  } catch { /* 唤醒/补发失败不影响推进 */ }
+  return { advanced, woke, nudged }
 }
 
 export async function dispatch({ goal, workdir, targets, dryRun = false, initiator = 'dsh', trace: presetTrace = null }) {
@@ -520,10 +604,13 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
     if (!client.enabled) { states[clientId] = { state: 'SKIPPED', reason: 'DISABLED' }; mark(clientId, { state: 'skipped', detail: '未启用' }); continue }
     if (dryRun) { states[clientId] = { state: 'DRY_RUN', prompt }; mark(clientId, { state: 'skipped', detail: '预览' }); continue }
     // CLI 闸门：先证明能真跑（--version 退出 0），未通过/过期则拒绝分发。
+    // 例外：TIMEOUT 不等于坏（实测 pi 冷启动 64~180s 波动，模型端慢时会被判超时）。
+    // 这种情况下软放行并在证据里标注，否则一次分发会因为「慢」而少一个客户端。
     if (client.method === 'cli') {
       mark(clientId, { state: 'cli-check', detail: '检查 CLI 能否运行' })
       const verified = await ensureCliVerified(client)
-      if (!verified.ok) {
+      const softPass = !verified.ok && verified.reason === 'TIMEOUT'
+      if (!verified.ok && !softPass) {
         mark(clientId, { state: 'failed', detail: 'CLI 自检未通过', reason: verified.reason || 'CLI_NOT_VERIFIED' })
         states[clientId] = { state: 'FAILED', reason: verified.reason || 'CLI_NOT_VERIFIED',
           message: verified.reason === 'CLI_NOT_INSTALLED'
@@ -533,7 +620,8 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
         await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId, ts: nowIso(), step: 'cli-gate', status: 'failed', reason: verified.reason, evidence: verified })
         continue
       }
-      await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId, ts: nowIso(), step: 'cli-gate', status: 'ok',
+      await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId, ts: nowIso(), step: 'cli-gate',
+        status: softPass ? 'soft-pass' : 'ok', reason: softPass ? 'TIMEOUT_SOFT_PASS' : null,
         version: verified.output, exit_code: verified.exit_code, plan: verified.plan })
     }
 
