@@ -98,8 +98,13 @@ function buildParticipants(round, agents) {
  * 汇总一个项目所有轮次的竞选数据。
  * 返回 [{ round, election, result, platforms: [...], ballots: [...], events: [...] }]
  */
+/** 技能数据根目录：与 host/swarm.js 的 resolveHome() 保持一致（支持 AGENT_SWARM_HOME 覆盖）。 */
+function swarmHome() {
+  return process.env.AGENT_SWARM_HOME || path.join(os.homedir(), '.agent-swarm')
+}
+
 export async function readElections(projectId) {
-  const home = path.join(os.homedir(), '.agent-swarm', 'projects')
+  const home = path.join(swarmHome(), 'projects')
   const base = path.join(home, projectId, 'board', 'election')
   const projectDir = path.join(home, projectId)
   const rounds = []

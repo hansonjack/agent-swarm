@@ -1270,9 +1270,12 @@ window.__ModuleLoader__.load({
           h('span', { style: { opacity: 0.6, fontSize: 12 } }, rounds.length + ' 轮'),
           outcome
             ? h('span', { style: styles.tag(stateColor('ok')) },
-              '第 ' + latest.round + ' 轮胜出: ' + (outcome.winner_client || '?')
-              + '（' + (outcome.method || '?') + '）')
-            : h('span', { style: styles.tag(stateColor('warn')) }, '第 ' + latest.round + ' 轮进行中'),
+              '第 ' + latest.round + ' 轮 · ' + resultLabel(outcome))
+            : (latest.election && latest.election.phase) === 'aborted'
+              ? h('span', { style: styles.tag(stateColor('bad')) },
+                '第 ' + latest.round + ' 轮 · 已终止（人数不足）')
+              : h('span', { style: styles.tag(stateColor('warn')) },
+                '第 ' + latest.round + ' 轮进行中'),
           h('button', { style: { ...styles.ghost, marginLeft: 'auto' }, onClick: load }, '刷新')),
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, roundCards))
     }
