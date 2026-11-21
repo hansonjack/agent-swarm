@@ -2241,6 +2241,28 @@ def cmd_enter(args, ctx):
     }
     if nudge is not None:
         data["nudge"] = nudge
+    # 竞选期必须让调用方一眼看到「现在该做什么」：实测一次性 CLI（claude -p/pi -p 等）
+    # 入群后直接去领任务，从没交 platform，结果到点 fallback 封盘、没有真实参选。
+    # 这里把动作、命令、进度一起返回，agent 不用再翻 SKILL 猜。
+    if wait_status == "campaign":
+        elec_state = data.get("election") or {}
+        submitted = [row.get("client") for row in (elec_state.get("platforms") or [])]
+        data["required_action"] = {
+            "action": "submit_platform",
+            "why": ("竞选期只能交参选方案，不能领任务；法定人数按参选者"
+                    "（已提交 platform 的客户端）计算，没交等于没参选"),
+            "deadline": elec_state.get("campaign_deadline"),
+            "submitted_clients": sorted({item for item in submitted if item}),
+            "quorum": elec_state.get("quorum"),
+            "expected_clients": elec_state.get("expected_clients") or [],
+            "command": ("python scripts/swarm.py election platform --file platform-%s.json "
+                        "--project %s --agent %s --client %s"
+                        % (ctx.client or "<client>", project_id, agent, ctx.client or "<client>")),
+            "template_hint": ("platform.json 需含 goal_refinement"
+                              "(outcomes/deliverables/acceptance_criteria/constraints/risks)"
+                              "、tasks(≤9 个原子任务草案)、rationale(≤300 字)；"
+                              "样例见 templates/ 与 schemas/platform.schema.json"),
+        }
     lines = [
         "%s project %s (%s)" % (action, project_id, name),
         "agent=%s client=%s role=%s needs_plan=%s tasks=%d claims=%d "
@@ -2251,6 +2273,9 @@ def cmd_enter(args, ctx):
         % (client_capacity["active_agents"], client_capacity["capacity"],
            client_capacity["slots_free"]),
     ]
+    if data.get("required_action"):
+        lines.append("required_action=submit_platform：先交 platform-%s.json，别去领任务"
+                     % (ctx.client or "<client>"))
     if parent_warning:
         lines.append("warning: " + parent_warning)
     if matched_by == "goal_similarity":

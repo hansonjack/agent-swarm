@@ -2514,6 +2514,21 @@ def normalize_client(client):
     return "other"
 
 
+def normalize_agent_id(value):
+    """把外部传入的 agent id 规范成小写（契约要求 A-<client>-<slug>）。
+
+    保留开头的 ``A-`` 大写（契约就是大写 A 前缀），只把后面部分小写：
+    ``A-pi-DESKTOP-5MIDA13`` → ``A-pi-desktop-5mida13``。
+    结构非法仍由 _validate_agent_fields 拒绝。
+    """
+    if not value:
+        return value
+    raw = str(value).strip()
+    if raw[:2].lower() == "a-":
+        return "A-" + raw[2:].lower()
+    return raw.lower()
+
+
 def _validate_agent_fields(agent_id, client, capabilities):
     if not AGENT_ID_RE.match(agent_id or ""):
         raise SwarmError("SEMANTIC_INVALID",
@@ -4886,8 +4901,11 @@ class Ctx(object):
         self.project_id = (getattr(args, "project", None)
                            or os.environ.get("AGENT_SWARM_PROJECT")
                            or _project_from_cwd())
-        self.agent_id = getattr(args, "agent", None) or os.environ.get(
-            "AGENT_SWARM_AGENT")
+        # Agent id 严格小写（契约 A-<client>-<slug>）。实测真实分发里客户端会用主机名
+        # 生成 `A-pi-DESKTOP-5MIDA13`，大写被拒成 SEMANTIC_INVALID，白烧一轮还可能让
+        # 进程提前退出 —— 这里统一小写化，别让格式问题变成"没交参选方案"。
+        self.agent_id = normalize_agent_id(getattr(args, "agent", None)
+                                           or os.environ.get("AGENT_SWARM_AGENT"))
         # A13: --client -> AGENT_SWARM_CLIENT -> agents/<agent>.client -> other
         self._client_flag = (getattr(args, "client", None)
                              or os.environ.get("AGENT_SWARM_CLIENT"))

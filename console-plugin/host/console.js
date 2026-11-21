@@ -351,6 +351,37 @@ async function recordDispatchRoster(home, { goal, clients, trace }) {
   await fs.rename(temp, file)
 }
 
+/**
+ * 宿主侧竞选推进器：一次性 CLI（claude -p / pi -p / agy -p）跑完一轮就退出，
+ * 而选举的 tick 只在 enter/status 时发生 —— 没有活着的 agent，竞选截止时间与
+ * 15 分钟「人数不足终止」**永远不会触发**，项目就卡在 campaign。
+ *
+ * 实测（隔离实例真分发）：3 个客户端入群、0 份参选方案，deadline 过了 5 分钟
+ * 仍停在 campaign。所以由宿主每隔一段时间对活跃项目跑一次
+ * `swarm.py election status`（该命令内部会 tick），保证时间闸门自己往前走。
+ * tick 有项目锁且幂等，多个控制台并发推进也安全。
+ */
+export async function advanceElections({ home } = {}) {
+  const root = home || resolveHome()
+  const projectsDir = path.join(root, 'projects')
+  const advanced = []
+  let names = []
+  try { names = await fs.readdir(projectsDir) } catch { return { advanced } }
+  for (const id of names) {
+    const projectFile = path.join(projectsDir, id, 'PROJECT.json')
+    let project
+    try { project = JSON.parse(await fs.readFile(projectFile, 'utf8')) } catch { continue }
+    if (!project || project.status !== 'active') continue
+    const electionState = project.election || {}
+    if (!['campaign', 'vote'].includes(electionState.phase)) continue
+    try {
+      await runSkill('swarm.py', ['election', 'status', '--project', id], { home: root, timeoutMs: 60000 })
+      advanced.push(id)
+    } catch { /* 单个项目推进失败不影响其它项目 */ }
+  }
+  return { advanced }
+}
+
 export async function dispatch({ goal, workdir, targets, dryRun = false, initiator = 'dsh', trace: presetTrace = null }) {
   if (!goal || !goal.trim()) throw new PluginError('USAGE', 'goal is required')
   // 目录必须在动手之前校验：空/相对路径/看起来像目标文本/不存在 → USAGE 拒绝。

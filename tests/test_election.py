@@ -200,10 +200,11 @@ class ElectionTests(helpers.SwarmTestCase):
         self.assertFalse(late["data"]["needs_plan"])
 
     def test_quorum_blocks_seal_until_two_thirds_arrive(self):
-        """应到名单 3 个客户端 → 严格大于 2/3 即 3 个全到才能封盘。
+        """应到 3 个客户端 → 需要 3 个**参选者**（交了 platform）才能封盘。
 
-        回归：以前 120s 窗口一到期就单候选 acclaim，实际四个客户端都在封盘后
-        1~4 分钟才入群，竞选等于没办。
+        回归两件事：① 以前 120s 窗口一到就单候选 acclaim 封盘；② 更早的版本按
+        「入群人数」算法定人数，实测分发后 3 个客户端都入了群却一份方案没交，
+        到点照样封盘 —— 入群 ≠ 参选，必须按 platform 计。
         """
         goal = "quorum election"
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -221,26 +222,32 @@ class ElectionTests(helpers.SwarmTestCase):
         self.assertEqual(doc.get("quorum"), 3)
         self.assertEqual(sorted(doc.get("expected_clients") or []), ["dsh", "pi", "zcode"])
 
+        # 三个人全到场，但只有 dsh 交了方案 → 参选者 1/3，不够
         self.write_platform("dsh", "A-dsh-host", "dsh plan")
         self.ok(self.election_cli(
             "swarm.py", "election", "platform", "--file",
             str(self.home / "platform-dsh.json"),
             agent="A-dsh-host", client="dsh", project=self.project), "swarm")
-
-        self.tick(11)  # 窗口到期，但只到 1/3 → 必须继续等
-        self.assertEqual(self.phase(), "campaign")
-
         self.enter(goal, "A-zcode-host", "zcode")
-        self.tick(11)  # 2/3 仍然不够（严格大于 2/3 要 3 个）
+        self.enter(goal, "A-pi-host", "pi")
+        self.tick(11)
+        self.assertEqual(self.phase(), "campaign", "三个人到场但只有 1 份方案，不能封盘")
+        self.tick(11)
         self.assertEqual(self.phase(), "campaign")
 
-        self.enter(goal, "A-pi-host", "pi")
-        self.tick(61)  # 3/3 到齐 → 允许封盘
+        # zcode、pi 也交方案 → 3/3 参选者到齐，允许封盘
+        for client, agent in (("zcode", "A-zcode-host"), ("pi", "A-pi-host")):
+            self.write_platform(client, agent, "%s plan" % client)
+            self.ok(self.election_cli(
+                "swarm.py", "election", "platform", "--file",
+                str(self.home / ("platform-%s.json" % client)),
+                agent=agent, client=client, project=self.project), "swarm")
+        self.tick(61)
         self.assertEqual(self.phase(), "integrating")
 
         result = election.read_result(pdir, 1)
-        # 只有一份 platform：不谎称「竞选胜出」
-        self.assertEqual(result.get("method"), "single_client")
+        self.assertNotEqual(result.get("method"), "fallback")
+        self.assertEqual(len(result.get("tally") or {}), 3)
         events = []
         for path in sorted((pdir / "board" / "events").glob("*.jsonl")):
             for line in path.read_text(encoding="utf-8").splitlines():
@@ -248,7 +255,8 @@ class ElectionTests(helpers.SwarmTestCase):
                     events.append(json.loads(line))
         types = [item.get("type") for item in events]
         self.assertIn("election.waiting", types)
-        self.assertIn("election.skipped", types)
+        self.assertIn("election.sealed", types)
+        self.assertNotIn("election.quorum_failed", types)
         self.assertNotIn("election.acclaimed", types)
 
         # 重选举轮必须继承应到名单/法定人数，不能退回「先到先封盘」

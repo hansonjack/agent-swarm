@@ -918,9 +918,9 @@ def _seal_locked(pdir, project: dict, agent: str, client: str, session_id: str,
     quorum = int(election_doc.get("quorum") or 0)
     expected_clients = list(election_doc.get("expected_clients") or [])
     joined = joined_clients(pdir)
-    # 人没到齐也封盘（等到 campaign_max_seconds 兜底）时必须说实话：
+    # 人没到齐也封盘（正常路径已被法定人数闸挡住，这里只是兜底）时必须说实话：
     # 用 quorum_short 标注，而不是伪装成正常选举结果。
-    if quorum and len(joined) < quorum and method != "fallback":
+    if quorum and len(platforms) < quorum and method != "fallback":
         method = "quorum_short"
     result = {
         "round": round_no,
@@ -999,12 +999,13 @@ def _seal_locked(pdir, project: dict, agent: str, client: str, session_id: str,
 
 
 def _hold_for_quorum(pdir, project: dict, election: dict, agent: str, client: str,
-                     session_id: str, config: dict, now, joined: list[str],
-                     quorum: int) -> str:
-    """法定人数没到齐：返回 "wait"（顺延等待）或 "abort"（等到上限仍不足）。
+                     session_id: str, config: dict, now, candidates: list[str],
+                     joined: list[str], quorum: int) -> str:
+    """参选者不足法定人数：返回 "wait"（顺延等待）或 "abort"（等到上限仍不足）。
 
+    法定人数算的是**参选者**（提交了 platform 的人），不是「入群了但没交方案」的人。
     超过 campaign_max_seconds（默认 900s = 15 分钟）还没到 >2/3：**终止项目**，
-    不降级封盘 —— 一个客户端的「竞选」没有意义。
+    不降级封盘 —— 没有参选方案的一次输入分发，不是竞选。
     """
     pol = policy_for_project(config, project)
     now_dt = _now(now)
@@ -1018,7 +1019,7 @@ def _hold_for_quorum(pdir, project: dict, election: dict, agent: str, client: st
     campaign_deadline = lib.ts_add(lib.ts_str(now_dt), until - now_ts)
     vote_deadline = lib.ts_add(campaign_deadline, int(pol["vote_window_seconds"]))
     expected = [canonical_client(item) for item in (election.get("expected_clients") or [])]
-    missing = [item for item in expected if item not in joined]
+    missing = [item for item in expected if item not in candidates]
     election["campaign_deadline"] = campaign_deadline
     election["vote_deadline"] = vote_deadline
     election["extensions"] = int(election.get("extensions") or 0) + 1
@@ -1029,25 +1030,27 @@ def _hold_for_quorum(pdir, project: dict, election: dict, agent: str, client: st
     _update_project_election(fresh, election)
     _write_project(pdir, fresh)
     _emit(pdir, fresh, agent, client, session_id, "election.waiting",
-          "quorum not reached (%d/%d joined, need %d); campaign extended until %s"
-          % (len(joined), len(expected), quorum, campaign_deadline),
+          "quorum not reached (%d/%d candidates submitted, need %d); "
+          "campaign extended until %s" % (len(candidates), len(expected), quorum,
+                                          campaign_deadline),
           details={"round": election.get("round"), "quorum": quorum,
-                   "expected_clients": expected, "joined_clients": joined,
-                   "missing_clients": missing,
+                   "expected_clients": expected, "candidates": candidates,
+                   "joined_clients": joined,
+                   "missing_candidates": missing,
                    "campaign_deadline": campaign_deadline}, config=config)
     return "wait"
 
 
 def _abort_quorum(pdir, project: dict, election: dict, agent: str, client: str,
-                  session_id: str, config: dict, now, joined: list[str],
-                  quorum: int) -> dict:
-    """等待超时仍不足 >2/3：终止项目并把原因写清楚（不伪装成选举结果）。"""
+                  session_id: str, config: dict, now, candidates: list[str],
+                  joined: list[str], quorum: int) -> dict:
+    """等待超时仍不足 >2/3 参选者：终止项目并把原因写清楚（不伪装成选举结果）。"""
     now_dt = _now(now)
     now_iso = lib.ts_str(now_dt)
     opened = _epoch(election.get("opened_at")) or int(now_dt.timestamp())
     waited = max(0, int(now_dt.timestamp()) - opened)
     expected = [canonical_client(item) for item in (election.get("expected_clients") or [])]
-    missing = [item for item in expected if item not in joined]
+    missing = [item for item in expected if item not in candidates]
     election["phase"] = PHASE_ABORTED
     election["aborted_at"] = now_iso
     election["abort_reason"] = "QUORUM_NOT_REACHED"
@@ -1055,8 +1058,8 @@ def _abort_quorum(pdir, project: dict, election: dict, agent: str, client: str,
     election["version"] = version + 1
     lib.write_json_versioned(election_path(pdir, election.get("round")), election, version)
     fresh = _read_project(pdir)
-    reason = ("election quorum not reached: %d/%d clients joined (need %d) within %ds"
-              % (len(joined), len(expected), quorum, waited))
+    reason = ("election quorum not reached: %d/%d candidates submitted platforms (need %d) "
+              "within %ds" % (len(candidates), len(expected), quorum, waited))
     fresh["status"] = "paused"
     fresh["paused_reason"] = reason
     _update_project_election(fresh, election)
@@ -1064,9 +1067,9 @@ def _abort_quorum(pdir, project: dict, election: dict, agent: str, client: str,
     _emit(pdir, fresh, agent, client, session_id, "election.quorum_failed",
           reason,
           details={"round": election.get("round"), "quorum": quorum,
-                   "expected_clients": expected, "joined_clients": joined,
-                   "missing_clients": missing, "waited_seconds": waited,
-                   "reason": "QUORUM_NOT_REACHED"}, config=config)
+                   "expected_clients": expected, "candidates": candidates,
+                   "joined_clients": joined, "missing_candidates": missing,
+                   "waited_seconds": waited, "reason": "QUORUM_NOT_REACHED"}, config=config)
     return election
 
 
@@ -1089,19 +1092,20 @@ def _advance_locked(pdir, project: dict, agent: str, client: str, session_id: st
         deadline = _epoch(election.get("campaign_deadline"))
         if deadline is not None and now_ts < deadline:
             return election
-        # 法定人数没到齐：继续等；等到上限（默认 15 分钟）仍不足 → 终止项目并报错。
-        quorum = int(election.get("quorum") or 0)
-        if quorum > 0:
-            joined = joined_clients(pdir)
-            if len(joined) < quorum:
-                action = _hold_for_quorum(pdir, project, election, agent, client,
-                                          session_id, config, now, joined, quorum)
-                if action == "wait":
-                    return read_election(pdir)
-                _abort_quorum(pdir, project, election, agent, client, session_id,
-                              config, now, joined, quorum)
-                return read_election(pdir)
+        # 法定人数看**参选者**（已提交 platform 的客户端），不是「入群但没交方案」的人。
+        # 实测：分发后 3 个客户端都入了群却一份方案都没交，若按「到场」算就会误封盘。
         platforms = _candidate_map(pdir, int(election.get("round") or 1), project)
+        quorum = int(election.get("quorum") or 0)
+        if quorum > 0 and len(platforms) < quorum:
+            joined = joined_clients(pdir)
+            action = _hold_for_quorum(pdir, project, election, agent, client,
+                                      session_id, config, now, sorted(platforms),
+                                      joined, quorum)
+            if action == "wait":
+                return read_election(pdir)
+            _abort_quorum(pdir, project, election, agent, client, session_id,
+                          config, now, sorted(platforms), joined, quorum)
+            return read_election(pdir)
         vote_deadline = _epoch(election.get("vote_deadline"))
         if len(platforms) <= 1 or vote_deadline is None or now_ts >= vote_deadline:
             _seal_locked(pdir, project, agent, client, session_id, config, now)

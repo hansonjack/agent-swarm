@@ -50,7 +50,7 @@ python scripts/discover_project.py enter \
 | 返回值 | 含义 | 你立刻做什么 |
 |---|---|---|
 | `needs_plan: true` | 你是规划租约持有者，项目还没任务 | 分解目标 → 建 5–9 个可独立认领/验收的任务 → `update --goal-file` 补齐验收 → 认领一个开工 |
-| `wait_status: campaign` | 竞选期：你应提交/更新 platform，不能建任务 | 写 `election platform --file platform.json`，然后等 campaign 截止/别的客户端入场 |
+| `wait_status: campaign` | 竞选期：**必须先交 platform**，不能建任务/领任务 | 看到 `required_action=submit_platform` → 立刻写 `platform-<client>.json` 并 `election platform --file …`，然后等截止/别的客户端入场 |
 | `wait_status: voting` | 你已交 platform，正在投票 | `swarm.py election vote --for <client>`（一客户端一票，可自投），然后等封盘 |
 | `wait_status: integrating` + `election.planner_client == 你` | 你是当选 planner | 读全部 platform → 整合最终规划 → 建任务 → `swarm.py election finish --sources ...` |
 | `wait_status: integrating` + 你不是 planner | 组阁中，别抢 | 等 execution/任务出现；不要建任务、不要改 goal |
@@ -216,15 +216,18 @@ python scripts/validate_task.py split --project <P> --task T-010 --file children
 空项目第一个客户端 `enter` 时自动开启 campaign（默认 120s；`election.mode=off` 或
 `campaign_window_seconds=0` 关闭）。竞选期**只能写 platform，不能建任务/改 goal/claim**：
 
-0. **法定人数（quorum）**：控制台分发时会把「这次点了哪些客户端」写进
+0. **法定人数（quorum，按参选者计算）**：控制台分发时会把「这次点了哪些客户端」写进
    `~/.agent-swarm/dispatch/latest.json`；开表时读这份应到名单，算出
-   `quorum = floor(2/3 × 应到人数) + 1`（严格要求**大于 2/3** 的参选者到场）。
+   `quorum = floor(2/3 × 应到人数) + 1`（要求**大于 2/3 的客户端提交了参选方案**）。
+   注意：**入群 ≠ 参选**。只 `enter` 不交 platform 的客户端不算参选者，
    没到 2/3 就一直等（每 `quorum_poll_seconds` 顺延一次，发 `election.waiting`），
    **满 `campaign_max_seconds`（默认 900s = 15 分钟）仍不足 2/3 → 终止项目**：
    `project.status=paused`、`election.phase=aborted`、事件 `election.quorum_failed`，
-   `wait_status=quorum_failed`。不降级封盘、不谎称当选。
-   只有一份 platform 时按 `single_client` 封盘、事件是 `election.skipped`，
-   面板显示「未竞选 · 唯一参选」。手工运行（没有分发记录）时退回按时间窗口封盘。
+   `wait_status=quorum_failed`。不降级封盘。
+   `enter` 在竞选期会返回 `required_action=submit_platform`（带命令、进度、截止时间）——
+   **看到它就先交 platform，别去领任务**。
+   只有一份 platform 且没有应到名单时才按 `single_client` 封盘（事件 `election.skipped`）。
+   手工运行（没有分发记录）时退回按时间窗口封盘。
 
 1. 入场返回 `wait_status=campaign` → 读 `election` 字段，写一份
    `platform-<client>.json`（目标 outcomes/验收/约束、≤9 个原子任务草案、≤300 字理由）；

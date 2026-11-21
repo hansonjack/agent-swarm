@@ -18,6 +18,9 @@ import { spawn } from 'node:child_process'
 import { resolveWindowsShim } from './drivers.js'
 
 export const CLI_CHECK_TTL_MS = 60 * 60 * 1000 // 1 小时
+// 真跑一轮最小 prompt 的超时。实测 pi 冷启动 64s、偶发 122s 就被判 TIMEOUT，
+// 于是一次分发直接跳过该客户端 → 先给足余量（可被 client.smoke_timeout_seconds 覆盖）。
+const DEFAULT_SMOKE_TIMEOUT_MS = 180000
 // 必须真执行一条命令：只回聊天内容的客户端不算「能跑 swarm 任务」。
 const SMOKE_SENTINEL = 'AGENT_SWARM_CLI_OK'
 const SMOKE_PROMPT = '请执行命令 echo ' + SMOKE_SENTINEL + '，然后只回复该命令的输出，不要做其它事。'
@@ -96,6 +99,15 @@ function runProbe(program, args, options = {}) {
   })
 }
 
+/** smoke 超时：client 级覆盖 > 调用方 options > 默认 180s。 */
+function smokeTimeoutMs(client, options) {
+  const perClient = Number((client && client.smoke_timeout_seconds) || 0)
+  if (Number.isFinite(perClient) && perClient > 0) return perClient * 1000
+  const fromOptions = Number((options && options.smokeTimeoutMs) || 0)
+  if (Number.isFinite(fromOptions) && fromOptions > 0) return fromOptions
+  return DEFAULT_SMOKE_TIMEOUT_MS
+}
+
 /** 阶段一：--version 能跑通。 */
 async function checkVersion(program, prefixArgs, options) {
   const probe = await runProbe(program, [...prefixArgs, '--version'], { ...options, timeoutMs: 20000 })
@@ -109,7 +121,7 @@ async function checkSmoke(client, program, prefixArgs, options) {
   const permissionArgs = (client.permission && Array.isArray(client.permission.args)) ? client.permission.args : []
   const rendered = [...template, ...permissionArgs.filter((item) => !template.includes(item))]
     .map((item) => String(item).replaceAll('{prompt}', SMOKE_PROMPT).replaceAll('{workdir}', options.cwd || os.tmpdir()))
-  const probe = await runProbe(program, [...prefixArgs, ...rendered], { ...options, timeoutMs: options.smokeTimeoutMs || 120000 })
+  const probe = await runProbe(program, [...prefixArgs, ...rendered], { ...options, timeoutMs: smokeTimeoutMs(client, options) })
   const text = `${probe.stdout || ''}\n${probe.stderr || ''}`
   const unavailable = UNAVAILABLE_PATTERNS.find((pattern) => pattern.test(text))
   // 必须看到哨兵值：证明它真的执行了命令（工具调用链路可用），而不只是会聊天。
@@ -148,7 +160,7 @@ export async function checkCli(client, dataDir, options = {}) {
   const version = await checkVersion(program, prefixArgs, { cwd: options.workdir })
   let smoke = null
   if (stages === 'both' && version.ok) {
-    smoke = await checkSmoke(client, program, prefixArgs, { cwd: options.workdir, smokeTimeoutMs: options.smokeTimeoutMs })
+    smoke = await checkSmoke(client, program, prefixArgs, { ...options, smokeTimeoutMs: smokeTimeoutMs(client, options) })
   }
   const ok = Boolean(version.ok && (stages === 'version' || (smoke && smoke.ok)))
   const evidence = {

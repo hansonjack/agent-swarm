@@ -12,8 +12,12 @@
 import http from 'node:http'
 
 import { createApi } from './host/api.js'
+import { advanceElections } from './host/console.js'
 import { setHostContext } from './host/dsh-native.js'
 import { resolveHome } from './host/swarm.js'
+
+/** 竞选推进间隔：比 quorum_poll_seconds(30s) 略快，保证截止时间与超时判定及时。 */
+const ELECTION_TICK_MS = Number(process.env.AGENT_SWARM_ELECTION_TICK_MS || 20000)
 
 export const DEFAULT_PORT = Number(process.env.AGENT_SWARM_CONSOLE_PORT || 18777)
 
@@ -78,6 +82,21 @@ export function apply(ctx) {
   setHostContext(ctx)
   const home = resolveHome()
   const api = createApi({ ctx, home })
+
+  // 竞选推进器：没有活着的 agent 时，让竞选截止时间/法定人数超时判定照样前进。
+  // （tick 只在 enter/status 触发；一次性 CLI 跑完就退出 → 否则项目永远卡在 campaign）
+  ctx.effect(() => {
+    let running = false
+    const timer = setInterval(() => {
+      if (running) return
+      running = true
+      advanceElections({ home })
+        .catch(() => {})
+        .finally(() => { running = false })
+    }, ELECTION_TICK_MS)
+    if (typeof timer.unref === 'function') timer.unref()
+    return () => clearInterval(timer)
+  })
   const server = http.createServer((req, res) => {
     // 跨站来源直接拒（浏览器发起的跨站请求一定带 Origin）
     if (!isAllowedOrigin(req.headers.origin)) {
