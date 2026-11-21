@@ -2521,11 +2521,19 @@ CLIENT_ALIASES = {
 
 
 def normalize_client(client):
-    """Map an arbitrary --client value onto the contract client enum."""
+    """Map an arbitrary --client value onto the contract client enum.
+
+    统一成规范写法：``claude_code`` 与 ``claude-code`` 是同一台机器，落盘/事件一律用
+    ``claude-code``，否则面板、计票、参与者表里会出现两个「人」（已实测踩坑）。
+    """
     raw = str(client or "").strip().lower()
     if not raw:
         return "other"
     raw = CLIENT_ALIASES.get(raw, raw)
+    # 已知客户端的下划线/连字符写法归一到连字符（契约里两种都列了，但语义相同）
+    dashed = raw.replace("_", "-")
+    if dashed in CLIENTS:
+        return dashed
     if raw in CLIENTS:
         return raw
     return "other"

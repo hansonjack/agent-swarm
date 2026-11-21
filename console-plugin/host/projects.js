@@ -11,6 +11,9 @@
  * the best "what the user typed in the plugin" record; PROJECT.json's
  * `goal.statement` / `name` are the fallbacks for older projects.
  */
+// 客户端名归一：claude_code（配置/旧事件）与 claude-code（Agent 自报）视为同一个。
+// 面板各处必须同一口径，否则同一台机器在参选者/投票/事件/参与者表里显示成两个人。
+const normClient = (value) => (value ? String(value).trim().toLowerCase().replaceAll('_', '-') : value)
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
@@ -98,7 +101,7 @@ function normalizedClaim(claim) {
     task_id: claim.task_id || null,
     claim_seq: Number(claim.claim_seq) || 0,
     agent_id: claim.agent_id || claim.claimed_by || null,
-    client: claim.client || null,
+    client: normClient(claim.client) || null,
     claimed_at: claim.claimed_at || null,
     lease_until: claim.lease_until || null,
     renewed_at: claim.renewed_at || null,
@@ -173,7 +176,7 @@ export async function readProjectDetail(home, projectId) {
           ts: event.ts || null,
           type: event.type || '',
           agent_id: event.agent_id || null,
-          client: event.client || null,
+          client: normClient(event.client) || null,
           task_id: event.task_id || null,
           summary: event.summary || '',
         })
@@ -189,7 +192,7 @@ export async function readProjectDetail(home, projectId) {
     const record = {
       agent_id: agent.agent_id,
       name: agent.name || agent.agent_id,
-      client: agent.client || null,
+      client: normClient(agent.client) || null,
       role: (agent.metadata && agent.metadata.role) || null,
       parent_agent: (agent.metadata && agent.metadata.parent_agent) || null,
       status: agent.status || null,
@@ -266,10 +269,10 @@ export async function readProjectDetail(home, projectId) {
       parent_task_id: doc.parent_task_id || null,
       // 分派（创建任务）→ 处理（交付/认领）→ 验证（验收交付）
       assigned_by: assignedBy,
-      assigned_by_client: assignedBy && agentIndex.has(assignedBy) ? agentIndex.get(assignedBy).client : null,
+      assigned_by_client: normClient(assignedBy && agentIndex.has(assignedBy) ? agentIndex.get(assignedBy).client : null),
       processed_by: processedBy,
       processed_by_client: processedBy
-        ? (delivery && delivery.agent_id === processedBy
+        ? normClient(delivery && delivery.agent_id === processedBy
           ? (agentIndex.get(processedBy)?.client || null)
           : (latestClaim && latestClaim.agent_id === processedBy ? latestClaim.client : (agentIndex.get(processedBy)?.client || null)))
         : null,
@@ -278,7 +281,7 @@ export async function readProjectDetail(home, projectId) {
       lease_until: latestClaim ? latestClaim.lease_until : null,
       verified_by: verifiedBy,
       verified_by_client: verifiedBy && agentIndex.has(verifiedBy)
-        ? agentIndex.get(verifiedBy).client
+        ? normClient(agentIndex.get(verifiedBy).client)
         : null,
       verified_at: verifiedAt,
       independent_verify: Boolean(verifiedBy && processedBy && verifiedBy !== processedBy),
@@ -327,7 +330,8 @@ export async function readProjectDetail(home, projectId) {
       planner: meta.planner || null,
       planner_client: meta.planner_client || null,
       closure_owner: meta.closure_owner || null,
-      first_entrant: meta.first_entrant || null,
+      // 老项目没有 first_entrant 字段时退回创建者（面板别显示成「—」）
+  first_entrant: meta.first_entrant || meta.created_by || null,
       election: meta.election || null,
       policy: meta.policy || null,
       counts: {

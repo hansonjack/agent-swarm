@@ -974,12 +974,26 @@ window.__ModuleLoader__.load({
             const smoke = stages.smoke || entry.smoke || null
             const version = stages.version || entry.version || null
             const when = entry.checked_at ? fmtClock(entry.checked_at) : ''
+            // 版本号必须来自 `--version` 的输出；smoke 的 output 是哨兵文本
+            // （AGENT_SWARM_CLI_OK），以前优先取 smoke → 面板显示「vAGENT_SWARM_CLI_OK」。
+            const rawVersion = String((version && version.output) || '').split('\n')[0].trim()
+            const shownVersion = rawVersion
+              // 有的 CLI 自己就带版本前缀（opencode v2.2.5 / claude 2.1.316），别拼成 vopencode。
+              ? (/(^|\s)v?\d+\.\d+/i.test(rawVersion) && /\bv\d/i.test(rawVersion)
+                ? rawVersion
+                : (/\d+\.\d+/.test(rawVersion) ? 'v' + rawVersion : rawVersion))
+              : ''
             if (smoke && smoke.ok) {
-              const out = String(smoke.output || (version && version.output) || '').split('\n')[0].slice(0, 18)
-              return 'v' + out + ' · 真跑通过 ' + when
+              return (shownVersion ? shownVersion + ' · ' : '') + '真跑通过 ' + when
             }
-            if (version && version.ok) return '版本通过（未真跑） ' + when
-            return '自检失败: ' + ((smoke && (smoke.reason || smoke.exit_code)) || 'UNKNOWN') + ' ' + when
+            if (version && version.ok) {
+              return (shownVersion ? shownVersion + ' · ' : '') + '版本通过（未真跑） ' + when
+            }
+            const why = (smoke && (smoke.reason || smoke.exit_code))
+              || (version && (version.reason || version.exit_code))
+              || (client.installed ? '未通过' : '未安装')
+            // 未安装的 CLI 直接说「未安装」，别把 SPAWN_ERROR 这种内部码甩给用户。
+            return '自检失败: ' + (client.installed ? why : '未安装') + ' ' + when
           })(),
           })),
         }))
@@ -1152,16 +1166,19 @@ window.__ModuleLoader__.load({
         // 以前只列「交了 platform 的人」→ 单参选轮次看着像没人参选，用户没法判断
         // 是没人来还是没人交。现在每个人一行，交了方案的可点开全文。
         const platforms = round.platforms || []
+        // 索引键必须和 participants 同样归一（claude_code → claude-code）：
+        // 否则 claude-code 那行显示「已提交方案」却取不到 platform，右侧变成入群时间、也点不开。
+        const normClient = (value) => String(value || '').trim().toLowerCase().replaceAll('_', '-')
         const platformByClient = {}
         for (const pf of platforms) {
-          const who = pf.author_client || pf.platform_id
+          const who = normClient(pf.author_client || pf.platform_id)
           if (who) platformByClient[who] = pf
         }
         const participants = round.participants && round.participants.length
           ? round.participants
           : // host 没给新字段时退回旧的「只列 platform」，保证老版本照常能看
             platforms.map((pf) => ({
-              client: pf.author_client || pf.platform_id || '?', expected: false,
+              client: normClient(pf.author_client || pf.platform_id) || '?', expected: false,
               joined: true, joined_at: null, agents: [pf.author_agent].filter(Boolean),
               submitted: true, platform_id: pf.platform_id || null, winner: false,
             }))
@@ -1311,7 +1328,10 @@ window.__ModuleLoader__.load({
           h(Table, {
             columns: [['detector', '检测器'], ['count', '次数'], ['clients', '客户端'], ['hint', '建议']],
             rows: report.findings.map((finding) => ({ ...finding,
-              clients: (finding.clients || []).join(', ') })),
+              // 归一 client 名（claude_code / claude-code 是同一台机器）
+              clients: (finding.clients || [])
+                .map((item) => String(item || '').toLowerCase().replaceAll('_', '-'))
+                .filter(Boolean).join(', ') })),
           })) : null,
         gate ? h('div', { style: styles.card },
           h('strong', null, `门禁：${gate.ok ? '全部通过' : '有失败项'}`),
