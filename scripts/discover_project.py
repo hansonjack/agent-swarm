@@ -1346,6 +1346,40 @@ def _enter_completed(home, pdir, project_id, agent, ctx, goal_key,
     return lib.Result("discover_project.enter", project_id, data, lines)
 
 
+def _revive_aborted_project(home, pdir, project, agent, ctx, config):
+    """重新分发同一 goal = 自动复活：终止项目在无任务/无 planner 时开新一轮。
+
+    用户体验优先：quorum 失败是「这一局没成」，不是「这个 goal 永远封死」；
+    用户修复环境后原样重发，应该直接开新一轮竞选（round+1），而不是被门禁
+    挡住还要手动 --force。有任务/有 planner 的老项目仍走手动恢复（见门禁）。
+    """
+    with lib.lock(pdir, "project", timeout=lib.lock_timeout_of(config),
+                  stale_seconds=lib.stale_lock_of(config)):
+        current = lib.read_json(lib.project_json_path(pdir))
+        if current.get("status") != "paused":
+            return lib.load_project(home, current["project_id"])
+        if election_mod.phase(current) != election_mod.PHASE_ABORTED:
+            return lib.load_project(home, current["project_id"])
+        updated = dict(current)
+        updated["status"] = "active"
+        updated.pop("paused_reason", None)
+        # 选举相位复位为 none：否则 _enter_election_state 看到 aborted 不会开新一轮。
+        # 旧轮（round 1 aborted）文件保留为历史；open_election 见 aborted 旧轮自动开 round 2。
+        election_state = dict(updated.get("election") or {})
+        election_state["phase"] = election_mod.PHASE_NONE
+        updated["election"] = election_state
+        written = lib.write_json_versioned(lib.project_json_path(pdir), updated,
+                                           current.get("version"))
+    lib.emit_event(pdir, written["project_id"], agent, ctx.client, ctx.session_id,
+                   "project.updated",
+                   "revived aborted project for re-dispatch (round will re-open)",
+                   details={"reason": "redispatch",
+                            "changes": {"status": {"from": "paused",
+                                                   "to": "active"}}},
+                   config=config)
+    return lib.load_project(home, written["project_id"])
+
+
 def _enter_blocked(home, pdir, project_id, agent, ctx, goal_key, name,
                    matched_by, matched_project_id, goal_similarity,
                    client_capacity, requested_task, strategy, seed, top_k,
@@ -2060,11 +2094,16 @@ def cmd_enter(args, ctx):
     # 「领任务/建任务」——实测终止后仅剩的那个客户端继续建了 9 个任务并跑完。
     if (fresh_project.get("status") == "paused"
             and election_mod.phase(fresh_project) == election_mod.PHASE_ABORTED):
-        return _enter_blocked(
-            home, pdir, project_id, agent, ctx, goal_key, name,
-            matched_by, matched_project_id, goal_similarity,
-            client_capacity, requested_task, strategy, seed, top_k,
-            fresh_project.get("paused_reason") or "")
+        if fresh_project.get("planner") or lib.all_tasks(pdir):
+            # 已有产出（任务/planner）的老项目：终止是结论，恢复必须显式 --force。
+            return _enter_blocked(
+                home, pdir, project_id, agent, ctx, goal_key, name,
+                matched_by, matched_project_id, goal_similarity,
+                client_capacity, requested_task, strategy, seed, top_k,
+                fresh_project.get("paused_reason") or "")
+        # 空项目（纯竞选失败）：重新分发即复活，开新一轮选举。
+        fresh_project = _revive_aborted_project(
+            home, pdir, fresh_project, agent, ctx, config)
     # F-07: the board/planning/claim code below must not use the entry-time
     # project snapshot; re-resolve after the agent registration above.
     project = fresh_project

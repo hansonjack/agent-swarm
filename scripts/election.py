@@ -1387,9 +1387,13 @@ def open_election(pdir, project: dict, agent: str, client: str, session_id: str,
         if fresh.get("planner") or lib.all_tasks(pdir):
             return read_election(pdir)
         existing = read_election(pdir)
-        if existing:
-            return existing
         round_no = 1
+        if existing:
+            if existing.get("phase") != PHASE_ABORTED:
+                return existing
+            # aborted 的旧轮是历史记录：重新分发同一 goal = 开新一轮选举
+            # （复活的项目会走到这里；轮次 = 旧轮 + 1，应到名单用最新一次分发）。
+            round_no = int(existing.get("round") or 1) + 1
         now = lib.now_utc()
         # 应到名单（分发时控制台落的记录）：有名单才有法定人数。
         roster = read_dispatch_roster(pdir, fresh, pol)

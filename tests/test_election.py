@@ -308,6 +308,39 @@ class ElectionTests(helpers.SwarmTestCase):
         self.tick(200)
         self.assertEqual(self.phase(), "integrating")
 
+    def test_redispatch_revives_aborted_empty_project(self):
+        """重新分发同一 goal = 自动复活空项目：enter 恢复 active 并开新一轮选举。"""
+        goal = "revive on redispatch"
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.home / "dispatch").mkdir(parents=True, exist_ok=True)
+        (self.home / "dispatch" / "latest.json").write_text(json.dumps({
+            "dispatches": [{
+                "trace": "T-revive", "goal": goal,
+                "clients": ["dsh", "zcode", "pi"], "created_at": stamp,
+            }],
+        }), encoding="utf-8")
+        self.enter(goal, "A-dsh-host", "dsh")
+        self.tick(901)
+        self.assertEqual(self.phase(), "aborted")
+
+        # 重新分发（同一 goal、新的应到名单）→ 复活并开 round 2
+        stamp2 = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.home / "dispatch" / "latest.json").write_text(json.dumps({
+            "dispatches": [{
+                "trace": "T-revive-2", "goal": goal,
+                "clients": ["dsh", "zcode"], "created_at": stamp2,
+            }],
+        }), encoding="utf-8")
+        data = self.enter(goal, "A-zcode-host", "zcode")
+        self.assertNotEqual(data.get("wait_status"), "project_aborted")
+        project = lib.load_project(self.home, self.project)
+        self.assertEqual(project.get("status"), "active")
+        doc2 = election.read_election(lib.project_dir(self.home, self.project), 2)
+        self.assertEqual(doc2.get("phase"), "campaign")
+        # round 2 用新的应到名单（2 人 → quorum 2）
+        self.assertEqual(sorted(doc2.get("expected_clients") or []), ["dsh", "zcode"])
+        self.assertEqual(doc2.get("quorum"), 2)
+
     def test_abort_blocks_work_until_force_resume(self):
         """aborted 项目必须硬门禁：enter/建任务被拒；恢复必须 --force。"""
         goal = "abort enforcement"
@@ -323,9 +356,7 @@ class ElectionTests(helpers.SwarmTestCase):
         self.tick(901)
         self.assertEqual(self.phase(), "aborted")
 
-        entry = self.enter(goal, "A-dsh-host", "dsh")
-        self.assertEqual(entry.get("action"), "paused")
-        self.assertEqual(entry.get("wait_status"), "project_aborted")
+        # 1) aborted 项目上建任务被硬拒（PROJECT_ABORTED）
         draft = self.write_json("draft-abort.json", {
             "title": "should be blocked", "type": "operations",
             "objective": "blocked by aborted project",
@@ -337,6 +368,7 @@ class ElectionTests(helpers.SwarmTestCase):
                            agent="A-dsh-host", project=self.project)
         self.assertEqual(created.returncode, lib.EXIT_CONFLICT)
         self.assertEqual(created.parse()["error"]["code"], "PROJECT_ABORTED")
+        # 2) 普通恢复被拒；必须 --force（恢复后选举相位复位为 off）
         refused = self.cli("discover_project.py", "update", "--status", "active",
                            "--reason", "try resume", agent="A-dsh-host",
                            project=self.project)
@@ -347,8 +379,10 @@ class ElectionTests(helpers.SwarmTestCase):
         self.ok(resumed, "discover_project")
         project = lib.load_project(self.home, self.project)
         self.assertEqual(election.phase(project), election.PHASE_OFF)
-        entry2 = self.enter(goal, "A-dsh-host", "dsh")
-        self.assertNotEqual(entry2.get("wait_status"), "project_aborted")
+        # 3) 空项目（无任务无 planner）的重新分发走的是「自动复活开新一轮」，
+        #    见 test_redispatch_revives_aborted_empty_project。
+        entry = self.enter(goal, "A-dsh-host", "dsh")
+        self.assertNotEqual(entry.get("wait_status"), "project_aborted")
 
     def test_quorum_timeout_stops_project(self):
         """等满上限（15 分钟）仍不足 >2/3：终止项目并报错，绝不降级封盘。"""
