@@ -399,6 +399,37 @@ class ElectionTests(helpers.SwarmTestCase):
         self.tick(400)
         self.assertEqual(self.phase(), "integrating")
 
+    def test_metrics_seal_records_score_breakdown(self):
+        """metrics 决胜时必须把评分明细冻结进 result.json（面板要能解释凭什么是它）。"""
+        goal = "metrics detail"
+        self.enter(goal, "A-dsh-host", "dsh")
+        self.enter(goal, "A-zcode-host", "zcode")
+        for client, agent in (("dsh", "A-dsh-host"), ("zcode", "A-zcode-host")):
+            self.write_platform(client, agent, "%s plan" % client)
+            self.ok(self.election_cli(
+                "swarm.py", "election", "platform", "--file",
+                str(self.home / ("platform-%s.json" % client)),
+                agent=agent, client=client, project=self.project), "swarm")
+        self.tick(11)
+        self.assertEqual(self.phase(), "vote")
+        # 没人投票 + 超过硬上限 → 按 metrics 封盘
+        self.tick(400)
+        self.assertEqual(self.phase(), "integrating")
+        pdir = lib.project_dir(self.home, self.project)
+        result = lib.read_json(election.result_path(pdir, 1))
+        self.assertEqual(result.get("method"), "metrics")
+        scores = result.get("scores") or {}
+        self.assertEqual(set(scores), {"dsh", "zcode"})
+        for client, detail in scores.items():
+            total = detail.get("total")
+            parts = detail.get("parts") or []
+            self.assertTrue(parts, "%s 缺分项" % client)
+            self.assertAlmostEqual(
+                round(sum(part["points"] for part in parts), 3), total, places=3,
+                msg="%s 分项求和必须等于总分" % client)
+            for part in parts:
+                self.assertLessEqual(part["points"], part["max"])
+
     def test_reelect_when_planner_client_stale(self):
         goal = "reelect election"
         self.enter(goal, "A-dsh-host", "dsh")

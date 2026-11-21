@@ -574,16 +574,27 @@ def submit_platform(pdir, project: dict, agent: str, client: str, session_id: st
 # ---------------------------------------------------------------------------
 
 
-def _score_platform(doc: dict) -> float:
-    """Deterministic 0-100 platform score (tie-break only)."""
-    score = 0.0
+SCORE_LABELS = [
+    ("outcomes", "目标 outcomes", 20.0),
+    ("acceptance", "验收标准", 10.0),
+    ("task_count", "任务草案数量", 10.0),
+    ("atomic", "任务原子性", 20.0),
+    ("deps", "无阻塞依赖", 15.0),
+    ("risks", "风险与对策", 10.0),
+    ("rationale", "参选理由", 10.0),
+]
+
+
+def score_breakdown(doc: dict) -> dict:
+    """平台评分的分项明细（确定性、可复算）。
+
+    面板「评分明细」直接用它，_score_platform 的总分也由它求和 —— 只有一份算法，
+    不会出现「面板 87.5 但实际按 82 决胜」的分歧。
+    """
     goal = doc.get("goal_refinement") if isinstance(doc.get("goal_refinement"), dict) else {}
     outcomes = [x for x in (goal.get("outcomes") or []) if str(x).strip()]
     acceptance = [x for x in (goal.get("acceptance_criteria") or []) if str(x).strip()]
     tasks = [t for t in (doc.get("tasks") or []) if isinstance(t, dict)]
-    score += 20.0 if outcomes else 0.0
-    score += 10.0 if acceptance else 0.0
-    score += min(10.0, len(tasks) * 1.5)
     atomic = 0
     for task in tasks:
         outputs = task.get("outputs") or []
@@ -591,13 +602,33 @@ def _score_platform(doc: dict) -> float:
         objective = str(task.get("objective") or "")
         if len(outputs) <= 4 and len(acc) <= 6 and len(objective) <= 400:
             atomic += 1
-    score += 20.0 * (atomic / len(tasks) if tasks else 0.0)
     deps = [d for t in tasks for d in (t.get("dependencies") or [])]
-    score += 15.0 if tasks and not deps else (10.0 if tasks else 0.0)
-    risks = [r for r in (goal.get("risks") or []) if isinstance(r, dict) and r.get("mitigation")]
-    score += 10.0 if risks else 0.0
-    score += 10.0 if doc.get("rationale") else 0.0
-    return round(min(100.0, score), 3)
+    risks = [r for r in (goal.get("risks") or [])
+             if isinstance(r, dict) and r.get("mitigation")]
+    parts = {
+        "outcomes": 20.0 if outcomes else 0.0,
+        "acceptance": 10.0 if acceptance else 0.0,
+        "task_count": min(10.0, len(tasks) * 1.5),
+        "atomic": 20.0 * (atomic / len(tasks) if tasks else 0.0),
+        "deps": 15.0 if tasks and not deps else (10.0 if tasks else 0.0),
+        "risks": 10.0 if risks else 0.0,
+        "rationale": 10.0 if doc.get("rationale") else 0.0,
+    }
+    total = round(min(100.0, sum(parts.values())), 3)
+    return {
+        "total": total,
+        "parts": [{"key": key, "label": label, "max": limit,
+                   "points": round(parts[key], 3)}
+                  for key, label, limit in SCORE_LABELS],
+        "facts": {"tasks": len(tasks), "atomic_tasks": atomic,
+                  "dependencies": len(deps), "outcomes": len(outcomes),
+                  "acceptance": len(acceptance), "risks": len(risks)},
+    }
+
+
+def _score_platform(doc: dict) -> float:
+    """确定性 0-100 平台评分（平票时用于决胜）。"""
+    return score_breakdown(doc)["total"]
 
 
 def _platform_newer(left: dict, right: dict) -> bool:
@@ -936,6 +967,15 @@ def _seal_locked(pdir, project: dict, agent: str, client: str, session_id: str,
     round_no = int(election.get("round") or 1)
     winner_platform, tally, ballots, method = _select_winner(pdir, round_no, project, election)
     platforms = read_platforms(pdir, round_no)
+    # 评分明细随结果冻结：metrics 决胜/平票决胜时，面板要能解释「凭什么是它」，
+    # 而不是只显示 method=metrics。与 _score_platform 同一份实现，可复算。
+    score_detail = {}
+    for doc in platforms:
+        cid = canonical_client(doc.get("author_client"))
+        detail = score_breakdown(doc)
+        score_detail[cid] = {"total": detail["total"],
+                             "parts": detail["parts"],
+                             "facts": detail["facts"]}
     pdigest = _hash_docs(platforms)
     bdigest = _hash_docs(ballots)
     now_iso = lib.ts_str(now)
@@ -977,6 +1017,7 @@ def _seal_locked(pdir, project: dict, agent: str, client: str, session_id: str,
         "sealed_at": now_iso,
         "sealed_by": agent,
         "synthesis_required": bool(winner_platform_id),
+        "scores": score_detail,
     }
     path = result_path(pdir, round_no)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1502,6 +1543,7 @@ def status_payload(pdir, project: dict, config: dict) -> dict:
         "platforms": [{"client": safe_client(p.get("author_client")),
                        "agent": p.get("author_agent"),
                        "score": _score_platform(p),
+                       "score_detail": score_breakdown(p),
                        "tasks": len(p.get("tasks") or [])} for p in platforms],
         "ballots": [{"voter_client": safe_client(b.get("voter_client")),
                      "voted_for": safe_client(b.get("voted_for"))} for b in ballots],

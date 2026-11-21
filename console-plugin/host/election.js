@@ -33,6 +33,56 @@ function readAgents(pdir) {
   return rows
 }
 
+const SCORE_LABELS = [
+  ['outcomes', '目标 outcomes', 20],
+  ['acceptance', '验收标准', 10],
+  ['task_count', '任务草案数量', 10],
+  ['atomic', '任务原子性', 20],
+  ['deps', '无阻塞依赖', 15],
+  ['risks', '风险与对策', 10],
+  ['rationale', '参选理由', 10],
+]
+
+/**
+ * 平台评分明细分项 —— 与 scripts/election.py 的 score_breakdown 同一套规则。
+ * 面板要解释「metrics 决胜凭什么是它」；老轮次 result.json 没冻结分数时用这里实时复算。
+ */
+function scoreBreakdown(doc) {
+  const goal = (doc && doc.goal_refinement && typeof doc.goal_refinement === 'object') ? doc.goal_refinement : {}
+  const outcomes = (goal.outcomes || []).filter((x) => String(x || '').trim())
+  const acceptance = (goal.acceptance_criteria || []).filter((x) => String(x || '').trim())
+  const tasks = (doc.tasks || []).filter((t) => t && typeof t === 'object')
+  let atomic = 0
+  for (const task of tasks) {
+    const outputs = task.outputs || []
+    const acc = task.acceptance_criteria || []
+    const objective = String(task.objective || '')
+    if (outputs.length <= 4 && acc.length <= 6 && objective.length <= 400) atomic += 1
+  }
+  const deps = tasks.reduce((sum, task) => sum + ((task.dependencies || []).length), 0)
+  const risks = (goal.risks || []).filter((r) => r && typeof r === 'object' && r.mitigation)
+  const parts = {
+    outcomes: outcomes.length ? 20 : 0,
+    acceptance: acceptance.length ? 10 : 0,
+    task_count: Math.min(10, tasks.length * 1.5),
+    atomic: tasks.length ? 20 * (atomic / tasks.length) : 0,
+    deps: tasks.length ? (deps ? 10 : 15) : 0,
+    risks: risks.length ? 10 : 0,
+    rationale: doc.rationale ? 10 : 0,
+  }
+  const total = Math.round(Math.min(100, Object.values(parts).reduce((a, b) => a + b, 0)) * 1000) / 1000
+  return {
+    total,
+    parts: SCORE_LABELS.map(([key, label, max]) => ({
+      key, label, max, points: Math.round(parts[key] * 1000) / 1000,
+    })),
+    facts: {
+      tasks: tasks.length, atomic_tasks: atomic, dependencies: deps,
+      outcomes: outcomes.length, acceptance: acceptance.length, risks: risks.length,
+    },
+  }
+}
+
 /**
  * 方案正文的实际字数（面板显示「方案 N 字」必须与内容一致）。
  * 以前显示的是 rationale 长度（几十字），而正文含目标/交付物/验收/任务草案约几千字，
@@ -164,6 +214,8 @@ export async function readElections(projectId) {
           rationale: String(doc.rationale || ''),
           // 面板「方案 N 字」用这个：正文实际字数（含目标/验收/任务草案），不是 rationale 长度。
           content_chars: platformContentChars(doc),
+          // 评分明细：面板「metrics 决胜」时展示（与 skill 的 score_breakdown 同规则）
+          score_detail: scoreBreakdown(doc),
           assumptions: Array.isArray(doc.assumptions) ? doc.assumptions : [],
           non_goals: Array.isArray(doc.non_goals) ? doc.non_goals : [],
           capabilities: Array.isArray(doc.capabilities) ? doc.capabilities : [],

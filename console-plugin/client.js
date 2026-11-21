@@ -1265,6 +1265,72 @@ window.__ModuleLoader__.load({
               + ' / ballots: ' + String(round.result.ballots_digest || '').slice(7, 19))))
         }
 
+        // 评分明细：metrics 决胜/平票决胜必须能解释「凭什么是它」。
+        // 优先用封盘时冻结在 result.scores 的分数（就是真正参与决胜的那份）；
+        // 老轮次没有冻结字段时，用 host 按同一规则实时复算的 platform.score_detail。
+        if (round.result) {
+          const scoreList = []
+          let frozen = false
+          if (round.result.scores && typeof round.result.scores === 'object'
+              && Object.keys(round.result.scores).length) {
+            frozen = true
+            for (const [client, detail] of Object.entries(round.result.scores)) {
+              scoreList.push({ client, detail: detail || {} })
+            }
+          } else {
+            for (const pf of (round.platforms || [])) {
+              if (!pf || !pf.score_detail) continue
+              scoreList.push({
+                client: normClient(pf.author_client || pf.platform_id),
+                detail: pf.score_detail,
+              })
+            }
+          }
+          scoreList.sort((a, b) => (b.detail.total || 0) - (a.detail.total || 0))
+          if (scoreList.length) {
+            const partKeys = (scoreList[0].detail.parts || []).map((part) => part.key)
+            const fmtPart = (detail, key) => {
+              const part = (detail.parts || []).find((item) => item.key === key)
+              return part ? String(Math.round(part.points * 10) / 10) : '—'
+            }
+            const method = String(round.result.method || '')
+            const scoreTitle = method === 'metrics'
+              ? '评分明细（metrics 决胜：总分高者当选）'
+              : method === 'plurality'
+                ? '参考评分（plurality 按票数决胜；票数相同才看总分）'
+                : '参考评分（本轮未用评分决胜，仅供对比）'
+            kids.push(h('details', { style: { marginTop: 2 } },
+              h('summary', { style: { fontSize: 12, fontWeight: 600, cursor: 'pointer' } },
+                scoreTitle),
+              h(Table, {
+                columns: [
+                  ['client', '参选者'],
+                  ['total', '总分'],
+                  ...(scoreList[0].detail.parts || []).map((part) => [part.key, part.label, (row) =>
+                    fmtPart(row.detail, part.key) + ' / ' + part.max]),
+                ],
+                rows: scoreList.map((row) => ({
+                  ...row,
+                  client: row.client + (String(round.result.winner_client || '') === normClient(row.client) ? ' ★' : ''),
+                  total: String(Math.round((row.detail.total || 0) * 10) / 10),
+                  _facts: row.detail.facts || {},
+                })),
+              }),
+              h('div', { style: { fontSize: 11, opacity: 0.6, marginTop: 4 } },
+                (frozen ? '分数来源：封盘时冻结在 result.json（真正参与决胜的那份）'
+                  : '分数来源：按当前 platform 实时复算（该轮封盘时尚未记录分数）')
+                + ' · 分项求和 = 总分，可复算；★ = 本轮当选'),
+              h('div', { style: { fontSize: 11, opacity: 0.55 } },
+                scoreList.map((row) => {
+                  const facts = row.detail.facts || {}
+                  return normClient(row.client) + '：任务 ' + (facts.tasks || 0)
+                    + '（原子 ' + (facts.atomic_tasks || 0) + '）· 依赖 ' + (facts.dependencies || 0)
+                    + ' · 目标 ' + (facts.outcomes || 0) + ' · 验收 ' + (facts.acceptance || 0)
+                    + ' · 风险 ' + (facts.risks || 0)
+                }).join(' ｜ '))))
+          }
+        }
+
         // 事件轨迹
         if (round.events && round.events.length) {
           kids.push(h('div', null,
