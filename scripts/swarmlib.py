@@ -303,7 +303,7 @@ EVENT_TYPES = [
     "election.opened", "election.platform_submitted", "election.vote_opened",
     "election.vote_cast", "election.sealed", "election.acclaimed",
     "election.fallback", "election.reelected", "election.waiting",
-    "election.skipped", "election.quorum_failed", "planner.transferred",
+    "election.skipped", "election.quorum_failed", "election.vote_waiting", "planner.transferred",
     "closure.transferred", "plan.integrated", "attention.fallback",
     "attention.transferred",
     # v1.14 handover / checkpoint
@@ -321,7 +321,7 @@ EVENT_RATE_EXEMPT = {
     "election.opened", "election.platform_submitted", "election.vote_opened",
     "election.vote_cast", "election.sealed", "election.acclaimed",
     "election.fallback", "election.reelected", "election.waiting",
-    "election.skipped", "election.quorum_failed", "planner.transferred",
+    "election.skipped", "election.quorum_failed", "election.vote_waiting", "planner.transferred",
     "closure.transferred", "plan.integrated", "attention.fallback",
     "attention.transferred",
 }

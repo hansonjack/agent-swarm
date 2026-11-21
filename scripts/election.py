@@ -49,6 +49,10 @@ DEFAULT_POLICY = {
     # 封盘后给 planner 的宽限期：一次性 CLI 的 turn 可能刚好结束，宿主唤醒需要时间；
     # 过了宽限期仍没有活着的 planner 才重选举（否则会抢在唤醒之前把 planner 清掉）。
     "planner_grace_seconds": 180,
+    # 投票窗口对一次性 CLI 太短（实测 30s 内没人回来投票 → 0 票按 metrics 封盘）。
+    # 投票期若还有参选者没投，就在 vote_max_seconds 内每 vote_poll_seconds 顺延一次。
+    "vote_max_seconds": 300,
+    "vote_poll_seconds": 30,
 }
 
 PLATFORM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -114,6 +118,14 @@ def policy(config: dict | None) -> dict:
         out["planner_grace_seconds"] = max(0, min(900, int(out["planner_grace_seconds"])))
     except (TypeError, ValueError):
         out["planner_grace_seconds"] = DEFAULT_POLICY["planner_grace_seconds"]
+    try:
+        out["vote_max_seconds"] = max(30, min(1800, int(out["vote_max_seconds"])))
+    except (TypeError, ValueError):
+        out["vote_max_seconds"] = DEFAULT_POLICY["vote_max_seconds"]
+    try:
+        out["vote_poll_seconds"] = max(5, min(300, int(out["vote_poll_seconds"])))
+    except (TypeError, ValueError):
+        out["vote_poll_seconds"] = DEFAULT_POLICY["vote_poll_seconds"]
     out["mode"] = str(out.get("mode") or "auto").lower()
     if out["mode"] not in ("auto", "on", "off"):
         out["mode"] = "auto"
@@ -1110,7 +1122,8 @@ def _advance_locked(pdir, project: dict, agent: str, client: str, session_id: st
     if not election:
         return {}
     phase_value = election.get("phase")
-    now_ts = int((now or lib.now_utc()).timestamp())
+    now_dt = now or lib.now_utc()
+    now_ts = int(now_dt.timestamp())
     if phase_value == PHASE_EXECUTION:
         _transfer_closure_locked(pdir, project, agent, client, session_id,
                                  config, now)
@@ -1148,6 +1161,13 @@ def _advance_locked(pdir, project: dict, agent: str, client: str, session_id: st
             _seal_locked(pdir, project, agent, client, session_id, config, now)
             return read_election(pdir)
         election["phase"] = PHASE_VOTE
+        # 投票窗口从这里重新起算，并记录硬上限：30s 默认窗对一次性 CLI 太短
+        # （实测 0 票封盘），投票期按未投票人数顺延到 vote_max_seconds。
+        pol_now = policy_for_project(config, project)
+        election["vote_deadline"] = lib.ts_add(lib.ts_str(now_dt),
+                                               int(pol_now["vote_window_seconds"]))
+        election["vote_hard_deadline"] = lib.ts_add(lib.ts_str(now_dt),
+                                                    int(pol_now["vote_max_seconds"]))
         election["version"] = int(election.get("version") or 0) + 1
         lib.write_json_versioned(election_path(pdir, election["round"]), election,
                                  int(election.get("version") or 1) - 1)
@@ -1157,12 +1177,41 @@ def _advance_locked(pdir, project: dict, agent: str, client: str, session_id: st
         _emit(pdir, fresh, agent, client, session_id, "election.vote_opened",
               "campaign closed; voting opened until %s" % election.get("vote_deadline"),
               details={"round": election.get("round"),
-                       "vote_deadline": election.get("vote_deadline")},
+                       "vote_deadline": election.get("vote_deadline"),
+                       "vote_hard_deadline": election.get("vote_hard_deadline")},
               config=config)
         return election
     if phase_value == PHASE_VOTE:
         deadline = _epoch(election.get("vote_deadline"))
         if deadline is not None and now_ts >= deadline:
+            round_no = int(election.get("round") or 1)
+            candidates = _candidate_map(pdir, round_no, project)
+            ballots = _valid_ballots(pdir, round_no, candidates, election)
+            hard = _epoch(election.get("vote_hard_deadline"))
+            missing = len(candidates) - len(ballots)
+            # 还有参选者没投、且没到硬上限 → 顺延投票窗口并记事件（别急着 metrics 封盘）。
+            if missing > 0 and hard is not None and now_ts < hard:
+                pol_now = policy_for_project(config, project)
+                step = int(pol_now["vote_poll_seconds"])
+                until = min(hard, now_ts + step)
+                election["vote_deadline"] = lib.ts_add(lib.ts_str(now_dt), until - now_ts)
+                version = int(election.get("version") or 0)
+                election["version"] = version + 1
+                lib.write_json_versioned(election_path(pdir, round_no), election, version)
+                fresh = _read_project(pdir)
+                _update_project_election(fresh, election)
+                _write_project(pdir, fresh)
+                _emit(pdir, fresh, agent, client, session_id, "election.vote_waiting",
+                      "waiting for %d candidate(s) to vote; vote deadline extended to %s"
+                      % (missing, election.get("vote_deadline")),
+                      details={"round": round_no,
+                               "candidates": sorted(candidates),
+                               "voted_clients": sorted(canonical_client(b.get("voter_client"))
+                                                       for b in ballots),
+                               "vote_deadline": election.get("vote_deadline"),
+                               "vote_hard_deadline": election.get("vote_hard_deadline")},
+                      config=config)
+                return read_election(pdir)
             _seal_locked(pdir, project, agent, client, session_id, config, now)
             return read_election(pdir)
     return election

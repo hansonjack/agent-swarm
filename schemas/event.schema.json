@@ -161,6 +161,7 @@
         "election.waiting",
         "election.skipped",
         "election.quorum_failed",
+        "election.vote_waiting",
         "planner.transferred",
         "closure.transferred",
         "plan.integrated",

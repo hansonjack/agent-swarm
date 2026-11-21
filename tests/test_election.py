@@ -369,6 +369,36 @@ class ElectionTests(helpers.SwarmTestCase):
             election.ballot_path(lib.project_dir(self.home, self.project), 1, 'dsh'))
         self.assertTrue(str(ballot.get("reason") or "").strip())
 
+    def test_vote_window_waits_for_missing_voters(self):
+        """投票窗口只有 10s，但仍有参选者没投 → 顺延到 vote_max_seconds，别急着 metrics 封盘。
+
+        回归：实测 30s 窗口内没人回来投票，0 票直接按 metrics 封盘，面板「投票」全空。
+        """
+        goal = "vote window"
+        self.enter(goal, "A-dsh-host", "dsh")
+        self.enter(goal, "A-zcode-host", "zcode")
+        for client, agent in (("dsh", "A-dsh-host"), ("zcode", "A-zcode-host")):
+            self.write_platform(client, agent, "%s plan" % client)
+            self.ok(self.election_cli(
+                "swarm.py", "election", "platform", "--file",
+                str(self.home / ("platform-%s.json" % client)),
+                agent=agent, client=client, project=self.project), "swarm")
+        self.tick(11)
+        self.assertEqual(self.phase(), "vote")
+        pdir = lib.project_dir(self.home, self.project)
+        doc = election.read_election(pdir, 1)
+        self.assertIsNotNone(doc.get("vote_hard_deadline"))
+
+        # 只投 1 票，窗口过期 → 仍在 vote（等第 2 票）
+        self.ok(self.election_cli(
+            "swarm.py", "election", "vote", "--for", "dsh", "--reason", "先投一票看是否延期",
+            agent="A-dsh-host", client="dsh", project=self.project), "swarm")
+        self.tick(20)
+        self.assertEqual(self.phase(), "vote")
+        # 超过硬上限 → 允许封盘
+        self.tick(400)
+        self.assertEqual(self.phase(), "integrating")
+
     def test_reelect_when_planner_client_stale(self):
         goal = "reelect election"
         self.enter(goal, "A-dsh-host", "dsh")
