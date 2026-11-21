@@ -351,35 +351,141 @@ async function recordDispatchRoster(home, { goal, clients, trace }) {
   await fs.rename(temp, file)
 }
 
+/** 从项目事件里取某客户端最近一次入群时的工作目录（唤醒时作为 spawn cwd）。 */
+async function clientCwdFromEvents(projectDir, clientId) {
+  const eventsDir = path.join(projectDir, 'board', 'events')
+  let files = []
+  try { files = (await fs.readdir(eventsDir)).filter((name) => name.endsWith('.jsonl')).sort() } catch { return null }
+  let found = null
+  for (const file of files) {
+    let text = ''
+    try { text = await fs.readFile(path.join(eventsDir, file), 'utf8') } catch { continue }
+    for (const line of text.split('\n')) {
+      if (!line.trim() || !line.includes('agent.joined')) continue
+      try {
+        const event = JSON.parse(line)
+        if (event.client !== clientId) continue
+        const cwd = event.details && event.details.cwd
+        if (cwd) found = cwd
+      } catch { /* skip bad line */ }
+    }
+  }
+  return found
+}
+
+/** 唤醒状态（每个项目每轮最多唤醒 WAKE_LIMIT 次，避免刷屏）。 */
+async function readWakeState(dataDir) {
+  try { return JSON.parse(await fs.readFile(path.join(dataDir, 'wakes.json'), 'utf8')) } catch { return {} }
+}
+
+async function writeWakeState(dataDir, state) {
+  try {
+    await fs.mkdir(dataDir, { recursive: true })
+    const file = path.join(dataDir, 'wakes.json')
+    const temp = `${file}.${process.pid}.tmp`
+    await fs.writeFile(temp, JSON.stringify(state, null, 2), 'utf8')
+    await fs.rename(temp, file)
+  } catch { /* 状态写不进去不影响唤醒本身 */ }
+}
+
+const WAKE_LIMIT = 2
+const WAKE_MIN_INTERVAL_MS = 180000   // 两次唤醒之间至少 3 分钟
+const WAKE_AFTER_SEAL_MS = 90000      // 封盘 90s 仍没人整合才唤醒
+const WAKE_IDLE_MS = 120000           // planner 客户端 2 分钟没有活动就算「不在」
+
 /**
- * 宿主侧竞选推进器：一次性 CLI（claude -p / pi -p / agy -p）跑完一轮就退出，
- * 而选举的 tick 只在 enter/status 时发生 —— 没有活着的 agent，竞选截止时间与
- * 15 分钟「人数不足终止」**永远不会触发**，项目就卡在 campaign。
+ * 封盘后唤醒 planner：一次性 CLI（claude -p / pi -p / agy -p）在交完方案/投完票后
+ * 就退出，而整合必须由当选 planner 自己跑 `election finish` —— 没人活着整合，
+ * 项目就卡在 integrating，随后被判 planner 失活、重选举，循环。
  *
- * 实测（隔离实例真分发）：3 个客户端入群、0 份参选方案，deadline 过了 5 分钟
- * 仍停在 campaign。所以由宿主每隔一段时间对活跃项目跑一次
- * `swarm.py election status`（该命令内部会 tick），保证时间闸门自己往前走。
- * tick 有项目锁且幂等，多个控制台并发推进也安全。
+ * 这里在宿主侧做一次有界唤醒：重新投递**同一段** `/agent-swarm <goal>`（与用户输入
+ * 完全一致，不塞额外指令），当选客户端入场后看到 wait_status=integrating 且
+ * planner==自己，就会按 SKILL 的表格去整合。
  */
-export async function advanceElections({ home } = {}) {
+async function wakePlanners({ home, dataDir, config }) {
+  const projectsDir = path.join(home, 'projects')
+  let names = []
+  try { names = await fs.readdir(projectsDir) } catch { return [] }
+  const state = await readWakeState(dataDir)
+  const woke = []
+  const now = Date.now()
+  for (const id of names) {
+    const projectDir = path.join(projectsDir, id)
+    let project
+    try { project = JSON.parse(await fs.readFile(path.join(projectDir, 'PROJECT.json'), 'utf8')) } catch { continue }
+    if (!project || project.status !== 'active') continue
+    const electionState = project.election || {}
+    if (electionState.phase !== 'integrating') continue
+    const plannerClient = String(project.planner_client || '')
+    if (!plannerClient) continue
+    const sealedAt = Date.parse(electionState.sealed_at || '')
+    if (!Number.isFinite(sealedAt) || now - sealedAt < WAKE_AFTER_SEAL_MS) continue
+    // planner 客户端还有活着的 agent 就不打扰
+    let agents = []
+    try { agents = (await fs.readdir(path.join(projectDir, 'agents'))).filter((f) => f.endsWith('.json')) } catch { continue }
+    let live = false
+    for (const file of agents) {
+      try {
+        const agent = JSON.parse(await fs.readFile(path.join(projectDir, 'agents', file), 'utf8'))
+        if (String(agent.client || '') !== plannerClient) continue
+        const seen = Date.parse(agent.last_seen || '')
+        if (Number.isFinite(seen) && now - seen < WAKE_IDLE_MS) { live = true; break }
+      } catch { /* skip */ }
+    }
+    if (live) continue
+    const client = (config.clients || {})[plannerClient]
+      || (config.clients || {})[plannerClient.replaceAll('-', '_')]
+    if (!client || client.method !== 'cli' || !(client.launch && client.launch.command)) continue
+    const key = `${id}:${electionState.round || 1}`
+    const record = state[key] || { count: 0, last_at: 0 }
+    if (record.count >= WAKE_LIMIT) continue
+    if (now - Number(record.last_at || 0) < WAKE_MIN_INTERVAL_MS) continue
+    const goal = String(project.name || (project.goal && project.goal.statement) || '').trim()
+    if (!goal) continue
+    const cwd = await clientCwdFromEvents(projectDir, plannerClient)
+    try {
+      await injectViaCli(client, `/agent-swarm ${goal}`, {
+        workdir: cwd || home,
+        traceId: `wake-${Date.now()}`,
+        clientId: plannerClient,
+        onPhase: () => {},
+      })
+      state[key] = { count: record.count + 1, last_at: now, goal, cwd: cwd || null }
+      woke.push({ project: id, client: plannerClient, round: electionState.round || 1 })
+    } catch { /* 唤醒失败留待下一轮 */ }
+  }
+  if (woke.length) await writeWakeState(dataDir, state)
+  return woke
+}
+
+/**
+ * 宿主侧竞选推进器：一次性 CLI 跑完就退出，而选举的 tick 只在 enter/status 时发生，
+ * 没有活着的 agent 时截止时间与 15 分钟上限永远不会触发。这里定期推进 + 唤醒 planner。
+ */
+export async function advanceElections({ home, dataDir } = {}) {
   const root = home || resolveHome()
   const projectsDir = path.join(root, 'projects')
   const advanced = []
   let names = []
-  try { names = await fs.readdir(projectsDir) } catch { return { advanced } }
+  try { names = await fs.readdir(projectsDir) } catch { return { advanced, woke: [] } }
   for (const id of names) {
     const projectFile = path.join(projectsDir, id, 'PROJECT.json')
     let project
     try { project = JSON.parse(await fs.readFile(projectFile, 'utf8')) } catch { continue }
     if (!project || project.status !== 'active') continue
     const electionState = project.election || {}
-    if (!['campaign', 'vote'].includes(electionState.phase)) continue
+    if (!['campaign', 'vote', 'integrating'].includes(electionState.phase)) continue
     try {
       await runSkill('swarm.py', ['election', 'status', '--project', id], { home: root, timeoutMs: 60000 })
       advanced.push(id)
     } catch { /* 单个项目推进失败不影响其它项目 */ }
   }
-  return { advanced }
+  let woke = []
+  try {
+    const config = await loadConfig(dataDir || resolveHome())
+    woke = await wakePlanners({ home: root, dataDir: dataDir || resolveHome(), config })
+  } catch { /* 唤醒失败不影响推进 */ }
+  return { advanced, woke }
 }
 
 export async function dispatch({ goal, workdir, targets, dryRun = false, initiator = 'dsh', trace: presetTrace = null }) {

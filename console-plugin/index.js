@@ -12,7 +12,7 @@
 import http from 'node:http'
 
 import { createApi } from './host/api.js'
-import { advanceElections } from './host/console.js'
+import { advanceElections, dataDir } from './host/console.js'
 import { setHostContext } from './host/dsh-native.js'
 import { resolveHome } from './host/swarm.js'
 
@@ -90,7 +90,7 @@ export function apply(ctx) {
     const timer = setInterval(() => {
       if (running) return
       running = true
-      advanceElections({ home })
+      advanceElections({ home, dataDir: dataDir() })
         .catch(() => {})
         .finally(() => { running = false })
     }, ELECTION_TICK_MS)

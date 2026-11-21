@@ -141,6 +141,9 @@ export function defaultClients() {
       // 非交互参数：-p/--print 跑单轮；--dangerously-skip-permissions 自动批准全部工具权限。
       launch: { command: 'agy', arguments: ['-p', '{prompt}'] },
       permission: { args: ['--dangerously-skip-permissions'] },
+      // agy 走本地代理 + 自带工具循环，实测入群明显慢于其它 CLI（分钟级），
+      // 默认 120s 验证窗会把它判成 JOIN_TIMEOUT（其实它在跑）。
+      verify_seconds: 600,
     },
     doubao: {
       display_name: '豆包', method: 'cdp', enabled: false, port: 9334,

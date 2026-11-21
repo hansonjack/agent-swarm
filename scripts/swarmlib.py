@@ -2507,10 +2507,27 @@ def read_agent(pdir, agent_id):
     return read_json(path)
 
 
+# 客户端自报名字的别名：大小写/产品名不同也要归到契约 client 上。
+# 实测：agy（Antigravity CLI）自报的名字不是字面 "agy"，被 normalize_client 压成
+# "other"，导致派发侧按目标 client 校验一直 JOIN_TIMEOUT（其实它 2 秒就入群了）。
+CLIENT_ALIASES = {
+    "agy": "agy",
+    "antigravity": "agy",
+    "anti-gravity": "agy",
+    "anti_gravity": "agy",
+    "antigravity-cli": "agy",
+    "agy-cli": "agy",
+}
+
+
 def normalize_client(client):
     """Map an arbitrary --client value onto the contract client enum."""
-    if client in CLIENTS:
-        return client
+    raw = str(client or "").strip().lower()
+    if not raw:
+        return "other"
+    raw = CLIENT_ALIASES.get(raw, raw)
+    if raw in CLIENTS:
+        return raw
     return "other"
 
 
