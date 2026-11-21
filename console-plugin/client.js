@@ -1452,10 +1452,11 @@ window.__ModuleLoader__.load({
           h(Table, {
             columns: [['detector', '检测器'], ['count', '次数'], ['clients', '客户端'], ['hint', '建议']],
             rows: report.findings.map((finding) => ({ ...finding,
-              // 归一 client 名（claude_code / claude-code 是同一台机器）
-              clients: (finding.clients || [])
+              // 归一 client 名并**去重**：claude_code / claude-code 归一后是同一个，
+              // 直接 join 会出现「opencode, pi, claude-code, claude-code」这种重复。
+              clients: Array.from(new Set((finding.clients || [])
                 .map((item) => String(item || '').toLowerCase().replaceAll('_', '-'))
-                .filter(Boolean).join(', ') })),
+                .filter(Boolean))).join(', ') })),
           })) : null,
         gate ? h('div', { style: styles.card },
           h('strong', null, `门禁：${gate.ok ? '全部通过' : '有失败项'}`),
