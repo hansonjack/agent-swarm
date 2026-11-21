@@ -267,6 +267,15 @@ window.__ModuleLoader__.load({
       return full.length >= 19 ? full.slice(11, 19) : full
     }
 
+    // 非当天的时间要带日期，否则「两天前 22:42」会显示成「22:42:48」像未来时间。
+    function fmtDayClock(value) {
+      const full = fmtTime(value)
+      return full.length >= 16 ? full.slice(5, 16) : full
+    }
+
+    // 与 host/cli-check.js 的 CLI_CHECK_TTL_MS 保持一致（1h）。
+    const CLI_CHECK_TTL_MS = 60 * 60 * 1000
+
     function person(agentId, client) {
       if (!agentId) return '—'
       return client ? `${client} / ${agentId}` : String(agentId)
@@ -1003,9 +1012,19 @@ window.__ModuleLoader__.load({
       useEffect(() => { load() }, [])
       if (error) return h('div', { style: { color: '#b3261e' } }, error)
       if (!data) return h('div', null, busy ? '检测中…' : '加载中…')
+      // 有效可注入 = 宿主判定可注入 且（非 CLI 或自检未过期）。
+      // 表头必须用同一口径，否则会出现「5/10 可注入」但表格里 4 个是「需重测」。
+      const staleOf = (clientId) => {
+        const entry = checks && checks.checks ? checks.checks[clientId] : null
+        if (!entry || !entry.checked_at) return false
+        const age = Date.now() - Date.parse(entry.checked_at)
+        return Number.isFinite(age) && age > CLI_CHECK_TTL_MS
+      }
+      const injectableNow = (client) =>
+        client.method === 'cli' && staleOf(client.id) ? false : Boolean(client.injectable)
       return h('div', { style: styles.card },
         h('div', { style: styles.row },
-          h('strong', null, `环境健康（${data.clients.filter((client) => client.injectable).length}/${data.clients.length} 可注入）`),
+          h('strong', null, `环境健康（${data.clients.filter(injectableNow).length}/${data.clients.length} 可注入）`),
           h('button', { style: styles.ghost, onClick: load, disabled: busy }, busy ? '检测中…' : '重新检测')),
         h('div', { style: { opacity: 0.65, fontSize: 12 } },
           'CLI 客户端必须通过「--version 真跑」自检才允许分发；未通过/过期会被分发闸门拦截。'),
@@ -1023,7 +1042,14 @@ window.__ModuleLoader__.load({
             ...client,
             installed: client.installed ? '是' : '否',
             port_open: client.port ? (client.port_open ? '通' : '未开') : '—',
-            injectable: client.injectable ? '是' : '否',
+            injectable: (() => {
+              // 自检超过 TTL（1h）时，面板不能继续显示「可注入」：实测两天前的
+              // 自检记录仍显示「是」，而健康页只显示时刻（22:42:48）看不出已过期。
+              const entry = checks && checks.checks ? checks.checks[client.id] : null
+              const age = entry && entry.checked_at ? Date.now() - Date.parse(entry.checked_at) : Infinity
+              if (client.method === 'cli' && entry && age > CLI_CHECK_TTL_MS) return '需重测'
+              return client.injectable ? '是' : '否'
+            })(),
             reason: client.reason || (client.surface ? 'surface ok' : ''),
           cli_version: (() => {
             const entry = checks && checks.checks ? checks.checks[client.id] : null
@@ -1032,6 +1058,14 @@ window.__ModuleLoader__.load({
             const smoke = stages.smoke || entry.smoke || null
             const version = stages.version || entry.version || null
             const when = entry.checked_at ? fmtClock(entry.checked_at) : ''
+            // 时间要带日期：两天前的自检只显示「22:42:48」看起来像今天/未来。
+            const stale = entry.checked_at
+              ? Date.now() - Date.parse(entry.checked_at) > CLI_CHECK_TTL_MS : false
+            const whenLabel = entry.checked_at
+              ? (new Date(entry.checked_at).toDateString() === new Date().toDateString()
+                ? when : fmtDayClock(entry.checked_at))
+              : ''
+            const staleSuffix = stale ? '（已过期，分发前会重测）' : ''
             // 版本号必须来自 `--version` 的输出；smoke 的 output 是哨兵文本
             // （AGENT_SWARM_CLI_OK），以前优先取 smoke → 面板显示「vAGENT_SWARM_CLI_OK」。
             const rawVersion = String((version && version.output) || '').split('\n')[0].trim()
@@ -1042,16 +1076,16 @@ window.__ModuleLoader__.load({
                 : (/\d+\.\d+/.test(rawVersion) ? 'v' + rawVersion : rawVersion))
               : ''
             if (smoke && smoke.ok) {
-              return (shownVersion ? shownVersion + ' · ' : '') + '真跑通过 ' + when
+              return (shownVersion ? shownVersion + ' · ' : '') + '真跑通过 ' + whenLabel + staleSuffix
             }
             if (version && version.ok) {
-              return (shownVersion ? shownVersion + ' · ' : '') + '版本通过（未真跑） ' + when
+              return (shownVersion ? shownVersion + ' · ' : '') + '版本通过（未真跑） ' + whenLabel + staleSuffix
             }
             const why = (smoke && (smoke.reason || smoke.exit_code))
               || (version && (version.reason || version.exit_code))
               || (client.installed ? '未通过' : '未安装')
             // 未安装的 CLI 直接说「未安装」，别把 SPAWN_ERROR 这种内部码甩给用户。
-            return '自检失败: ' + (client.installed ? why : '未安装') + ' ' + when
+            return '自检失败: ' + (client.installed ? why : '未安装') + ' ' + whenLabel
           })(),
           })),
         }))
