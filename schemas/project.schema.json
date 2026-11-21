@@ -164,7 +164,8 @@
             "sealed",
             "integrating",
             "execution",
-            "off"
+            "off",
+            "aborted"
           ]
         },
         "round": {
@@ -189,8 +190,74 @@
         "opened_at": {
           "type": "string",
           "format": "date-time"
+        },
+        "aborted_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "abort_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extensions": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "expected_clients": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "quorum": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "campaign_window_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "vote_hard_deadline": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resumed_at": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
+    },
+    "paused_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "paused_at": {
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "definitions": {

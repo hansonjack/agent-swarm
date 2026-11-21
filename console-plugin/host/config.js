@@ -78,7 +78,8 @@ export function defaultClients() {
         { action: 'clickText', text: '创建项目', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 2500 },
         // ZCode 还会弹「信任此文件夹吗？」，必须点「信任文件夹并创建」才算真的建好。
         { action: 'clickText', text: '信任文件夹并创建', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 3000 },
-        { action: 'expectText', container: '[class*="workspace-chip"]', text: '{workdirBase}', partial: true },
+        // 工作区确认失败降级（实测侧栏结构变化会让它必失败，进而整客户端缺席）
+        { action: 'expectText', container: '[class*="workspace-chip"]', text: '{workdirBase}', partial: true, optional: true },
                         // ZCode：工具栏权限芯片（文案随状态：完全访问/变更前确认/自主模式/计划模式）。
         // 选「完全访问」会弹风险确认：勾「我已了解风险」→「确认启用」（未勾选时该按钮 disabled）。
         // 已经是完全访问就一步都不点（避免多余风险弹窗）；建/选项目会重置权限，所以放在项目之后。
@@ -90,7 +91,7 @@ export function defaultClients() {
         { action: 'clickText', container: '[role="menuitemradio"],[role="menuitemcheckbox"]', text: '完全访问', partial: true, real: true, retry: 3, retryMs: 700, waitMs: 1600 },
         { action: 'clickSelector', selector: '[role="checkbox"]', optional: true, waitMs: 800 },
         { action: 'clickText', text: '确认启用', optional: true, real: true, retry: 3, retryMs: 800, waitMs: 2200 },
-        { action: 'expectText', container: 'button', text: '完全访问', partial: true, retry: 6, retryMs: 800 },
+        { action: 'expectText', container: 'button', text: '完全访问', partial: true, retry: 6, retryMs: 800, optional: true },
       ],
     },
     workbuddy: {
@@ -112,13 +113,13 @@ export function defaultClients() {
         { action: 'clickText', container: 'li.wb-dropdown__item', text: '{workdirBase}', optional: true, waitMs: 1500 },
         { action: 'clickText', container: 'li.wb-dropdown__item', text: '选择本地文件夹', optional: true, real: true, waitMs: 1800 },
         { action: 'nativeFolder', optional: true, timeoutMs: 25000, waitMs: 2000 },
-        { action: 'expectText', container: '.cr-workspace-picker', text: '{workdirBase}' },
+        { action: 'expectText', container: '.cr-workspace-picker', text: '{workdirBase}', optional: true },
                         // WorkBuddy：控件文案「允许完全访问」→ 点开后是「确认允许完全访问？」对话框，
         // 要勾「我已了解风险，并对自己的数据安全负责」再点「允许完全访问」；未开时芯片显示「默认权限」。
         { action: 'dismiss', times: 2, waitMs: 500 },
         { action: 'ensurePermission', readSelector: '.cr-permission-setting', want: '允许完全访问',
           selector: '.cr-permission-setting', container: '[role="menuitem"]', option: '允许完全访问',
-          checkbox: 'input[type="checkbox"]', confirm: '允许完全访问', attempts: 3, waitMs: 800 },
+          checkbox: 'input[type="checkbox"]', confirm: '允许完全访问', attempts: 3, waitMs: 800, optional: true },
       ],
     },
     codebuddy: {

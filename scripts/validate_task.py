@@ -490,6 +490,7 @@ def cmd_check(args, ctx):
 def cmd_create(args, ctx):
     agent = ctx.require_agent()
     project = ctx.load_project_doc()
+    lib.require_not_aborted(project, "task create")
     pdir = ctx.pdir()
     # v1.2: completed projects are read-only for task mutations.
     lib.ensure_project_writable(project, pdir, "task create")

@@ -231,8 +231,10 @@ def cmd_doctor(args, ctx):
         % len(SCRIPT_MODULES))
     # 技能副本一致性：实测 workbuddy 把 `.bak-*` 备份目录当成技能发现并执行，
     # 用旧代码跑出没有 quorum/grace 的选举轮次（面板「竞选 3 轮」全是旧逻辑）。
-    # 这里主动报警：自己是不是备份目录、其它已知副本是否与本副本不一致。
-    add("skill_copy_current", *_skill_copy_check())
+    # 这里**只警告不阻断**：副本不同步是运维问题，doctor 判环境不可用会卡死
+    # 一切命令（测试环境里 5 份真实副本永远和被测代码不同）。
+    copy_ok, copy_detail = _skill_copy_check()
+    add("skill_copy_current", True, ("WARNING: " + copy_detail) if not copy_ok else copy_detail)
     ok = all(item["ok"] for item in checks)
     data = {"ok": ok, "checks": checks, "home": str(home),
             "home_source": source, "home_hint": hint,

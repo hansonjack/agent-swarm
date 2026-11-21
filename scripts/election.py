@@ -294,6 +294,11 @@ def read_dispatch_roster(pdir, project: dict, pol: dict) -> list[str]:
         if ts is None or now_ts - ts > ttl:
             continue
         clients = sorted({canonical_client(item) for item in (row.get("clients") or []) if item})
+        # 派发失败的客户端不该还能拉高法定人数：控制台把失败写进 row.failed，
+        # 这里从应到名单里剔除（实测 7 个里 2 个 prepare 失败，quorum=5 天然凑不齐）。
+        failed = {canonical_client(item) for item in (row.get("failed") or []) if item}
+        if failed:
+            clients = [item for item in clients if item not in failed]
         if clients and ts > best_ts:
             best, best_ts = clients, ts
     return best
@@ -1134,6 +1139,37 @@ def _seal_locked(pdir, project: dict, agent: str, client: str, session_id: str,
     return result
 
 
+def _abort_planner_unavailable(pdir, project: dict, agent: str, client: str,
+                               session_id: str, config: dict, now) -> dict:
+    """integrating 阶段重选次数用尽仍没有活的 planner：终止项目，别无限重试。"""
+    election = read_election(pdir)
+    if not election:
+        return {}
+    now_iso = _iso(_now(now))
+    election["phase"] = PHASE_ABORTED
+    election["aborted_at"] = now_iso
+    election["abort_reason"] = "PLANNER_UNAVAILABLE"
+    version = int(election.get("version") or 0)
+    election["version"] = version + 1
+    lib.write_json_versioned(election_path(pdir, election.get("round")), election, version)
+    fresh = _read_project(pdir)
+    reason = ("planner unavailable: round %s planner %s never came back after %ss; "
+              "project paused instead of looping re-elections"
+              % (election.get("round"), fresh.get("planner_client") or "-",
+                 election.get("sealed_at") or "?"))
+    fresh["status"] = "paused"
+    fresh["paused_reason"] = reason
+    _update_project_election(fresh, election)
+    _write_project(pdir, fresh)
+    _emit(pdir, fresh, agent, client, session_id, "election.quorum_failed",
+          reason,
+          details={"round": election.get("round"),
+                   "reason": "PLANNER_UNAVAILABLE",
+                   "planner_client": fresh.get("planner_client")},
+          config=config)
+    return election
+
+
 def _hold_for_quorum(pdir, project: dict, election: dict, agent: str, client: str,
                      session_id: str, config: dict, now, candidates: list[str],
                      joined: list[str], quorum: int) -> str:
@@ -1155,6 +1191,16 @@ def _hold_for_quorum(pdir, project: dict, election: dict, agent: str, client: st
     campaign_deadline = lib.ts_add(lib.ts_str(now_dt), until - now_ts)
     vote_deadline = lib.ts_add(campaign_deadline, int(pol["vote_window_seconds"]))
     expected = [canonical_client(item) for item in (election.get("expected_clients") or [])]
+    # 派发还在进行：失败/跳过的客户端会陆续写进 roster.failed，法定人数跟着收缩，
+    # 否则一个 prepare 失败的客户端会让 quorum 永远够不到。
+    refreshed = read_dispatch_roster(pdir, project, pol)
+    if refreshed and sorted(refreshed) != sorted(expected):
+        expected = refreshed
+        new_quorum = quorum_for(len(expected), pol)
+        election["expected_clients"] = expected
+        if new_quorum:
+            election["quorum"] = new_quorum
+            quorum = new_quorum
     missing = [item for item in expected if item not in candidates]
     election["campaign_deadline"] = campaign_deadline
     election["vote_deadline"] = vote_deadline
@@ -1229,6 +1275,12 @@ def _advance_locked(pdir, project: dict, agent: str, client: str, session_id: st
         sealed = _epoch(election.get("sealed_at"))
         if sealed is not None and now_ts - sealed < grace:
             return election
+        # 止损：已经用完重选轮次仍然没有活着的 planner（probe/一次性会话常见），
+        # 不要无限「重选举→fallback」循环把推进器拖死，直接终止并说明原因。
+        pol = policy_for_project(config, project)
+        if int(election.get("round") or 1) >= int(pol["max_rounds"]):
+            return _abort_planner_unavailable(pdir, project, agent, client,
+                                              session_id, config, now)
         return _reelect_locked(pdir, project, agent, client, session_id,
                                config, now)
     if phase_value == PHASE_CAMPAIGN:
@@ -1339,21 +1391,27 @@ def open_election(pdir, project: dict, agent: str, client: str, session_id: str,
             return existing
         round_no = 1
         now = lib.now_utc()
+        # 应到名单（分发时控制台落的记录）：有名单才有法定人数。
+        roster = read_dispatch_roster(pdir, fresh, pol)
+        # 竞选窗口必须容得下「串行派发 + CLI 冷启动」：实测 7 个客户端派发要 8 分钟，
+        # 固定 120s 窗口内根本不可能凑齐 quorum。按应到数自适应（每客户端约 30s）。
+        window = int(pol["campaign_window_seconds"])
+        if roster:
+            window = max(window, min(int(pol["campaign_max_seconds"]), 30 * len(roster)))
         election = {
             "round": round_no,
             "phase": PHASE_CAMPAIGN,
             "opened_by": agent,
             "opened_client": safe_client(client),
             "opened_at": _iso(now),
-            "campaign_deadline": lib.ts_add(lib.ts_str(now), pol["campaign_window_seconds"]),
+            "campaign_deadline": lib.ts_add(lib.ts_str(now), window),
             "vote_deadline": lib.ts_add(
                 lib.ts_str(now),
-                pol["campaign_window_seconds"] + pol["vote_window_seconds"]),
+                window + pol["vote_window_seconds"]),
+            "campaign_window_seconds": window,
             "policy": pol,
             "version": 1,
         }
-        # 应到名单（分发时控制台落的记录）：有名单才有法定人数。
-        roster = read_dispatch_roster(pdir, fresh, pol)
         if len(roster) >= 2:
             election["expected_clients"] = roster
             election["quorum"] = quorum_for(len(roster), pol)

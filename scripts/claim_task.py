@@ -552,6 +552,7 @@ def cmd_transfer_gate(args, ctx):
 def cmd_claim(args, ctx):
     agent = ctx.require_agent()
     project = ctx.load_project_doc()
+    lib.require_not_aborted(project, "claim")
     pdir = ctx.pdir()
     config = ctx.config
     takeover = bool(getattr(args, "takeover", False))

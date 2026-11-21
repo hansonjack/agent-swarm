@@ -343,9 +343,33 @@ async function recordDispatchRoster(home, { goal, clients, trace }) {
     trace,
     goal: String(goal || '').trim().replace(/\s+/g, ' '),
     clients: [...clients],
+    // 派发过程中失败的客户端会写进这里：应到名单（以及 quorum）必须跟着收缩，
+    // 否则 prepare 失败/CLI 起不来的客户端会让法定人数永远够不到（实测 7 应到、quorum 5 卡死）。
+    failed: [],
     created_at: nowIso(),
   })
   await fs.mkdir(path.dirname(file), { recursive: true })
+  const temp = `${file}.${process.pid}.tmp`
+  await fs.writeFile(temp, JSON.stringify({ dispatches: rows.slice(-20) }, null, 2), 'utf8')
+  await fs.rename(temp, file)
+}
+
+/** 把某个客户端标记为派发失败：技能侧竞选等待时据此收缩 expected/quorum。 */
+async function markRosterClientFailed(home, { trace, clientId, reason }) {
+  const file = path.join(home, 'dispatch', 'latest.json')
+  let rows = []
+  try {
+    const doc = JSON.parse(await fs.readFile(file, 'utf8'))
+    rows = Array.isArray(doc) ? doc : (Array.isArray(doc && doc.dispatches) ? doc.dispatches : [])
+  } catch { return }
+  if (!rows.length) return
+  // 优先匹配本次 trace，老数据没有 trace 时退回最后一条。
+  const target = [...rows].reverse().find((row) => row && row.trace === trace) || rows[rows.length - 1]
+  if (!target) return
+  const failed = new Set(target.failed || [])
+  failed.add(clientId)
+  target.failed = [...failed]
+  target.failed_reasons = Object.assign({}, target.failed_reasons || {}, { [clientId]: reason || 'DISPATCH_FAILED' })
   const temp = `${file}.${process.pid}.tmp`
   await fs.writeFile(temp, JSON.stringify({ dispatches: rows.slice(-20) }, null, 2), 'utf8')
   await fs.rename(temp, file)
@@ -639,6 +663,11 @@ export function readTickerStats() {
 }
 
 const TICK_WINDOW_MS = 90000       // 截止时间在 90s 内才需要推进
+const INTEGRATING_TICK_MIN_MS = 120000  // integrating 项目最多 2 分钟推进一次
+const STATUS_CONCURRENCY = 4            // election status 并行度
+const MAX_PROJECTS_PER_TICK = 24
+const INTEGRATING_LAST = new Map()      // projectId -> last tick ms
+let INJECTION_IN_FLIGHT = false
 
 /** 是否需要为这个项目跑一次 tick（省掉没必要的 python 进程）。 */
 export function needsTick(electionState, now) {
@@ -664,7 +693,9 @@ export async function advanceElections({ home, dataDir } = {}) {
     return { advanced, woke: [], nudged: [] }
   }
   const now = Date.now()
+  const jobs = []
   for (const id of names) {
+    if (jobs.length >= MAX_PROJECTS_PER_TICK) { skipped.push(id); continue }
     const projectFile = path.join(projectsDir, id, 'PROJECT.json')
     let project
     try { project = JSON.parse(await fs.readFile(projectFile, 'utf8')) } catch { continue }
@@ -674,6 +705,18 @@ export async function advanceElections({ home, dataDir } = {}) {
     const backoff = TICKER_BACKOFF.get(id)
     if (backoff && backoff.retry_at > now) { skipped.push(id); continue }
     if (!needsTick(electionState, now)) { skipped.push(id); continue }
+    // 卡在 integrating 的项目以前每轮都被推进（advanced 每轮固定 +3，永不结束）：
+    // 限流到 2 分钟一次，并且由技能侧在重选轮次用尽后终止项目。
+    if (electionState.phase === 'integrating') {
+      const last = INTEGRATING_LAST.get(id) || 0
+      if (now - last < INTEGRATING_TICK_MIN_MS) { skipped.push(id); continue }
+      INTEGRATING_LAST.set(id, now)
+    }
+    jobs.push(id)
+  }
+  const statusStartedAt = Date.now()
+  const runStatus = async (id) => {
+    const backoff = TICKER_BACKOFF.get(id)
     try {
       await runSkill('swarm.py', ['election', 'status', '--project', id], { home: root, timeoutMs: 60000 })
       advanced.push(id)
@@ -684,27 +727,43 @@ export async function advanceElections({ home, dataDir } = {}) {
       TICKER_BACKOFF.set(id, { errors: failures, retry_at: now + Math.min(600000, 60000 * failures) })
     }
   }
-  const stateDir = dataDir || resolveHome()
-  let woke = []
-  let nudged = []
-  try {
-    const config = await loadConfig(stateDir)
-    const state = await readWakeState(stateDir)
-    woke = await wakePlanners({ home: root, config, state })
-    nudged = await nudgeMissingCandidates({ home: root, config, state })
-    // 投票期补投票：候选客户端交完方案常已退出，没人回来投票。
-    nudged = nudged.concat(await nudgeMissingVoters({ home: root, config, state }))
-    if (woke.length || nudged.length) await writeWakeState(stateDir, state)
-  } catch { /* 唤醒/补发失败不影响推进 */ }
+  // 并行推进（实测串行时 5 个项目就要 2-5s，叠加注入会到 155s）。
+  for (let index = 0; index < jobs.length; index += STATUS_CONCURRENCY) {
+    await Promise.all(jobs.slice(index, index + STATUS_CONCURRENCY).map(runStatus))
+  }
+  TICKER_STATS.last_status_ms = Date.now() - statusStartedAt
+  // 唤醒/补发是「发消息给客户端」，不再是推进器必须等待的事：放后台跑，
+  // 上一轮没跑完就跳过本轮（实测同步 await 注入把单轮拖到 155 秒）。
+  if (INJECTION_IN_FLIGHT) {
+    TICKER_STATS.inject_skipped = (TICKER_STATS.inject_skipped || 0) + 1
+  } else {
+    INJECTION_IN_FLIGHT = true
+    const injectionStartedAt = Date.now()
+    void (async () => {
+      const stateDir = dataDir || resolveHome()
+      try {
+        const config = await loadConfig(stateDir)
+        const state = await readWakeState(stateDir)
+        const wokeRows = await wakePlanners({ home: root, config, state })
+        let nudgedRows = await nudgeMissingCandidates({ home: root, config, state })
+        // 投票期补投票：候选客户端交完方案常已退出，没人回来投票。
+        nudgedRows = nudgedRows.concat(await nudgeMissingVoters({ home: root, config, state }))
+        if (wokeRows.length || nudgedRows.length) await writeWakeState(stateDir, state)
+        TICKER_STATS.woke += wokeRows.length
+        TICKER_STATS.nudged += nudgedRows.length
+      } catch { /* 唤醒/补发失败不影响推进 */ } finally {
+        TICKER_STATS.last_inject_ms = Date.now() - injectionStartedAt
+        INJECTION_IN_FLIGHT = false
+      }
+    })()
+  }
   TICKER_STATS.runs += 1
   TICKER_STATS.last_run_at = new Date().toISOString()
   TICKER_STATS.last_duration_ms = Date.now() - startedAt
   TICKER_STATS.advanced += advanced.length
   TICKER_STATS.skipped += skipped.length
   TICKER_STATS.errors += errors.length
-  TICKER_STATS.woke += woke.length
-  TICKER_STATS.nudged += nudged.length
-  return { advanced, woke, nudged, skipped, errors }
+  return { advanced, woke: [], nudged: [], skipped, errors }
 }
 
 export async function dispatch({ goal, workdir, targets, dryRun = false, initiator = 'dsh', trace: presetTrace = null }) {
@@ -753,6 +812,7 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
             : 'CLI 自检未通过，已阻止分发（到「健康」页重跑 CLI 自检）',
           evidence: verified }
         await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId, ts: nowIso(), step: 'cli-gate', status: 'failed', reason: verified.reason, evidence: verified })
+        await markRosterClientFailed(home, { trace, clientId, reason: 'CLI_GATE_FAILED' }).catch(() => {})
         continue
       }
       await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: clientId, ts: nowIso(), step: 'cli-gate',
@@ -812,18 +872,22 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
       states[clientId] = { state: 'FAILED', reason: error.code || 'DRIVER_FAILED',
         message: error.message, trace_id: trace }
       mark(clientId, { state: 'failed', detail: error.code || '失败', reason: error.code || 'DRIVER_FAILED', message: error.message })
+      await markRosterClientFailed(home, { trace, clientId, reason: error.code || 'DRIVER_FAILED' }).catch(() => {})
     }
   }
 
   if (!dryRun) {
     // 快照：分发前项目里已存在的 agent（用于排除「老参与者的心跳」被当成本次入群）
     const preexistingAgents = await collectKnownAgentIds(home)
-    // 慢客户端（claude 实测 2~4 分钟）可单独指定 verify_seconds，取最大值。
-    const verifySeconds = Math.max(
-      Number(config.console.verify_timeout_seconds) || 120,
-      ...wanted.map((id) => Number((config.clients[id] && config.clients[id].verify_seconds) || 0)),
-    )
-    const verifyUntil = Date.now() + verifySeconds * 1000
+    // 每个客户端有自己的等待上限：以前取「所有客户端 verify_seconds 的最大值」，
+    // 一个慢客户端（agy/claude 600s）会让整次分发白等 10 分钟（实测 13:14 → 13:22 未结束）。
+    const verifyStartedAt = Date.now()
+    const deadlineOf = (id) => {
+      const client = config.clients[id] || {}
+      const seconds = Number(client.verify_seconds) || Number(config.console.verify_timeout_seconds) || 120
+      return verifyStartedAt + seconds * 1000
+    }
+    const verifyUntil = Math.max(...wanted.map(deadlineOf))
     // All clients must land in the SAME project. The first real agent.joined
     // event after this dispatch defines the canonical project; heartbeats from
     // old projects must not count (Pi was once reported JOINED from a stale
@@ -837,7 +901,19 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
     // 推断归属时已认领的事件，避免一条 join 事件被多个客户端重复使用。
     const claimedEvents = new Set()
     while (Date.now() < verifyUntil) {
-      const pending = Object.entries(states).filter(([, value]) => value.state === 'SENT')
+      const nowTs = Date.now()
+      // 到期的等待者立即定性为超时（不再拖到最后统一判），并按客户端各自的
+      // verify_seconds 收缩派发耗时。
+      for (const [id, value] of Object.entries(states)) {
+        if (value.state !== 'SENT' || nowTs < deadlineOf(id)) continue
+        value.state = 'INPUT_UNCERTAIN'
+        value.reason = 'JOIN_TIMEOUT'
+        mark(id, { state: 'uncertain', detail: '等待入群超时', reason: 'JOIN_TIMEOUT' })
+        await appendJsonl(stepFile, { trace_id: trace, attempt_id: 'A1', client_id: id,
+          ts: nowIso(), step: 'verify', status: 'timeout', reason: 'JOIN_TIMEOUT' })
+        await markRosterClientFailed(home, { trace, clientId: id, reason: 'JOIN_TIMEOUT' }).catch(() => {})
+      }
+      const pending = Object.entries(states).filter(([id, value]) => value.state === 'SENT' && nowTs < deadlineOf(id))
       if (!pending.length) break
       const joins = await recentJoins(home, startedAt - 2000)
       if (!canonicalProject) {

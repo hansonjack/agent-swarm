@@ -2442,6 +2442,26 @@ def count_tasks_by_status(tasks):
     return counts
 
 
+def require_not_aborted(project: dict, action: str = "work") -> None:
+    """终止项目（election aborted）不允许再建任务/认领/规划。
+
+    实测 quorum_failed 后仅剩的客户端继续建了 9 个任务并执行完 —— 终止必须
+    对所有入口生效（enter / validate_task create / claim_task claim）。
+    """
+    election_state = project.get("election") if isinstance(project, dict) else None
+    phase = (election_state or {}).get("phase")
+    if phase == "aborted":
+        raise SwarmError(
+            "PROJECT_ABORTED",
+            "project was aborted by election (%s); %s is blocked until the user "
+            "resumes it with: python scripts/discover_project.py update "
+            "--status active --force --reason <why>"
+            % (project.get("paused_reason") or "quorum not reached", action),
+            EXIT_CONFLICT,
+            {"project_id": project.get("project_id"), "phase": phase,
+             "abort_reason": project.get("paused_reason")})
+
+
 def project_summary(pdir):
     """Counts and health snapshot used by show/list/status."""
     pdir = pathlib.Path(pdir)

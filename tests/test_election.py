@@ -27,6 +27,15 @@ import swarmlib as lib
 import election
 
 
+def _events(pdir):
+    rows = []
+    for path in sorted((pdir / "board" / "events").glob("*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
 class ElectionTests(helpers.SwarmTestCase):
     def setUp(self):
         super().setUp()
@@ -221,6 +230,8 @@ class ElectionTests(helpers.SwarmTestCase):
         doc = election.read_election(pdir, 1)
         self.assertEqual(doc.get("quorum"), 3)
         self.assertEqual(sorted(doc.get("expected_clients") or []), ["dsh", "pi", "zcode"])
+        # 竞选窗口自适应：3 个应到 → max(10, 30*3)=90s（串行派发+CLI 冷启动需要时间）
+        self.assertEqual(doc.get("campaign_window_seconds"), 90)
 
         # 三个人全到场，但只有 dsh 交了方案 → 参选者 1/3，不够
         self.write_platform("dsh", "A-dsh-host", "dsh plan")
@@ -232,8 +243,10 @@ class ElectionTests(helpers.SwarmTestCase):
         self.enter(goal, "A-pi-host", "pi")
         self.tick(11)
         self.assertEqual(self.phase(), "campaign", "三个人到场但只有 1 份方案，不能封盘")
-        self.tick(11)
+        # 自适应窗口 90s：到点后进入 quorum 等待（发出 election.waiting），而不是立刻封盘
+        self.tick(95)
         self.assertEqual(self.phase(), "campaign")
+        self.assertIn("election.waiting", [item.get("type") for item in _events(pdir)])
 
         # zcode、pi 也交方案 → 3/3 参选者到齐，允许封盘
         for client, agent in (("zcode", "A-zcode-host"), ("pi", "A-pi-host")):
@@ -242,7 +255,8 @@ class ElectionTests(helpers.SwarmTestCase):
                 "swarm.py", "election", "platform", "--file",
                 str(self.home / ("platform-%s.json" % client)),
                 agent=agent, client=client, project=self.project), "swarm")
-        self.tick(61)
+        # 窗口已自适应为 90s：一次跨过竞选+投票窗口即可封盘
+        self.tick(200)
         self.assertEqual(self.phase(), "integrating")
 
         result = election.read_result(pdir, 1)
@@ -265,6 +279,76 @@ class ElectionTests(helpers.SwarmTestCase):
         doc2 = election.read_election(pdir, 2)
         self.assertEqual(doc2.get("quorum"), 3)
         self.assertEqual(sorted(doc2.get("expected_clients") or []), ["dsh", "pi", "zcode"])
+
+    def test_roster_failed_shrinks_quorum(self):
+        """派发失败的客户端要从应到名单剔除：否则 quorum 永远够不到（实盘 7 应到里 2 个失败）。"""
+        goal = "roster failed shrink"
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.home / "dispatch").mkdir(parents=True, exist_ok=True)
+        (self.home / "dispatch" / "latest.json").write_text(json.dumps({
+            "dispatches": [{
+                "trace": "T-shrink", "goal": goal,
+                "clients": ["dsh", "zcode", "pi"], "failed": ["pi"], "created_at": stamp,
+            }],
+        }), encoding="utf-8")
+        self.enter(goal, "A-dsh-host", "dsh")
+        pdir = lib.project_dir(self.home, self.project)
+        doc = election.read_election(pdir, 1)
+        self.assertEqual(sorted(doc.get("expected_clients") or []), ["dsh", "zcode"])
+        self.assertEqual(doc.get("quorum"), 2)
+        # 2 个参选者到齐即可封盘（pi 不在应到名单里）
+        for client, agent in (("dsh", "A-dsh-host"), ("zcode", "A-zcode-host")):
+            if client == "zcode":
+                self.enter(goal, agent, client)
+            self.write_platform(client, agent, client + " plan")
+            self.ok(self.election_cli(
+                "swarm.py", "election", "platform", "--file",
+                str(self.home / ("platform-%s.json" % client)),
+                agent=agent, client=client, project=self.project), "swarm")
+        self.tick(200)
+        self.assertEqual(self.phase(), "integrating")
+
+    def test_abort_blocks_work_until_force_resume(self):
+        """aborted 项目必须硬门禁：enter/建任务被拒；恢复必须 --force。"""
+        goal = "abort enforcement"
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.home / "dispatch").mkdir(parents=True, exist_ok=True)
+        (self.home / "dispatch" / "latest.json").write_text(json.dumps({
+            "dispatches": [{
+                "trace": "T-abort", "goal": goal,
+                "clients": ["dsh", "zcode", "pi"], "created_at": stamp,
+            }],
+        }), encoding="utf-8")
+        self.enter(goal, "A-dsh-host", "dsh")
+        self.tick(901)
+        self.assertEqual(self.phase(), "aborted")
+
+        entry = self.enter(goal, "A-dsh-host", "dsh")
+        self.assertEqual(entry.get("action"), "paused")
+        self.assertEqual(entry.get("wait_status"), "project_aborted")
+        draft = self.write_json("draft-abort.json", {
+            "title": "should be blocked", "type": "operations",
+            "objective": "blocked by aborted project",
+            "outputs": ["artifacts/blocked.md"],
+            "acceptance_criteria": ["never created"],
+            "required_capabilities": ["operations"],
+        })
+        created = self.cli("validate_task.py", "create", "--file", str(draft),
+                           agent="A-dsh-host", project=self.project)
+        self.assertEqual(created.returncode, lib.EXIT_CONFLICT)
+        self.assertEqual(created.parse()["error"]["code"], "PROJECT_ABORTED")
+        refused = self.cli("discover_project.py", "update", "--status", "active",
+                           "--reason", "try resume", agent="A-dsh-host",
+                           project=self.project)
+        self.assertEqual(refused.returncode, lib.EXIT_CONFLICT)
+        resumed = self.cli("discover_project.py", "update", "--status", "active",
+                           "--reason", "user resume", "--force",
+                           agent="A-dsh-host", project=self.project)
+        self.ok(resumed, "discover_project")
+        project = lib.load_project(self.home, self.project)
+        self.assertEqual(election.phase(project), election.PHASE_OFF)
+        entry2 = self.enter(goal, "A-dsh-host", "dsh")
+        self.assertNotEqual(entry2.get("wait_status"), "project_aborted")
 
     def test_quorum_timeout_stops_project(self):
         """等满上限（15 分钟）仍不足 >2/3：终止项目并报错，绝不降级封盘。"""

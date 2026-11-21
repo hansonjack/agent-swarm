@@ -1346,6 +1346,69 @@ def _enter_completed(home, pdir, project_id, agent, ctx, goal_key,
     return lib.Result("discover_project.enter", project_id, data, lines)
 
 
+def _enter_blocked(home, pdir, project_id, agent, ctx, goal_key, name,
+                   matched_by, matched_project_id, goal_similarity,
+                   client_capacity, requested_task, strategy, seed, top_k,
+                   reason):
+    """项目已终止（人数不足 / planner 不可用）：不再创建/认领任务，让客户端收尾。
+
+    实测：quorum_failed 后只剩一个客户端在场，它继续建了 9 个任务并执行完——
+    终止必须对所有客户端生效，否则用户看到的是「说终止了其实还在烧」。
+    """
+    _, board = _board_snapshot(pdir)
+    project = lib.load_project(home, project_id)
+    nudge = {
+        "kind": "aborted",
+        "text": "项目已终止（%s）：不要创建/认领任务，结束并报告；"
+                "需继续请用户显式 update --status active --force"
+                % (reason or "election aborted"),
+        "since_seconds": _enter_idle_seconds(pdir),
+    }
+    data = {
+        "action": "paused",
+        "home": str(home),
+        "project_id": project_id,
+        "goal_key": project.get("goal_key") or goal_key,
+        "agent_id": agent,
+        "client": ctx.client,
+        "first_entrant": lib.first_entrant(project),
+        "is_first_entrant": lib.is_first_entrant(project, agent),
+        "needs_plan": False,
+        "goal": _goal_payload(project),
+        "peers": _enter_peers(pdir, agent),
+        "board": board,
+        "candidates": [],
+        "claimed": None,
+        "claim_errors": [],
+        "recent_events": _enter_recent_events(pdir),
+        "wait_status": "project_aborted",
+        "abort_reason": project.get("paused_reason") or reason,
+        "waited_seconds": 0.0,
+        "poll_cycles": 0,
+        "takeover_ready": [],
+        "pick": _pick_payload(strategy, seed, top_k, None, []),
+        "planning": lib.planning_payload(None, agent),
+        "matched_by": matched_by,
+        "matched_project_id": matched_project_id,
+        "goal_similarity": round(float(goal_similarity), 6),
+        "client_capacity": client_capacity,
+        "requested_task_id": requested_task,
+        "task_assignment": None,
+        "deadline": lib.deadline_state(project),
+        "project_status": project.get("status"),
+        "stalled": False,
+        "orphaned_claims": lib.orphaned_claims(pdir),
+        "nudge": nudge,
+    }
+    lines = [
+        "paused project %s (%s)" % (project_id, name),
+        "agent=%s client=%s needs_plan=False wait_status=project_aborted" % (agent, ctx.client),
+        "aborted: %s" % data["abort_reason"],
+        "nudge (aborted): %s" % nudge["text"],
+    ]
+    return lib.Result("discover_project.enter", project_id, data, lines)
+
+
 def _project_metrics(home, project):
     pdir = lib.project_dir(home, project["project_id"])
     tasks = lib.all_tasks(pdir)
@@ -1993,6 +2056,15 @@ def cmd_enter(args, ctx):
             home, pdir, project_id, agent, ctx, goal_key, matched_by,
             matched_project_id, goal_similarity, client_capacity,
             requested_task, strategy, seed, top_k, name)
+    # 终止项目对客户端是硬门禁：quorum_failed / planner 不可用之后不能再引到
+    # 「领任务/建任务」——实测终止后仅剩的那个客户端继续建了 9 个任务并跑完。
+    if (fresh_project.get("status") == "paused"
+            and election_mod.phase(fresh_project) == election_mod.PHASE_ABORTED):
+        return _enter_blocked(
+            home, pdir, project_id, agent, ctx, goal_key, name,
+            matched_by, matched_project_id, goal_similarity,
+            client_capacity, requested_task, strategy, seed, top_k,
+            fresh_project.get("paused_reason") or "")
     # F-07: the board/planning/claim code below must not use the entry-time
     # project snapshot; re-resolve after the agent registration above.
     project = fresh_project
@@ -2536,6 +2608,24 @@ def cmd_update(args, ctx):
                      "forced": False})
         updated = dict(current)
         changes = {}
+        # 终止（aborted）项目不能被普通 update 静默重新激活：quorum 失败/planner
+        # 不可用是结论，恢复必须显式 --force（并把选举阶段复位，否则 enter 一直被挡）。
+        resume_from_abort = False
+        if (status == "active" and current.get("status") == "paused"
+                and election_mod.phase(current) == election_mod.PHASE_ABORTED):
+            if not force:
+                raise lib.SwarmError(
+                    "PROJECT_ABORTED",
+                    "project was aborted by election (%s); resume explicitly with "
+                    "update --status active --force"
+                    % (current.get("paused_reason") or "quorum failed"),
+                    lib.EXIT_CONFLICT, {"phase": election_mod.PHASE_ABORTED})
+            resume_from_abort = True
+            election_state = dict(updated.get("election") or {})
+            election_state["phase"] = election_mod.PHASE_OFF
+            election_state["resumed_at"] = lib.ts_str(lib.now_utc())
+            updated["election"] = election_state
+            updated.pop("paused_reason", None)
         if status is not None and status != current.get("status"):
             updated["status"] = status
             changes["status"] = {"from": current.get("status"), "to": status}
