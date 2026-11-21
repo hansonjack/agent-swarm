@@ -1695,6 +1695,12 @@ def _enter_follow_loop(state):
             state["wait_status"] = election_state.get("wait_status")
             if election_state.get("needs_plan"):
                 break
+            # 竞选/投票期不能再傻等：必须先把控制权交回 agent，让它交 platform / 投票。
+            # 实测：follow 循环里 needs_plan=False 且 claimed=None 时会 continue 到底
+            # （最多 600s），agent 根本没机会执行 required_action=submit_platform，
+            # 于是竞选 0 方案、到点终止。
+            if state["wait_status"] in ("campaign", "voting"):
+                break
             if state["claimed"] is None:
                 continue
         if board["tasks"] > 0:

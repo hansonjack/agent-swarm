@@ -2,7 +2,7 @@
 import {
   act, beginDispatchProgress, dispatch, evolutionCollect, evolutionDistribute, evolutionGate,
   listClients, listTasks, newTraceId, overview, readDispatchProgress, readLogs,
-  finishDispatchProgress,
+  finishDispatchProgress, readTickerStats,
 } from './console.js'
 import { loadConfig, saveConfig } from './config.js'
 import { dataDir } from './console.js'
@@ -139,6 +139,8 @@ export function createApi({ ctx, home }) {
     'GET /config': async () => ({ config: await loadConfig(dataDir()) }),
     'POST /config': async (_url, payload) => ({ config: await saveConfig(dataDir(), payload) }),
     'GET /capabilities': async () => ({ ok: true, home }),
+    // 运维可观测：宿主推进器跑了多少轮、推进/跳过/错误数、最近的退避项目。
+    'GET /ticker': async () => readTickerStats(),
     // DSH 原生工作区列表：面板的目录选择器与原生「添加工作区目录」保持一致
     'GET /workspaces': async () => listDshWorkspaces(),
     // CLI 自检：真跑 --version 作为「能运行」的证据；分发前必须通过。

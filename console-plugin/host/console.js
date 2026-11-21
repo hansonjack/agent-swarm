@@ -401,6 +401,8 @@ async function nudgeMissingCandidates({ home, dataDir, config, state }) {
       submitted = (await fs.readdir(path.join(projectDir, 'board', 'election', String(round), 'platforms')))
         .filter((f) => f.endsWith('.json')).map((f) => f.replace(/^platform-/, '').replace(/\.json$/, ''))
     } catch { /* 还没有 platforms 目录 */ }
+    // 参选者已经够法定人数就不补发：多交方案不会改变封盘结果，纯属浪费 token。
+    if (submitted.length >= quorum) continue
     const submittedSet = new Set(submitted.map((name) => String(name).replaceAll('_', '-')))
     // 只看「入群了但没交方案」的人（没入群的补发也没意义，它压根没起来）
     let agentDocs = []
@@ -540,13 +542,49 @@ async function wakePlanners({ home, config, state }) {
 /**
  * 宿主侧竞选推进器：一次性 CLI 跑完就退出，而选举的 tick 只在 enter/status 时发生，
  * 没有活着的 agent 时截止时间与 15 分钟上限永远不会触发。这里定期推进 + 唤醒 planner。
+ *
+ * 生产性能约束：
+ *  - 每个 tick 都要 spawn 一次 python，项目一多就是 O(项目数) 的进程开销；
+ *    所以**只推进「快到点」的项目**：竞选/投票截止时间还早的直接跳过（每轮省掉绝大多数 spawn）。
+ *  - 推进失败的项目按 60s×失败次数 退避，避免一个坏项目每 20s 拖一次。
+ *  - 统计（lastRun/耗时/推进数/跳过数/错误数）暴露给 /ticker 供运维观察。
  */
+const TICKER_STATS = {
+  runs: 0, last_run_at: null, last_duration_ms: 0,
+  advanced: 0, skipped: 0, errors: 0, woke: 0, nudged: 0,
+}
+const TICKER_BACKOFF = new Map()   // projectId -> { errors, retry_at }
+
+export function readTickerStats() {
+  return { ...TICKER_STATS, backoff: [...TICKER_BACKOFF.entries()].map(([id, row]) => ({ project: id, ...row })) }
+}
+
+const TICK_WINDOW_MS = 90000       // 截止时间在 90s 内才需要推进
+
+/** 是否需要为这个项目跑一次 tick（省掉没必要的 python 进程）。 */
+export function needsTick(electionState, now) {
+  const phase = electionState.phase
+  if (phase === 'integrating') return true      // 要感知 planner 失活
+  const deadline = Date.parse(electionState.campaign_deadline || electionState.vote_deadline || '')
+  if (!Number.isFinite(deadline)) return true
+  return deadline - now <= TICK_WINDOW_MS
+}
+
 export async function advanceElections({ home, dataDir } = {}) {
+  const startedAt = Date.now()
   const root = home || resolveHome()
   const projectsDir = path.join(root, 'projects')
   const advanced = []
+  const skipped = []
+  const errors = []
   let names = []
-  try { names = await fs.readdir(projectsDir) } catch { return { advanced, woke: [] } }
+  try { names = await fs.readdir(projectsDir) } catch {
+    TICKER_STATS.runs += 1
+    TICKER_STATS.last_run_at = new Date().toISOString()
+    TICKER_STATS.last_duration_ms = Date.now() - startedAt
+    return { advanced, woke: [], nudged: [] }
+  }
+  const now = Date.now()
   for (const id of names) {
     const projectFile = path.join(projectsDir, id, 'PROJECT.json')
     let project
@@ -554,10 +592,18 @@ export async function advanceElections({ home, dataDir } = {}) {
     if (!project || project.status !== 'active') continue
     const electionState = project.election || {}
     if (!['campaign', 'vote', 'integrating'].includes(electionState.phase)) continue
+    const backoff = TICKER_BACKOFF.get(id)
+    if (backoff && backoff.retry_at > now) { skipped.push(id); continue }
+    if (!needsTick(electionState, now)) { skipped.push(id); continue }
     try {
       await runSkill('swarm.py', ['election', 'status', '--project', id], { home: root, timeoutMs: 60000 })
       advanced.push(id)
-    } catch { /* 单个项目推进失败不影响其它项目 */ }
+      if (backoff) TICKER_BACKOFF.delete(id)
+    } catch (error) {
+      errors.push(id)
+      const failures = (backoff ? backoff.errors : 0) + 1
+      TICKER_BACKOFF.set(id, { errors: failures, retry_at: now + Math.min(600000, 60000 * failures) })
+    }
   }
   const stateDir = dataDir || resolveHome()
   let woke = []
@@ -566,10 +612,18 @@ export async function advanceElections({ home, dataDir } = {}) {
     const config = await loadConfig(stateDir)
     const state = await readWakeState(stateDir)
     woke = await wakePlanners({ home: root, config, state })
-    nudged = await nudgeMissingCandidates({ home, config, state })
+    nudged = await nudgeMissingCandidates({ home: root, config, state })
     if (woke.length || nudged.length) await writeWakeState(stateDir, state)
   } catch { /* 唤醒/补发失败不影响推进 */ }
-  return { advanced, woke, nudged }
+  TICKER_STATS.runs += 1
+  TICKER_STATS.last_run_at = new Date().toISOString()
+  TICKER_STATS.last_duration_ms = Date.now() - startedAt
+  TICKER_STATS.advanced += advanced.length
+  TICKER_STATS.skipped += skipped.length
+  TICKER_STATS.errors += errors.length
+  TICKER_STATS.woke += woke.length
+  TICKER_STATS.nudged += nudged.length
+  return { advanced, woke, nudged, skipped, errors }
 }
 
 export async function dispatch({ goal, workdir, targets, dryRun = false, initiator = 'dsh', trace: presetTrace = null }) {

@@ -303,6 +303,29 @@ class ElectionTests(helpers.SwarmTestCase):
         self.assertNotIn("election.sealed", types)
         self.assertNotIn("election.acclaimed", types)
 
+    def test_planner_grace_prevents_immediate_reelect(self):
+        """封盘后 planner 客户端失活时，宽限期内不能立刻重选举。
+
+        回归：实测封盘 36s 就重选举，抢在宿主唤醒（90s）之前把 planner 清掉，
+        于是没人整合、任务永远建不出来。
+        """
+        goal = "planner grace"
+        self.enter(goal, "A-dsh-host", "dsh")
+        self.write_platform("dsh", "A-dsh-host", "dsh plan")
+        self.ok(self.election_cli(
+            "swarm.py", "election", "platform", "--file",
+            str(self.home / "platform-dsh.json"),
+            agent="A-dsh-host", client="dsh", project=self.project), "swarm")
+        self.tick(11)
+        self.assertEqual(self.phase(), "integrating")
+
+        # planner 已失活（活动窗口 60s），但仍在封盘宽限期（180s）内 → 不重选举
+        self.tick(120)
+        self.assertEqual(self.phase(), "integrating")
+        # 超过宽限期 → 允许重选举
+        self.tick(300)
+        self.assertEqual(self.phase(), "campaign")
+
     def test_reelect_when_planner_client_stale(self):
         goal = "reelect election"
         self.enter(goal, "A-dsh-host", "dsh")

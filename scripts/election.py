@@ -46,6 +46,9 @@ DEFAULT_POLICY = {
     "campaign_max_seconds": 900,
     "quorum_poll_seconds": 30,
     "roster_ttl_seconds": 1800,
+    # 封盘后给 planner 的宽限期：一次性 CLI 的 turn 可能刚好结束，宿主唤醒需要时间；
+    # 过了宽限期仍没有活着的 planner 才重选举（否则会抢在唤醒之前把 planner 清掉）。
+    "planner_grace_seconds": 180,
 }
 
 PLATFORM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -104,6 +107,10 @@ def policy(config: dict | None) -> dict:
         out["roster_ttl_seconds"] = max(60, min(21600, int(out["roster_ttl_seconds"])))
     except (TypeError, ValueError):
         out["roster_ttl_seconds"] = DEFAULT_POLICY["roster_ttl_seconds"]
+    try:
+        out["planner_grace_seconds"] = max(0, min(900, int(out["planner_grace_seconds"])))
+    except (TypeError, ValueError):
+        out["planner_grace_seconds"] = DEFAULT_POLICY["planner_grace_seconds"]
     out["mode"] = str(out.get("mode") or "auto").lower()
     if out["mode"] not in ("auto", "on", "off"):
         out["mode"] = "auto"
@@ -1086,6 +1093,12 @@ def _advance_locked(pdir, project: dict, agent: str, client: str, session_id: st
         return election
     if phase_value == PHASE_INTEGRATING and not _planner_client_active(
             pdir, project, config, now):
+        # 封盘后的宽限期内先不要重选举：宿主会在 90s 时唤醒 planner 来整合，
+        # 立刻重选举会抢在唤醒之前把 planner 清掉（实测 36s 就被清）。
+        grace = int(policy_for_project(config, project)["planner_grace_seconds"])
+        sealed = _epoch(election.get("sealed_at"))
+        if sealed is not None and now_ts - sealed < grace:
+            return election
         return _reelect_locked(pdir, project, agent, client, session_id,
                                config, now)
     if phase_value == PHASE_CAMPAIGN:
