@@ -326,6 +326,49 @@ class ElectionTests(helpers.SwarmTestCase):
         self.tick(300)
         self.assertEqual(self.phase(), "campaign")
 
+    def test_client_alias_collapses_to_single_candidate(self):
+        """claude_code / claude-code 必须落到同一个 platform/ballot 文件与候选。
+
+        回归：实测同一客户端用两种写法提交，计票里出现 claude-code 与 claude_code
+        两个人（tally 各算一票），投票人也能重复投。
+        """
+        pdir = lib.project_dir(self.home, 'P-alias-abc123')
+        self.assertEqual(election.platform_id_for({}, 'claude_code'),
+                         election.platform_id_for({}, 'claude-code'))
+        self.assertEqual(election.ballot_path(pdir, 1, 'claude_code').name,
+                         election.ballot_path(pdir, 1, 'claude-code').name)
+        self.assertEqual(election.canonical_client('claude_code'), 'claude-code')
+        self.assertEqual(election.canonical_client('agy'), 'agy')
+
+    def test_vote_requires_reason(self):
+        """投票必须带理由：实测 3 张票理由全空，面板「理由」列全空、没法审计。"""
+        goal = "vote reason"
+        self.enter(goal, "A-dsh-host", "dsh")
+        self.write_platform("dsh", "A-dsh-host", "dsh plan")
+        self.ok(self.election_cli(
+            "swarm.py", "election", "platform", "--file",
+            str(self.home / "platform-dsh.json"),
+            agent="A-dsh-host", client="dsh", project=self.project), "swarm")
+        # 需要至少两个参选者才会进入投票环节（单候选直接封盘）
+        self.enter(goal, "A-zcode-host", "zcode")
+        self.write_platform("zcode", "A-zcode-host", "zcode plan")
+        self.ok(self.election_cli(
+            "swarm.py", "election", "platform", "--file",
+            str(self.home / "platform-zcode.json"),
+            agent="A-zcode-host", client="zcode", project=self.project), "swarm")
+        self.tick(11)
+        self.assertEqual(self.phase(), "vote")
+        empty = self.election_cli(
+            "swarm.py", "election", "vote", "--for", "dsh", "--reason", "",
+            agent="A-dsh-host", client="dsh", project=self.project)
+        self.assertNotEqual(empty.returncode, 0, "empty reason must be rejected")
+        ok = self.ok(self.election_cli(
+            "swarm.py", "election", "vote", "--for", "dsh", "--reason", "自己最懂这活",
+            agent="A-dsh-host", client="dsh", project=self.project), "swarm")
+        ballot = lib.read_json(
+            election.ballot_path(lib.project_dir(self.home, self.project), 1, 'dsh'))
+        self.assertTrue(str(ballot.get("reason") or "").strip())
+
     def test_reelect_when_planner_client_stale(self):
         goal = "reelect election"
         self.enter(goal, "A-dsh-host", "dsh")

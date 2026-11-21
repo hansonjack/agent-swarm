@@ -2269,6 +2269,22 @@ def cmd_enter(args, ctx):
                               "、tasks(≤9 个原子任务草案)、rationale(≤300 字)；"
                               "样例见 templates/ 与 schemas/platform.schema.json"),
         }
+    if wait_status == "voting":
+        # 投票期同样要把控制权交回 agent：交完方案就退出的话，这一票永远不会投。
+        elec_state = data.get("election") or {}
+        voted = [row.get("voter_client") for row in (elec_state.get("ballots") or [])]
+        candidates = [row.get("client") for row in (elec_state.get("platforms") or [])]
+        data["required_action"] = {
+            "action": "cast_vote",
+            "why": "投票期：每个参选客户端必须投一票（可自投），并写明理由",
+            "deadline": elec_state.get("vote_deadline"),
+            "candidates": sorted({item for item in candidates if item}),
+            "voted_clients": sorted({item for item in voted if item}),
+            "command": ("python scripts/swarm.py election vote --for <client> "
+                        "--reason \"<至少 %d 字，为什么选它>\" "
+                        "--project %s --agent %s --client %s"
+                        % (4, project_id, agent, ctx.client or "<client>")),
+        }
     lines = [
         "%s project %s (%s)" % (action, project_id, name),
         "agent=%s client=%s role=%s needs_plan=%s tasks=%d claims=%d "
@@ -2280,8 +2296,12 @@ def cmd_enter(args, ctx):
            client_capacity["slots_free"]),
     ]
     if data.get("required_action"):
-        lines.append("required_action=submit_platform：先交 platform-%s.json，别去领任务"
-                     % (ctx.client or "<client>"))
+        action_name = data["required_action"].get("action")
+        if action_name == "cast_vote":
+            lines.append("required_action=cast_vote：先投一票并写理由，别去领任务")
+        else:
+            lines.append("required_action=submit_platform：先交 platform-%s.json，别去领任务"
+                         % (ctx.client or "<client>"))
     if parent_warning:
         lines.append("warning: " + parent_warning)
     if matched_by == "goal_similarity":

@@ -53,6 +53,9 @@ DEFAULT_POLICY = {
 
 PLATFORM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
+# 投票理由最短长度：空理由等于没有审计价值（实测 3 张票理由全空）。
+MIN_VOTE_REASON_CHARS = 4
+
 # 同一个客户端的多种写法（控制台配置 id 用下划线，Agent 自报用连字符）。
 CLIENT_ALIASES = {"claude_code": "claude-code"}
 
@@ -336,7 +339,9 @@ def safe_client(client: str | None) -> str:
 
 
 def platform_id_for(project: dict, client: str) -> str:
-    value = safe_client(client)
+    # 用规范 client：claude_code / claude-code 必须落到同一个 platform 文件，
+    # 否则同一客户端会变成两个「参选者」（实测 tally 里出现 claude-code 与 claude_code 两份）。
+    value = canonical_client(client)
     if not PLATFORM_ID_RE.match(value):
         value = "c-" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
     return value
@@ -372,7 +377,7 @@ def ballots_dir(pdir, round_no: int):
 
 
 def ballot_path(pdir, round_no: int, client: str):
-    return ballots_dir(pdir, round_no) / ("ballot-%s.json" % safe_client(client))
+    return ballots_dir(pdir, round_no) / ("ballot-%s.json" % canonical_client(client))
 
 
 def result_path(pdir, round_no: int):
@@ -583,11 +588,23 @@ def _score_platform(doc: dict) -> float:
     return round(min(100.0, score), 3)
 
 
+def _platform_newer(left: dict, right: dict) -> bool:
+    """比较两份 platform 的新旧（version 优先，其次 updated_at）。"""
+    lv = int(left.get("version") or 0)
+    rv = int(right.get("version") or 0)
+    if lv != rv:
+        return lv > rv
+    return str(left.get("updated_at") or "") >= str(right.get("updated_at") or "")
+
+
 def _candidate_map(pdir, round_no: int, project: dict) -> dict[str, dict]:
+    """参选者：按**规范 client** 归并，同一客户端的重复 platform 保留较新的一份。"""
     out = {}
     for doc in _valid_platform_docs(pdir, round_no, project):
-        cid = safe_client(doc.get("author_client"))
-        out[cid] = doc
+        cid = canonical_client(doc.get("author_client"))
+        previous = out.get(cid)
+        if previous is None or _platform_newer(doc, previous):
+            out[cid] = doc
     return out
 
 
@@ -598,25 +615,25 @@ def _valid_ballots(pdir, round_no: int, candidates: dict[str, dict],
     for ballot in read_ballots(pdir, round_no):
         if ballot.get("round") != round_no:
             continue
-        voter = safe_client(ballot.get("voter_client"))
+        voter = canonical_client(ballot.get("voter_client"))
         if voter not in candidates:
             continue
-        target = safe_client(ballot.get("voted_for"))
+        target = canonical_client(ballot.get("voted_for"))
         if target not in candidates:
             continue
         agent = lib.read_agent(pdir, ballot.get("voter_agent") or "")
         if agent is None or lib.agent_role(agent) != "coordinator":
             continue
-        if lib.normalize_client(agent.get("client")) != voter:
+        if canonical_client(agent.get("client")) != voter:
             continue
         voted = _epoch(ballot.get("voted_at"))
         if deadline is not None and (voted is None or voted > deadline):
             continue
         out.append(ballot)
-    # one ballot per client: keep the earliest voted_at (tie: lexicographic agent)
+    # one ballot per canonical client: keep the earliest voted_at (tie: lexicographic agent)
     best = {}
     for ballot in out:
-        voter = safe_client(ballot.get("voter_client"))
+        voter = canonical_client(ballot.get("voter_client"))
         key = (_epoch(ballot.get("voted_at")) or 0, ballot.get("voted_at") or "")
         if voter not in best or key < best[voter][0]:
             best[voter] = (key, ballot)
@@ -647,7 +664,7 @@ def cast_ballot(pdir, project: dict, agent: str, client: str, session_id: str,
             raise lib.SwarmError("ELECTION_NOT_ELIGIBLE",
                                  "only a registered coordinator may vote",
                                  lib.EXIT_USAGE)
-        if lib.normalize_client(agent_doc.get("client")) != voter:
+        if canonical_client(agent_doc.get("client")) != voter:
             raise lib.SwarmError("ELECTION_NOT_ELIGIBLE",
                                  "agent client does not match voter_client",
                                  lib.EXIT_USAGE)
@@ -655,12 +672,19 @@ def cast_ballot(pdir, project: dict, agent: str, client: str, session_id: str,
             raise lib.SwarmError("ELECTION_NOT_ELIGIBLE",
                                  "client %s did not submit a platform" % voter,
                                  lib.EXIT_USAGE)
-        target = safe_client(voted_for)
+        target = canonical_client(voted_for)
         if target not in candidates:
             raise lib.SwarmError("ELECTION_NOT_ELIGIBLE",
                                  "voted_for %s is not a valid platform" % target,
                                  lib.EXIT_USAGE)
-        reason = str(reason or "")[:100]
+        # 投票理由必须写明（实测 3 张票理由全空，面板「理由」列全空，审计没法用）。
+        reason = str(reason or "").strip()[:100]
+        if len(reason) < MIN_VOTE_REASON_CHARS:
+            raise lib.SwarmError(
+                "USAGE",
+                "vote requires --reason with at least %d characters (why this candidate)"
+                % MIN_VOTE_REASON_CHARS,
+                lib.EXIT_USAGE)
         ballot = {
             "round": round_no,
             "voter_client": voter,

@@ -467,6 +467,85 @@ async function writeWakeState(dataDir, state) {
   } catch { /* 状态写不进去不影响唤醒本身 */ }
 }
 
+/**
+ * 投票期补投票：候选客户端交完方案就退出，往往没人回来投票。
+ * 实测：4 个候选只投了 3 票（还有一张票投给了同一个客户端的两种写法），
+ * 计票出现 claude-code 与 claude_code 两个人。
+ * 这里对「参选了但没投票、且当前没有活 agent」的客户端补发一次同样的 prompt。
+ */
+async function nudgeMissingVoters({ home, config, state }) {
+  const projectsDir = path.join(home, 'projects')
+  let names = []
+  try { names = await fs.readdir(projectsDir) } catch { return [] }
+  const nudged = []
+  const now = Date.now()
+  for (const id of names) {
+    const projectDir = path.join(projectsDir, id)
+    let project
+    try { project = JSON.parse(await fs.readFile(path.join(projectDir, 'PROJECT.json'), 'utf8')) } catch { continue }
+    if (!project || project.status !== 'active') continue
+    const electionState = project.election || {}
+    if (electionState.phase !== 'vote') continue
+    const round = Number(electionState.round || 1)
+    const roundDir = path.join(projectDir, 'board', 'election', String(round))
+    const norm = (value) => String(value || '').trim().toLowerCase().replaceAll('_', '-')
+    let candidates = []
+    try {
+      candidates = (await fs.readdir(path.join(roundDir, 'platforms')))
+        .filter((f) => f.endsWith('.json'))
+        .map((f) => norm(f.replace(/^platform-/, '').replace(/\.json$/, '')))
+    } catch { continue }
+    if (!candidates.length) continue
+    let voters = []
+    try {
+      voters = (await fs.readdir(path.join(roundDir, 'ballots')))
+        .filter((f) => f.endsWith('.json'))
+        .map((f) => norm(f.replace(/^ballot-/, '').replace(/\.json$/, '')))
+    } catch { /* 还没人投票 */ }
+    const voterSet = new Set(voters)
+    const missing = candidates.filter((client) => !voterSet.has(client))
+    if (!missing.length) continue
+    // 客户端活性：取该 client 最近一次 last_seen
+    const liveness = new Map()
+    let agentFiles = []
+    try { agentFiles = await fs.readdir(path.join(projectDir, 'agents')) } catch { continue }
+    for (const file of agentFiles) {
+      try {
+        const agent = JSON.parse(await fs.readFile(path.join(projectDir, 'agents', file), 'utf8'))
+        const client = norm(agent.client)
+        const seen = Date.parse(agent.last_seen || '')
+        const prev = liveness.get(client) || 0
+        if (Number.isFinite(seen) && seen > prev) liveness.set(client, seen)
+      } catch { /* skip */ }
+    }
+    const goal = String(project.name || (project.goal && project.goal.statement) || '').trim()
+    if (!goal) continue
+    for (const clientId of missing) {
+      const seen = liveness.get(clientId)
+      if (Number.isFinite(seen) && now - seen < WAKE_IDLE_MS) continue   // 还活着，别打断
+      const client = (config.clients || {})[String(clientId).replaceAll('-', '_')]
+        || (config.clients || {})[clientId]
+      if (!client || client.method !== 'cli' || !(client.launch && client.launch.command)) continue
+      const stateKey = `${id}:${round}:vote:${clientId}`
+      const record = state[stateKey] || { count: 0, last_at: 0 }
+      if (record.count >= NUDGE_LIMIT) continue
+      if (now - Number(record.last_at || 0) < NUDGE_INTERVAL_MS) continue
+      const cwd = await clientCwdFromEvents(projectDir, clientId)
+      try {
+        await injectViaCli(client, `/agent-swarm ${goal}`, {
+          workdir: cwd || home,
+          traceId: `vote-nudge-${Date.now()}`,
+          clientId,
+          onPhase: () => {},
+        })
+        state[stateKey] = { count: record.count + 1, last_at: now, goal, kind: 'vote' }
+        nudged.push({ project: id, client: clientId, kind: 'vote' })
+      } catch { /* 下一轮再试 */ }
+    }
+  }
+  return nudged
+}
+
 const WAKE_LIMIT = 2
 const WAKE_MIN_INTERVAL_MS = 180000   // 两次唤醒之间至少 3 分钟
 const WAKE_AFTER_SEAL_MS = 90000      // 封盘 90s 仍没人整合才唤醒
@@ -613,6 +692,8 @@ export async function advanceElections({ home, dataDir } = {}) {
     const state = await readWakeState(stateDir)
     woke = await wakePlanners({ home: root, config, state })
     nudged = await nudgeMissingCandidates({ home: root, config, state })
+    // 投票期补投票：候选客户端交完方案常已退出，没人回来投票。
+    nudged = nudged.concat(await nudgeMissingVoters({ home: root, config, state }))
     if (woke.length || nudged.length) await writeWakeState(stateDir, state)
   } catch { /* 唤醒/补发失败不影响推进 */ }
   TICKER_STATS.runs += 1

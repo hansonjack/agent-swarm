@@ -141,6 +141,46 @@ def _probe_writable(path):
         return False, str(exc)
 
 
+SKILL_ROOTS = [
+    ("~/.agents/skills/agent-swarm", "agents"),
+    ("~/.claude/skills/agent-swarm", "claude"),
+    ("~/.pi/agent/skills/agent-swarm", "pi"),
+    ("~/.workbuddy/skills/agent-swarm", "workbuddy"),
+    ("~/.dsh/skills/agent-swarm", "dsh"),
+]
+
+
+def _skill_copy_check():
+    """检查当前运行的是不是旧副本/备份，以及其它已知副本是否与当前不一致。"""
+    import hashlib
+    import os
+    skill_root = pathlib.Path(__file__).resolve().parent.parent
+    if ".bak" in skill_root.name or "backup" in skill_root.name.lower():
+        return False, ("running from a backup/old copy: %s —— 客户端不应把备份目录当技能"
+                       % skill_root)
+    mine = skill_root / "scripts" / "election.py"
+    try:
+        mine_hash = hashlib.sha256(mine.read_bytes()).hexdigest()
+    except OSError:
+        return False, "cannot read own election.py at %s" % mine
+    stale = []
+    for rel, label in SKILL_ROOTS:
+        root = pathlib.Path(os.path.expanduser(rel))
+        other = root / "scripts" / "election.py"
+        try:
+            other_hash = hashlib.sha256(other.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        if str(root.resolve()) == str(skill_root):
+            continue
+        if other_hash != mine_hash:
+            stale.append(label)
+    if stale:
+        return False, ("stale skill copies differ from %s: %s —— 请同步这些副本，"
+                       "否则副本会用旧逻辑写选举状态" % (skill_root, ", ".join(stale)))
+    return True, "skill copies consistent (%d known roots)" % len(SKILL_ROOTS)
+
+
 def cmd_doctor(args, ctx):
     checks = []
 
@@ -189,6 +229,10 @@ def cmd_doctor(args, ctx):
     add("scripts_import", not import_failures,
         "; ".join(import_failures) or "%d modules import cleanly"
         % len(SCRIPT_MODULES))
+    # 技能副本一致性：实测 workbuddy 把 `.bak-*` 备份目录当成技能发现并执行，
+    # 用旧代码跑出没有 quorum/grace 的选举轮次（面板「竞选 3 轮」全是旧逻辑）。
+    # 这里主动报警：自己是不是备份目录、其它已知副本是否与本副本不一致。
+    add("skill_copy_current", *_skill_copy_check())
     ok = all(item["ok"] for item in checks)
     data = {"ok": ok, "checks": checks, "home": str(home),
             "home_source": source, "home_hint": hint,

@@ -33,6 +33,33 @@ function readAgents(pdir) {
   return rows
 }
 
+/**
+ * 方案正文的实际字数（面板显示「方案 N 字」必须与内容一致）。
+ * 以前显示的是 rationale 长度（几十字），而正文含目标/交付物/验收/任务草案约几千字，
+ * 用户看到「方案 107 字」再去点开发现一大篇，直接判定数据不可信。
+ */
+function platformContentChars(doc) {
+  const parts = []
+  const gr = (doc && doc.goal_refinement) || {}
+  for (const key of ['outcomes', 'deliverables', 'acceptance_criteria', 'constraints']) {
+    for (const item of (gr[key] || [])) parts.push(String(item || ''))
+  }
+  for (const risk of (gr.risks || [])) {
+    parts.push(String((risk && risk.risk) || ''), String((risk && risk.mitigation) || ''))
+  }
+  for (const task of (doc.tasks || [])) {
+    if (!task || typeof task !== 'object') continue
+    parts.push(String(task.title || ''), String(task.objective || ''))
+    for (const key of ['inputs', 'outputs', 'acceptance_criteria', 'required_capabilities']) {
+      for (const item of (task[key] || [])) parts.push(String(item || ''))
+    }
+  }
+  parts.push(String(doc.rationale || ''))
+  for (const item of (doc.assumptions || [])) parts.push(String(item || ''))
+  for (const item of (doc.non_goals || [])) parts.push(String(item || ''))
+  return parts.join('').length
+}
+
 /** 同一个客户端的多种写法：控制台配置用下划线（claude_code），Agent 自报连字符（claude-code）。 */
 const normClient = (value) => String(value || '').trim().toLowerCase().replaceAll('_', '-')
 
@@ -135,6 +162,8 @@ export async function readElections(projectId) {
           tasks: Array.isArray(doc.tasks) ? doc.tasks : [],
           goal_refinement: (doc.goal_refinement && typeof doc.goal_refinement === 'object') ? doc.goal_refinement : {},
           rationale: String(doc.rationale || ''),
+          // 面板「方案 N 字」用这个：正文实际字数（含目标/验收/任务草案），不是 rationale 长度。
+          content_chars: platformContentChars(doc),
           assumptions: Array.isArray(doc.assumptions) ? doc.assumptions : [],
           non_goals: Array.isArray(doc.non_goals) ? doc.non_goals : [],
           capabilities: Array.isArray(doc.capabilities) ? doc.capabilities : [],

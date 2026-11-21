@@ -1198,7 +1198,9 @@ window.__ModuleLoader__.load({
             const rightText = pf
               ? '任务草案 ' + ((pf.tasks || []).length || pf.tasks_count || 0)
                 + ' · 目标 ' + (gr.outcomes || []).length
-                + ' · 方案 ' + String(pf.rationale || '').length + ' 字'
+                // 字数据主：正文实际字数（含目标/验收/任务草案），老数据回退 rationale
+                + ' · 方案 ' + (Number.isFinite(pf.content_chars)
+                  ? pf.content_chars : String(pf.rationale || '').length) + ' 字'
               : item.joined
                 ? '入群 ' + fmtTime(item.joined_at)
                 : '未在竞选窗口内入群'
