@@ -1102,6 +1102,31 @@ window.__ModuleLoader__.load({
       const latest = sorted[0]
       const outcome = latest && latest.result
 
+      // 当选方式必须说实话：只有一个参选人时不是「胜出」，是压根没竞选。
+      const resultLabel = (result) => {
+        const who = result.winner_client || '?'
+        const method = String(result.method || '?')
+        if (method === 'single_client') return '未竞选 · 唯一参选 ' + who
+        if (method === 'quorum_short') return '未竞选 · 人数不足 ' + who
+        if (method === 'fallback') return '无候选 · 兜底 ' + who
+        return '胜出: ' + who + '（' + method + '）'
+      }
+      const quorumText = (election) => {
+        const expected = (election && election.expected_clients) || []
+        const quorum = election && election.quorum
+        if (!quorum || !expected.length) return ''
+        return ' · 法定人数 ' + quorum + '/' + expected.length + '（应到 ' + expected.join(',') + '）'
+      }
+      // 竞选阶段要能一眼看出「还在等人」和「人不够已终止」。
+      const phaseLabel = (value) => {
+        const labels = {
+          campaign: '竞选（等参选者）', vote: '投票', sealed: '已封盘',
+          integrating: '整合方案', execution: '执行中',
+          aborted: '已终止（人数不足）', off: '未启用',
+        }
+        return labels[value] || value || '?'
+      }
+
       // —— 单轮卡片：把 children 分步构建，避免深层嵌套括号错位 ——
       const renderRound = (round) => {
         const kids = []
@@ -1110,9 +1135,9 @@ window.__ModuleLoader__.load({
         kids.push(h('div', { style: styles.row },
           h('strong', null, '第 ' + round.round + ' 轮'),
           h('span', { style: styles.tag(stateColor(round.election && round.election.phase === 'execution' ? 'ok' : 'warn')) },
-            (round.election && round.election.phase) || '?'),
+            phaseLabel(round.election && round.election.phase)),
           round.result ? h('span', { style: styles.tag(stateColor('ok')) },
-            '胜出: ' + (round.result.winner_client || '?') + '（' + (round.result.method || '?') + '）') : null,
+            resultLabel(round.result)) : null,
           h('span', { style: { opacity: 0.6, fontSize: 12 } },
             '发起 ' + ((round.election && round.election.opened_by) || '?')
             + ' @ ' + fmtTime(round.election && round.election.opened_at))))
@@ -1120,13 +1145,14 @@ window.__ModuleLoader__.load({
         // 窗口
         kids.push(h('div', { style: { fontSize: 12, opacity: 0.6 } },
           '窗口：竞选至 ' + fmtTime(round.election && round.election.campaign_deadline)
-          + ' / 投票至 ' + fmtTime(round.election && round.election.vote_deadline)))
+          + ' / 投票至 ' + fmtTime(round.election && round.election.vote_deadline)
+          + quorumText(round.election)))
 
         // 参选人列表（可点展开方案全文）
         const platforms = round.platforms || []
         if (!platforms.length) {
           kids.push(h('div', { style: { fontSize: 12, opacity: 0.6, padding: '4px 0' } },
-            '本轮无参选文档（acclamation / fallback：单候选或未交 platform）'))
+            '本轮无人提交参选方案（单候选 / 到点没人交 platform）'))
         } else {
           const cards = []
           for (const pf of platforms) {

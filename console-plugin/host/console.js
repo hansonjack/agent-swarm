@@ -325,6 +325,32 @@ export async function ensureCliVerified(client) {
   return { ...fresh, ok: false, reason }
 }
 
+/**
+ * 把「这次分发点了哪些客户端」落成应到名单（<home>/dispatch/latest.json）。
+ *
+ * 技能侧开表现场读这份记录算法定人数：到场客户端必须**严格大于 2/3** 才允许封盘，
+ * 否则继续等（最多到 campaign_max_seconds 兜底）。没有这份记录时技能退回按时间窗口
+ * 封盘——手工在某个客户端里跑 /agent-swarm 就没有「应到多少人」可言。
+ */
+async function recordDispatchRoster(home, { goal, clients, trace }) {
+  const file = path.join(home, 'dispatch', 'latest.json')
+  let rows = []
+  try {
+    const doc = JSON.parse(await fs.readFile(file, 'utf8'))
+    rows = Array.isArray(doc) ? doc : (Array.isArray(doc && doc.dispatches) ? doc.dispatches : [])
+  } catch { rows = [] }
+  rows.push({
+    trace,
+    goal: String(goal || '').trim().replace(/\s+/g, ' '),
+    clients: [...clients],
+    created_at: nowIso(),
+  })
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  const temp = `${file}.${process.pid}.tmp`
+  await fs.writeFile(temp, JSON.stringify({ dispatches: rows.slice(-20) }, null, 2), 'utf8')
+  await fs.rename(temp, file)
+}
+
 export async function dispatch({ goal, workdir, targets, dryRun = false, initiator = 'dsh', trace: presetTrace = null }) {
   if (!goal || !goal.trim()) throw new PluginError('USAGE', 'goal is required')
   // 目录必须在动手之前校验：空/相对路径/看起来像目标文本/不存在 → USAGE 拒绝。
@@ -347,6 +373,8 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
   const states = {}
   // 进度记录：面板据此显示每个客户端当前在做什么
   beginDispatchProgress({ trace, prompt, workdir: checkedWorkdir, dryRun, targets: wanted, config })
+  // 应到名单：先落盘再拉起客户端，保证第一个入群的客户端开表时就能读到。
+  if (!dryRun) await recordDispatchRoster(home, { goal, clients: wanted, trace }).catch(() => {})
   const mark = (id, patch) => markDispatchClient(trace, id, patch)
 
   for (const clientId of wanted) {

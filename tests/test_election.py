@@ -199,6 +199,95 @@ class ElectionTests(helpers.SwarmTestCase):
         self.assertEqual(late["data"]["wait_status"], "integrating")
         self.assertFalse(late["data"]["needs_plan"])
 
+    def test_quorum_blocks_seal_until_two_thirds_arrive(self):
+        """应到名单 3 个客户端 → 严格大于 2/3 即 3 个全到才能封盘。
+
+        回归：以前 120s 窗口一到期就单候选 acclaim，实际四个客户端都在封盘后
+        1~4 分钟才入群，竞选等于没办。
+        """
+        goal = "quorum election"
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.home / "dispatch").mkdir(parents=True, exist_ok=True)
+        (self.home / "dispatch" / "latest.json").write_text(json.dumps({
+            "dispatches": [{
+                "trace": "T-quorum", "goal": goal,
+                "clients": ["dsh", "zcode", "pi"], "created_at": stamp,
+            }],
+        }), encoding="utf-8")
+
+        self.enter(goal, "A-dsh-host", "dsh")
+        pdir = lib.project_dir(self.home, self.project)
+        doc = election.read_election(pdir, 1)
+        self.assertEqual(doc.get("quorum"), 3)
+        self.assertEqual(sorted(doc.get("expected_clients") or []), ["dsh", "pi", "zcode"])
+
+        self.write_platform("dsh", "A-dsh-host", "dsh plan")
+        self.ok(self.election_cli(
+            "swarm.py", "election", "platform", "--file",
+            str(self.home / "platform-dsh.json"),
+            agent="A-dsh-host", client="dsh", project=self.project), "swarm")
+
+        self.tick(11)  # 窗口到期，但只到 1/3 → 必须继续等
+        self.assertEqual(self.phase(), "campaign")
+
+        self.enter(goal, "A-zcode-host", "zcode")
+        self.tick(11)  # 2/3 仍然不够（严格大于 2/3 要 3 个）
+        self.assertEqual(self.phase(), "campaign")
+
+        self.enter(goal, "A-pi-host", "pi")
+        self.tick(61)  # 3/3 到齐 → 允许封盘
+        self.assertEqual(self.phase(), "integrating")
+
+        result = election.read_result(pdir, 1)
+        # 只有一份 platform：不谎称「竞选胜出」
+        self.assertEqual(result.get("method"), "single_client")
+        events = []
+        for path in sorted((pdir / "board" / "events").glob("*.jsonl")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    events.append(json.loads(line))
+        types = [item.get("type") for item in events]
+        self.assertIn("election.waiting", types)
+        self.assertIn("election.skipped", types)
+        self.assertNotIn("election.acclaimed", types)
+
+    def test_quorum_timeout_stops_project(self):
+        """等满上限（15 分钟）仍不足 >2/3：终止项目并报错，绝不降级封盘。"""
+        goal = "quorum timeout"
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.home / "dispatch").mkdir(parents=True, exist_ok=True)
+        (self.home / "dispatch" / "latest.json").write_text(json.dumps({
+            "dispatches": [{
+                "trace": "T-quorum-timeout", "goal": goal,
+                "clients": ["dsh", "zcode", "pi"], "created_at": stamp,
+            }],
+        }), encoding="utf-8")
+
+        self.enter(goal, "A-dsh-host", "dsh")
+        self.assertEqual(self.phase(), "campaign")
+
+        self.tick(901)  # 超过 campaign_max_seconds(900) 仍只有 1/3 到场
+        self.assertEqual(self.phase(), "aborted")
+
+        project = lib.load_project(self.home, self.project)
+        self.assertEqual(project.get("status"), "paused")
+        self.assertIn("quorum", str(project.get("paused_reason") or ""))
+        self.assertEqual(election.wait_status(project), "quorum_failed")
+
+        pdir = lib.project_dir(self.home, self.project)
+        doc = election.read_election(pdir, 1)
+        self.assertEqual(doc.get("abort_reason"), "QUORUM_NOT_REACHED")
+
+        events = []
+        for path in sorted((pdir / "board" / "events").glob("*.jsonl")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    events.append(json.loads(line))
+        types = [item.get("type") for item in events]
+        self.assertIn("election.quorum_failed", types)
+        self.assertNotIn("election.sealed", types)
+        self.assertNotIn("election.acclaimed", types)
+
     def test_reelect_when_planner_client_stale(self):
         goal = "reelect election"
         self.enter(goal, "A-dsh-host", "dsh")

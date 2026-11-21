@@ -216,6 +216,16 @@ python scripts/validate_task.py split --project <P> --task T-010 --file children
 空项目第一个客户端 `enter` 时自动开启 campaign（默认 120s；`election.mode=off` 或
 `campaign_window_seconds=0` 关闭）。竞选期**只能写 platform，不能建任务/改 goal/claim**：
 
+0. **法定人数（quorum）**：控制台分发时会把「这次点了哪些客户端」写进
+   `~/.agent-swarm/dispatch/latest.json`；开表时读这份应到名单，算出
+   `quorum = floor(2/3 × 应到人数) + 1`（严格要求**大于 2/3** 的参选者到场）。
+   没到 2/3 就一直等（每 `quorum_poll_seconds` 顺延一次，发 `election.waiting`），
+   **满 `campaign_max_seconds`（默认 900s = 15 分钟）仍不足 2/3 → 终止项目**：
+   `project.status=paused`、`election.phase=aborted`、事件 `election.quorum_failed`，
+   `wait_status=quorum_failed`。不降级封盘、不谎称当选。
+   只有一份 platform 时按 `single_client` 封盘、事件是 `election.skipped`，
+   面板显示「未竞选 · 唯一参选」。手工运行（没有分发记录）时退回按时间窗口封盘。
+
 1. 入场返回 `wait_status=campaign` → 读 `election` 字段，写一份
    `platform-<client>.json`（目标 outcomes/验收/约束、≤9 个原子任务草案、≤300 字理由）；
    `python scripts/swarm.py election platform --file platform.json --project <P> --agent <A> --client <C>`

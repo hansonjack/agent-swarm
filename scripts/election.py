@@ -29,8 +29,9 @@ PHASE_SEALED = "sealed"
 PHASE_INTEGRATING = "integrating"
 PHASE_EXECUTION = "execution"
 PHASE_OFF = "off"
+PHASE_ABORTED = "aborted"
 PHASES = (PHASE_NONE, PHASE_CAMPAIGN, PHASE_VOTE, PHASE_SEALED,
-          PHASE_INTEGRATING, PHASE_EXECUTION, PHASE_OFF)
+          PHASE_INTEGRATING, PHASE_EXECUTION, PHASE_OFF, PHASE_ABORTED)
 
 DEFAULT_POLICY = {
     "mode": "auto",
@@ -38,6 +39,13 @@ DEFAULT_POLICY = {
     "vote_window_seconds": 30,
     "max_rounds": 3,
     "activity_window_seconds": 180,
+    # 法定人数：到场客户端必须**严格大于** quorum_numerator/quorum_denominator
+    # （默认 2/3）。人没到齐就不封盘，最多等到 campaign_max_seconds 兜底。
+    "quorum_numerator": 2,
+    "quorum_denominator": 3,
+    "campaign_max_seconds": 900,
+    "quorum_poll_seconds": 30,
+    "roster_ttl_seconds": 1800,
 }
 
 PLATFORM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -73,6 +81,26 @@ def policy(config: dict | None) -> dict:
         out["activity_window_seconds"] = max(30, min(3600, int(out["activity_window_seconds"])))
     except (TypeError, ValueError):
         out["activity_window_seconds"] = DEFAULT_POLICY["activity_window_seconds"]
+    try:
+        out["quorum_numerator"] = max(1, min(9, int(out["quorum_numerator"])))
+        out["quorum_denominator"] = max(2, min(10, int(out["quorum_denominator"])))
+        if out["quorum_numerator"] >= out["quorum_denominator"]:
+            out["quorum_numerator"] = out["quorum_denominator"] - 1
+    except (TypeError, ValueError, KeyError):
+        out["quorum_numerator"] = DEFAULT_POLICY["quorum_numerator"]
+        out["quorum_denominator"] = DEFAULT_POLICY["quorum_denominator"]
+    try:
+        out["campaign_max_seconds"] = max(60, min(7200, int(out["campaign_max_seconds"])))
+    except (TypeError, ValueError):
+        out["campaign_max_seconds"] = DEFAULT_POLICY["campaign_max_seconds"]
+    try:
+        out["quorum_poll_seconds"] = max(5, min(300, int(out["quorum_poll_seconds"])))
+    except (TypeError, ValueError):
+        out["quorum_poll_seconds"] = DEFAULT_POLICY["quorum_poll_seconds"]
+    try:
+        out["roster_ttl_seconds"] = max(60, min(21600, int(out["roster_ttl_seconds"])))
+    except (TypeError, ValueError):
+        out["roster_ttl_seconds"] = DEFAULT_POLICY["roster_ttl_seconds"]
     out["mode"] = str(out.get("mode") or "auto").lower()
     if out["mode"] not in ("auto", "on", "off"):
         out["mode"] = "auto"
@@ -134,6 +162,101 @@ def _epoch(value) -> int | None:
 
 def _read_project(pdir) -> dict:
     return lib.read_json(lib.project_json_path(pdir))
+
+
+def _home_of(pdir) -> pathlib.Path:
+    """项目目录 <home>/projects/<id> → <home>。"""
+    return pathlib.Path(pdir).parent.parent
+
+
+def _norm_goal(text) -> str:
+    return " ".join(str(text or "").split()).strip()
+
+
+def _goal_matches(project: dict, goal_text: str) -> bool:
+    """分发记录里的 goal 与项目 goal 是否同一件事。
+
+    project.name 是控制台目标按 80 字截断的副本，project.goal 是对象
+    （statement/outcomes/… 可能被首个客户端细化过），所以既要比全等，
+    也要允许「一个是另一个的前缀」。
+    """
+    goal_text = _norm_goal(goal_text)
+    if not goal_text:
+        return False
+    candidates = []
+    raw_goal = project.get("goal")
+    if isinstance(raw_goal, str):
+        candidates.append(raw_goal)
+    elif isinstance(raw_goal, dict) and raw_goal.get("statement"):
+        candidates.append(raw_goal.get("statement"))
+    if project.get("name"):
+        candidates.append(project.get("name"))
+    for cand in candidates:
+        cand = _norm_goal(cand)
+        if not cand:
+            continue
+        if cand == goal_text:
+            return True
+        short, long_ = (cand, goal_text) if len(cand) <= len(goal_text) else (goal_text, cand)
+        if len(short) >= 20 and long_.startswith(short):
+            return True
+    return False
+
+
+def read_dispatch_roster(pdir, project: dict, pol: dict) -> list[str]:
+    """本次分发勾了哪些客户端 —— 控制台写在 <home>/dispatch/latest.json。
+
+    没有这份记录（例如手工在某个客户端里跑 /agent-swarm）就返回 []，
+    退回按时间窗口封盘：没有「应到名单」就没有法定人数可言。
+    """
+    ttl = int(pol.get("roster_ttl_seconds") or DEFAULT_POLICY["roster_ttl_seconds"])
+    path = _home_of(pdir) / "dispatch" / "latest.json"
+    try:
+        doc = lib.read_json(path)
+    except (OSError, ValueError, lib.SwarmError):
+        return []
+    rows = doc.get("dispatches") if isinstance(doc, dict) else doc
+    if not isinstance(rows, list):
+        return []
+    now_ts = int(lib.now_utc().timestamp())
+    best, best_ts = [], -1
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if not _goal_matches(project, row.get("goal")):
+            continue
+        ts = _epoch(row.get("created_at") or row.get("ts"))
+        if ts is None or now_ts - ts > ttl:
+            continue
+        clients = sorted({safe_client(item) for item in (row.get("clients") or []) if item})
+        if clients and ts > best_ts:
+            best, best_ts = clients, ts
+    return best
+
+
+def quorum_for(count: int, pol: dict) -> int:
+    """「严格大于 num/den」→ floor(num*n/den)+1。
+
+    3 个应到时要求 3 个全到（严格大于 2/3 的 2）；5 个时要求 4 个。
+    """
+    if count <= 0:
+        return 0
+    den = max(2, int(pol.get("quorum_denominator") or DEFAULT_POLICY["quorum_denominator"]))
+    num = int(pol.get("quorum_numerator") or DEFAULT_POLICY["quorum_numerator"])
+    num = max(1, min(num, den - 1))
+    return (num * count) // den + 1
+
+
+def joined_clients(pdir) -> list[str]:
+    """已入群的客户端（coordinator 角色，按 client 去重，不看到场时长）。"""
+    seen = set()
+    for agent in _agents(pdir):
+        if lib.agent_role(agent) != "coordinator":
+            continue
+        client = lib.normalize_client(agent.get("client"))
+        if client:
+            seen.add(client)
+    return sorted(seen)
 
 
 def _write_project(pdir, project: dict) -> dict:
@@ -544,7 +667,8 @@ def _select_winner(pdir, round_no: int, project: dict, election: dict):
     best_votes = max(tally.values()) if tally else 0
     if len(candidates) == 1:
         winner = next(iter(candidates))
-        return candidates[winner], tally, ballots, "acclamation"
+        # 只有一个候选 → 没发生竞选。不再谎称 acclamation「当选」。
+        return candidates[winner], tally, ballots, "single_client"
     if best_votes == 0:
         scored = sorted(
             candidates.items(),
@@ -761,6 +885,14 @@ def _seal_locked(pdir, project: dict, agent: str, client: str, session_id: str,
             method = "fallback"
             winner_platform_id = None
     token = secrets.token_hex(8)
+    election_doc = read_election(pdir) or {}
+    quorum = int(election_doc.get("quorum") or 0)
+    expected_clients = list(election_doc.get("expected_clients") or [])
+    joined = joined_clients(pdir)
+    # 人没到齐也封盘（等到 campaign_max_seconds 兜底）时必须说实话：
+    # 用 quorum_short 标注，而不是伪装成正常选举结果。
+    if quorum and len(joined) < quorum and method != "fallback":
+        method = "quorum_short"
     result = {
         "round": round_no,
         "winner_client": winner_client,
@@ -818,17 +950,95 @@ def _seal_locked(pdir, project: dict, agent: str, client: str, session_id: str,
     _update_project_election(fresh, fresh["election"])
     _write_project(pdir, fresh)
     event_type = "election.sealed"
-    if method in ("acclamation", "fallback"):
+    if method == "acclamation":
         event_type = "election.acclaimed"
-    if method == "fallback":
+    elif method in ("single_client", "quorum_short"):
+        # 单候选 / 人数不够：事件名就说「没竞选」，面板据此显示「未发生竞选」。
+        event_type = "election.skipped"
+    elif method == "fallback":
         event_type = "election.fallback"
     _emit(pdir, fresh, agent, client, session_id, event_type,
           "election sealed: planner=%s (%s)" % (winner_client, method),
           details={"round": round_no, "winner_client": winner_client,
                    "winner_agent": winner_agent, "method": method,
                    "tally": tally, "platforms_digest": pdigest,
-                   "ballots_digest": bdigest}, config=config)
+                   "ballots_digest": bdigest,
+                   "quorum": quorum or None,
+                   "joined_clients": joined,
+                   "expected_clients": expected_clients or None}, config=config)
     return result
+
+
+def _hold_for_quorum(pdir, project: dict, election: dict, agent: str, client: str,
+                     session_id: str, config: dict, now, joined: list[str],
+                     quorum: int) -> str:
+    """法定人数没到齐：返回 "wait"（顺延等待）或 "abort"（等到上限仍不足）。
+
+    超过 campaign_max_seconds（默认 900s = 15 分钟）还没到 >2/3：**终止项目**，
+    不降级封盘 —— 一个客户端的「竞选」没有意义。
+    """
+    pol = policy_for_project(config, project)
+    now_dt = _now(now)
+    now_ts = int(now_dt.timestamp())
+    opened = _epoch(election.get("opened_at")) or now_ts
+    hard = opened + int(pol["campaign_max_seconds"])
+    if now_ts >= hard:
+        return "abort"
+    step = int(pol["quorum_poll_seconds"])
+    until = min(hard, now_ts + step)
+    campaign_deadline = lib.ts_add(lib.ts_str(now_dt), until - now_ts)
+    vote_deadline = lib.ts_add(campaign_deadline, int(pol["vote_window_seconds"]))
+    expected = [safe_client(item) for item in (election.get("expected_clients") or [])]
+    missing = [item for item in expected if item not in joined]
+    election["campaign_deadline"] = campaign_deadline
+    election["vote_deadline"] = vote_deadline
+    election["extensions"] = int(election.get("extensions") or 0) + 1
+    version = int(election.get("version") or 0)
+    election["version"] = version + 1
+    lib.write_json_versioned(election_path(pdir, election.get("round")), election, version)
+    fresh = _read_project(pdir)
+    _update_project_election(fresh, election)
+    _write_project(pdir, fresh)
+    _emit(pdir, fresh, agent, client, session_id, "election.waiting",
+          "quorum not reached (%d/%d joined, need %d); campaign extended until %s"
+          % (len(joined), len(expected), quorum, campaign_deadline),
+          details={"round": election.get("round"), "quorum": quorum,
+                   "expected_clients": expected, "joined_clients": joined,
+                   "missing_clients": missing,
+                   "campaign_deadline": campaign_deadline}, config=config)
+    return "wait"
+
+
+def _abort_quorum(pdir, project: dict, election: dict, agent: str, client: str,
+                  session_id: str, config: dict, now, joined: list[str],
+                  quorum: int) -> dict:
+    """等待超时仍不足 >2/3：终止项目并把原因写清楚（不伪装成选举结果）。"""
+    now_dt = _now(now)
+    now_iso = lib.ts_str(now_dt)
+    opened = _epoch(election.get("opened_at")) or int(now_dt.timestamp())
+    waited = max(0, int(now_dt.timestamp()) - opened)
+    expected = [safe_client(item) for item in (election.get("expected_clients") or [])]
+    missing = [item for item in expected if item not in joined]
+    election["phase"] = PHASE_ABORTED
+    election["aborted_at"] = now_iso
+    election["abort_reason"] = "QUORUM_NOT_REACHED"
+    version = int(election.get("version") or 0)
+    election["version"] = version + 1
+    lib.write_json_versioned(election_path(pdir, election.get("round")), election, version)
+    fresh = _read_project(pdir)
+    reason = ("election quorum not reached: %d/%d clients joined (need %d) within %ds"
+              % (len(joined), len(expected), quorum, waited))
+    fresh["status"] = "paused"
+    fresh["paused_reason"] = reason
+    _update_project_election(fresh, election)
+    _write_project(pdir, fresh)
+    _emit(pdir, fresh, agent, client, session_id, "election.quorum_failed",
+          reason,
+          details={"round": election.get("round"), "quorum": quorum,
+                   "expected_clients": expected, "joined_clients": joined,
+                   "missing_clients": missing, "waited_seconds": waited,
+                   "reason": "QUORUM_NOT_REACHED"}, config=config)
+    return election
 
 
 def _advance_locked(pdir, project: dict, agent: str, client: str, session_id: str,
@@ -850,6 +1060,18 @@ def _advance_locked(pdir, project: dict, agent: str, client: str, session_id: st
         deadline = _epoch(election.get("campaign_deadline"))
         if deadline is not None and now_ts < deadline:
             return election
+        # 法定人数没到齐：继续等；等到上限（默认 15 分钟）仍不足 → 终止项目并报错。
+        quorum = int(election.get("quorum") or 0)
+        if quorum > 0:
+            joined = joined_clients(pdir)
+            if len(joined) < quorum:
+                action = _hold_for_quorum(pdir, project, election, agent, client,
+                                          session_id, config, now, joined, quorum)
+                if action == "wait":
+                    return read_election(pdir)
+                _abort_quorum(pdir, project, election, agent, client, session_id,
+                              config, now, joined, quorum)
+                return read_election(pdir)
         platforms = _candidate_map(pdir, int(election.get("round") or 1), project)
         vote_deadline = _epoch(election.get("vote_deadline"))
         if len(platforms) <= 1 or vote_deadline is None or now_ts >= vote_deadline:
@@ -918,6 +1140,11 @@ def open_election(pdir, project: dict, agent: str, client: str, session_id: str,
             "policy": pol,
             "version": 1,
         }
+        # 应到名单（分发时控制台落的记录）：有名单才有法定人数。
+        roster = read_dispatch_roster(pdir, fresh, pol)
+        if len(roster) >= 2:
+            election["expected_clients"] = roster
+            election["quorum"] = quorum_for(len(roster), pol)
         election_path(pdir, round_no).parent.mkdir(parents=True, exist_ok=True)
         lib.create_json_exclusive(election_path(pdir, round_no), election)
         fresh.setdefault("policy", {})["election"] = pol
@@ -1164,6 +1391,12 @@ def status_payload(pdir, project: dict, config: dict) -> dict:
         "planner_client": project.get("planner_client"),
         "plan_sources": project.get("plan_sources") or [],
         "closure_owner": project.get("closure_owner"),
+        "quorum": election.get("quorum"),
+        "expected_clients": election.get("expected_clients") or [],
+        "joined_clients": joined_clients(pdir) if election else [],
+        "abort_reason": election.get("abort_reason"),
+        "aborted_at": election.get("aborted_at"),
+        "paused_reason": project.get("paused_reason"),
         "attention_target": planner_client(project, pdir, config),
         "misrouted_gates": misrouted_gates(pdir, project, config),
     }
@@ -1171,6 +1404,9 @@ def status_payload(pdir, project: dict, config: dict) -> dict:
 
 def wait_status(project: dict) -> str | None:
     value = phase(project)
+    if value == PHASE_ABORTED:
+        # 人数不够终止：调用方要当错误上报，不能继续当「等待中」。
+        return "quorum_failed"
     if value == PHASE_CAMPAIGN:
         return "campaign"
     if value == PHASE_VOTE:
