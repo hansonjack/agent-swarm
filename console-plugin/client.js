@@ -1024,7 +1024,8 @@ window.__ModuleLoader__.load({
       }
       const injectableNow = (client) =>
         client.method === 'cli' && staleOf(client.id) ? false : Boolean(client.injectable)
-      return h('div', { style: styles.card },
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { style: styles.card },
         h('div', { style: styles.row },
           h('strong', null, `环境健康（${data.clients.filter(injectableNow).length}/${data.clients.length} 可注入）`),
           h('button', { style: styles.ghost, onClick: load, disabled: busy }, busy ? '检测中…' : '重新检测')),
@@ -1090,7 +1091,60 @@ window.__ModuleLoader__.load({
             return '自检失败: ' + (client.installed ? why : '未安装') + ' ' + whenLabel
           })(),
           })),
-        }))
+        })),
+        h(OpenVikingHealth))
+    }
+
+    function OpenVikingHealth() {
+      const [data, setData] = useState(null)
+      const [error, setError] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [setupMsg, setSetupMsg] = useState('')
+      async function load() {
+        setBusy(true); setError('')
+        try { setData(await call('/openviking/health')) }
+        catch (problem) { setError(problem.message) } finally { setBusy(false) }
+      }
+      async function setup() {
+        setBusy(true); setSetupMsg(''); setError('')
+        try {
+          const r = await call('/openviking/setup', { method: 'POST', body: JSON.stringify({}) })
+          setSetupMsg('已配置：' + (r.results || []).map((x) => `${x.client}=${x.action}`).join('，'))
+          await load()
+        } catch (problem) { setError(problem.message) } finally { setBusy(false) }
+      }
+      useEffect(() => { load() }, [])
+      if (error) return h('div', { style: { ...styles.card, color: '#b3261e' } }, 'OpenViking: ' + error)
+      if (!data) return h('div', { style: styles.card }, busy ? 'OpenViking 检测中…' : 'OpenViking 加载中…')
+      const s = data.summary || {}
+      const shared = data.shared || {}
+      const statusLabel = { local: '本地共享', cloud: '云端(计费)', remote: '远程', missing: '未配置' }
+      const statusColor = { local: '#1a7f37', cloud: '#b3261e', remote: '#9a6700', missing: '#6b7280' }
+      return h('div', { style: styles.card },
+        h('div', { style: styles.row },
+          h('strong', null, `共享 OpenViking（${s.clients_local || 0}/${s.clients_total || 0} 客户端接本地）`),
+          h('button', { style: styles.ghost, onClick: load, disabled: busy }, '重新检测')),
+        h('div', { style: { fontSize: 12, opacity: 0.7 } },
+          `本地服务 ${shared.url || ''} · ${shared.ok ? '健康' : '不可达'} · 认证 ${shared.auth_mode || 'dev'} · 共享根 ${shared.shared_root || ''}（${shared.project_dirs || 0} 个项目目录）`),
+        !shared.ok ? h('div', { style: { color: '#b3261e', fontSize: 12 } }, shared.error || '本地 OV 不可达') : null,
+        s.cloud_warning ? h('div', { style: { color: '#b3261e', fontSize: 12 } },
+          '⚠ 检测到云端 controlplane 接入：会按量计费，余额不足将 402。请改用本地共享 OV（点下方一键配置）。') : null,
+        h('div', { style: { fontSize: 12, opacity: 0.6 } },
+          '所有客户端应连同一个本地 OV（同 URL+同租户），经验写到 viking://resources/agent-swarm/ 才跨客户端共享。'),
+        h(Table, {
+          columns: [['client', '客户端'], ['status', 'OV 接入'], ['mode', '方式'], ['url', 'URL'], ['detail', '说明']],
+          rows: (data.clients || []).map((c) => ({
+            client: c.client,
+            status: h('span', { style: { color: statusColor[c.status] || '#6b7280', fontWeight: 600 } }, statusLabel[c.status] || c.status),
+            mode: c.mode || '—',
+            url: c.url || '—',
+            detail: c.detail || '',
+          })),
+        }),
+        h('div', { style: styles.row },
+          h('button', { style: styles.ghost, onClick: setup, disabled: busy },
+            busy ? '配置中…' : '一键配置本地共享 OV（缺失客户端）'),
+          setupMsg ? h('span', { style: { fontSize: 12, color: '#1a7f37' } }, setupMsg) : null))
     }
 
     function LogsTab() {

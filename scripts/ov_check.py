@@ -35,14 +35,14 @@ def load_cli_conf() -> dict:
 
 
 def http_json(url: str, key: str, timeout: float) -> tuple[int, dict]:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": "Bearer %s" % key,
-            "Accept": "application/json",
-            "User-Agent": "agent-swarm-ov-check/1.0",
-        },
-    )
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "agent-swarm-ov-check/1.0",
+    }
+    # dev 模式（本地 OV，auth_mode=dev）无需 key；只有拿到 key 才带 Authorization。
+    if key:
+        headers["Authorization"] = "Bearer %s" % key
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
@@ -86,8 +86,8 @@ def main(argv: list[str] | None = None) -> int:
         "error": None,
     }
 
-    if not base or not key:
-        out["error"] = "missing url or api_key (check ~/.openviking/ovcli.conf or --url/--key)"
+    if not base:
+        out["error"] = "missing url (check ~/.openviking/ovcli.conf or --url); dev 模式无需 key"
         if args.json:
             print(json.dumps(out, ensure_ascii=False))
         else:

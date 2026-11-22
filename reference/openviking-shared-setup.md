@@ -161,3 +161,18 @@ python scripts/ov_check.py --json
 | 跨机连不上 | OV 主机 IP/防火墙/监听地址；`curl http://<ip>:1933/health` |
 | 写入成功但另一客户端看不到 | 写入路径不是共享命名空间；或该客户端连到了另一个 OV |
 | 经验过时被复用 | 检查条目日期/版本/失效条件；复用前回共享盘验证 |
+
+## 8. 控制台健康检查与本地优先（v1.7）
+
+- **本地优先**：本机 OV 若是 `auth_mode=dev`（`D:\openviking\ov.conf`），**无需 API key**；
+  `ovcli.conf` 的 `api_key` 可为空。`ov_check.py` 已支持 dev（只有拿到 key 才带 Authorization）。
+- **不要用云端 controlplane**：DSH 全局若挂了 `openviking-controlplane`（火山按量计费 +
+  `AGENTPLAN_API_KEY`），余额不足会 **402**。蜂群必须用本地共享 OV（`127.0.0.1:1933/mcp`）。
+  控制台健康页会检测并告警云端 controlplane；是否停用它由用户决定（属 DSH 全局配置）。
+- **控制台健康页「共享 OpenViking」区块**（host `openviking.js`）：
+  - `GET /agent-swarm-console/api/openviking/health`：本地 OV 探活 + 共享根项目数 + 逐客户端接入审计（local/cloud/missing）。
+  - `POST /agent-swarm-console/api/openviking/setup`：给缺失客户端一键写入本地共享 OV 的 HTTP MCP 配置（合并、自动备份）。
+  - 逐客户端审计覆盖 dsh（memory-plugin）/zcode（stdio proxy）/claude_code（插件/MCP）/pi/workbuddy（mcp.json）/codex（config.toml）。
+- **共享生效判定**：所有客户端 status=local 且同一 URL；经验写 `viking://resources/agent-swarm/<goal_key>/`
+  才跨客户端可见（见 §5 与 `protocols/openviking-swarm.md`）。
+

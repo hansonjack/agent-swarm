@@ -12,6 +12,7 @@ import { readElections } from './election.js'
 import { listDshWorkspaces } from './dsh-native.js'
 import { readProjectDetail } from './projects.js'
 import { probeLlm, setDefaultModel } from './agent-prepare.js'
+import { openvikingHealth, setupClients } from './openviking.js'
 
 const CLI_CHECK_MEMO = new Map()
 const CLI_CHECK_INFLIGHT = new Map()
@@ -143,6 +144,15 @@ export function createApi({ ctx, home }) {
     // Agent 驱动 prepare 的模型链路探针：确认宿主 ctx.llm + 默认模型可用。
     'GET /agent-prepare/probe': async () => probeLlm(),
     'POST /agent-prepare/model': async (_url, payload) => setDefaultModel(payload && payload.provider, payload && payload.model),
+    // 共享 OpenViking 健康：本地 OV 探活 + 逐客户端接入审计（local/cloud/missing）。
+    'GET /openviking/health': async (url) => {
+      const config = await loadConfig(dataDir())
+      const ids = Object.keys(config.clients || {})
+      const clientParam = url.searchParams.get('clients')
+      return openvikingHealth(clientParam ? clientParam.split(',') : ids)
+    },
+    // 一键给缺失客户端配置「本地共享 OV」（HTTP MCP，dev 无 key）。
+    'POST /openviking/setup': async (_url, payload) => setupClients(payload && payload.targets),
     // 运维可观测：宿主推进器跑了多少轮、推进/跳过/错误数、最近的退避项目。
     'GET /ticker': async () => readTickerStats(),
     // DSH 原生工作区列表：面板的目录选择器与原生「添加工作区目录」保持一致
