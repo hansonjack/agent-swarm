@@ -73,6 +73,7 @@ window.__ModuleLoader__.load({
       'cli-check': '检查 CLI',
       opening: '正在打开',
       preparing: '准备目录/权限',
+      retrying: '注入失败，自动重试',
       sent: '已发送，等待入群',
       waiting: '等待入群',
       joined: '已入群',
@@ -84,6 +85,7 @@ window.__ModuleLoader__.load({
       if (state === 'joined') return '#1a7f37'
       if (state === 'failed') return '#b3261e'
       if (state === 'uncertain') return '#9a6700'
+      if (state === 'retrying') return '#b26a00'
       if (state === 'queued' || state === 'skipped') return '#6b7280'
       return '#247bbf'
     }

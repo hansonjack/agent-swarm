@@ -820,59 +820,88 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
         version: verified.output, exit_code: verified.exit_code, plan: verified.plan })
     }
 
-    const attemptId = 'A1'
-    const base = { trace_id: trace, attempt_id: attemptId, client_id: clientId, ts: nowIso() }
-    try {
-      await appendJsonl(stepFile, { ...base, step: 'dispatch.start', prompt, workdir: checkedWorkdir || null })
-      mark(clientId, {
-        state: 'opening',
-        detail: client.method === 'cli' ? '启动 CLI（后台静默）'
-          : client.method === 'dsh-native' ? '创建 DSH 会话'
-            : '打开客户端',
-      })
-      const onPhase = (phase, info = {}) => {
-        if (phase === 'open') {
-          mark(clientId, { state: 'opening', detail: info.restarted ? '已重启客户端（无调试端口）' : (info.already_running ? '复用已开的客户端' : '客户端已启动'), opened: true })
-        } else if (phase === 'ready') {
-          mark(clientId, { state: 'preparing', detail: '界面就绪，准备目录/权限', ready: true })
-        } else if (phase === 'submitted') {
-          mark(clientId, { state: 'sent', detail: '已发送，等待入群' })
-        } else if (phase === 'spawned') {
-          mark(clientId, { state: 'sent', detail: `CLI 已拉起（pid ${info.pid || '?'}）`, pid: info.pid || null })
+    // 桌面客户端注入重试：prepare 失败/界面没就绪/发送失败时自动重试。
+    // 实测 ZCode 的 workspace 菜单偶发不出现、WorkBuddy 权限芯片渲染慢，单次失败
+    // 就让整个客户端缺席太脆；cdp 默认 2 次重试（共 3 次尝试），dsh-native 默认 1 次。
+    const attempts = Math.max(1, Math.min(5, Number(client.retry_attempts || 0) + 1))
+    const backoffMs = Math.max(0, Number(client.retry_backoff_ms || 3000))
+    let sent = false
+    for (let attemptNo = 1; attemptNo <= attempts && !sent; attemptNo += 1) {
+      const attemptId = 'A' + attemptNo
+      const base = { trace_id: trace, attempt_id: attemptId, client_id: clientId, ts: nowIso() }
+      try {
+        await appendJsonl(stepFile, { ...base, step: 'dispatch.start', prompt,
+          workdir: checkedWorkdir || null, attempt: attemptNo, attempts })
+        mark(clientId, {
+          state: 'opening',
+          attempt: attemptNo,
+          detail: attemptNo > 1
+            ? `第 ${attemptNo}/${attempts} 次尝试：重新注入（上一次 ${
+              (states[clientId] && states[clientId].reason) || '失败'}）`
+            : client.method === 'cli' ? '启动 CLI（后台静默）'
+              : client.method === 'dsh-native' ? '创建 DSH 会话'
+                : '打开客户端',
+        })
+        const onPhase = (phase, info = {}) => {
+          if (phase === 'open') {
+            mark(clientId, { state: 'opening', detail: info.restarted ? '已重启客户端（无调试端口）' : (info.already_running ? '复用已开的客户端' : '客户端已启动'), opened: true })
+          } else if (phase === 'ready') {
+            mark(clientId, { state: 'preparing', detail: '界面就绪，准备目录/权限', ready: true })
+          } else if (phase === 'submitted') {
+            mark(clientId, { state: 'sent', detail: '已发送，等待入群' })
+          } else if (phase === 'spawned') {
+            mark(clientId, { state: 'sent', detail: `CLI 已拉起（pid ${info.pid || '?'}）`, pid: info.pid || null })
+          }
+        }
+        const result = client.method === 'cli'
+          ? await injectViaCli(client, prompt, { workdir: checkedWorkdir, traceId: trace, launchId: trace, clientId, onPhase })
+          : client.method === 'dsh-native'
+            // DSH 自己：宿主原生建工作区 → 建会话 → 完全访问 → 首条用户消息。
+            ? await injectViaDshNative({
+              workdir: checkedWorkdir,
+              prompt,
+              preset: (client.permission && client.permission.preset) || undefined,
+              onPhase,
+            })
+            : await injectViaCdp(client, prompt, {
+              launchTimeoutSeconds: config.console.inject_timeout_seconds,
+              workdir: checkedWorkdir,
+              onPhase,
+            })
+        for (const step of result.steps) await appendJsonl(stepFile, { ...base, ...step })
+        // 严格串行：一个客户端处理完，留一点时间让它的界面稳定，再处理下一个。
+        await sleep(Number(config.console.client_settle_ms) || 1500)
+        states[clientId] = { state: 'SENT', confirmed: result.confirmed, trace_id: trace,
+          target: result.target || null, warnings: result.warnings || [], attempts: attemptNo }
+        mark(clientId, { state: 'sent', detail: '已发送，等待入群', confirmed: result.confirmed, attempts: attemptNo })
+        sent = true
+      } catch (error) {
+        // 先把失败前已完成的步骤写进 trace（否则看不到卡在哪一步）
+        for (const step of (error.details && error.details.steps) || []) {
+          await appendJsonl(stepFile, { ...base, ...step })
+        }
+        const willRetry = attemptNo < attempts
+        await appendJsonl(stepFile, { ...base, step: 'dispatch.fail',
+          code: error.code || 'DRIVER_FAILED', message: error.message,
+          details: error.details || {}, retry: willRetry })
+        if (willRetry) {
+          states[clientId] = { state: 'RETRYING', trace_id: trace,
+            reason: error.code || 'DRIVER_FAILED', attempts: attemptNo }
+          mark(clientId, {
+            state: 'retrying',
+            attempt: attemptNo,
+            reason: error.code || 'DRIVER_FAILED',
+            detail: `第 ${attemptNo} 次注入失败（${error.code || 'DRIVER_FAILED'}），${backoffMs * attemptNo}ms 后重试`,
+          })
+          await sleep(backoffMs * attemptNo)
+        } else {
+          states[clientId] = { state: 'FAILED', reason: error.code || 'DRIVER_FAILED',
+            message: error.message, trace_id: trace, attempts: attemptNo }
+          mark(clientId, { state: 'failed', detail: error.code || '失败',
+            reason: error.code || 'DRIVER_FAILED', message: error.message, attempts: attemptNo })
+          await markRosterClientFailed(home, { trace, clientId, reason: error.code || 'DRIVER_FAILED' }).catch(() => {})
         }
       }
-      const result = client.method === 'cli'
-        ? await injectViaCli(client, prompt, { workdir: checkedWorkdir, traceId: trace, clientId, onPhase })
-        : client.method === 'dsh-native'
-          // DSH 自己：宿主原生建工作区 → 建会话 → 完全访问 → 首条用户消息。
-          ? await injectViaDshNative({
-            workdir: checkedWorkdir,
-            prompt,
-            preset: (client.permission && client.permission.preset) || undefined,
-            onPhase,
-          })
-          : await injectViaCdp(client, prompt, {
-            launchTimeoutSeconds: config.console.inject_timeout_seconds,
-            workdir: checkedWorkdir,
-            onPhase,
-          })
-      for (const step of result.steps) await appendJsonl(stepFile, { ...base, ...step })
-      // 严格串行：一个客户端处理完，留一点时间让它的界面稳定，再处理下一个。
-      await sleep(Number(config.console.client_settle_ms) || 1500)
-      states[clientId] = { state: 'SENT', confirmed: result.confirmed, trace_id: trace,
-        target: result.target || null, warnings: result.warnings || [] }
-      mark(clientId, { state: 'sent', detail: '已发送，等待入群', confirmed: result.confirmed })
-    } catch (error) {
-      // 先把失败前已完成的步骤写进 trace（否则看不到卡在哪一步）
-      for (const step of (error.details && error.details.steps) || []) {
-        await appendJsonl(stepFile, { ...base, ...step })
-      }
-      await appendJsonl(stepFile, { ...base, step: 'dispatch.fail',
-        code: error.code || 'DRIVER_FAILED', message: error.message, details: error.details || {} })
-      states[clientId] = { state: 'FAILED', reason: error.code || 'DRIVER_FAILED',
-        message: error.message, trace_id: trace }
-      mark(clientId, { state: 'failed', detail: error.code || '失败', reason: error.code || 'DRIVER_FAILED', message: error.message })
-      await markRosterClientFailed(home, { trace, clientId, reason: error.code || 'DRIVER_FAILED' }).catch(() => {})
     }
   }
 

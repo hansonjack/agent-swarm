@@ -1936,6 +1936,10 @@ def _auto_dispatch_on_enter(home, pdir, project_id, agent, ctx, raw_goal,
     input_cfg = clients_cfg.get("input") or {}
     if input_cfg.get("auto_dispatch") is False:
         return None
+    if str(os.environ.get("AGENT_SWARM_NO_AUTO_DISPATCH") or "").strip().lower() in (
+            "1", "true", "yes", "on"):
+        return {"status": "SKIPPED",
+                "reason": "disabled by AGENT_SWARM_NO_AUTO_DISPATCH"}
     other_enabled = [cid for cid, cfg in (clients_cfg.get("clients") or {}).items()
                      if (cfg or {}).get("enabled") and cid != ctx.client]
     if not other_enabled:

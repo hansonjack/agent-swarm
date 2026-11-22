@@ -357,7 +357,7 @@ class ElectionTests(helpers.SwarmTestCase):
         self.assertEqual(self.phase(), "aborted")
 
         # 1) aborted 项目上建任务被硬拒（PROJECT_ABORTED）
-        draft = self.write_json("draft-abort.json", {
+        draft = self.write_json(self.home / "draft-abort.json", {
             "title": "should be blocked", "type": "operations",
             "objective": "blocked by aborted project",
             "outputs": ["artifacts/blocked.md"],

@@ -87,7 +87,7 @@ def _project_join_seen(home, launch, client_id):
                 continue
             if event.get("type") != "agent.joined":
                 continue
-            if str(event.get("client") or "") != str(client_id):
+            if not lib.same_client(event.get("client"), client_id):
                 continue
             if created and str(event.get("ts") or "") < created:
                 continue

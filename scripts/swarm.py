@@ -686,12 +686,56 @@ def cmd_election(args, ctx):
                          lib.EXIT_USAGE)
 
 
+def _input_smoke(args):
+    """Run the deterministic input smoke inside its own throwaway home.
+
+    The smoke owns its temp home, so this branch deliberately runs before
+    ``require_home``: a bare machine without ``~/.agent-swarm`` must still be
+    able to prove the input layer works.
+    """
+    from input import smoke as input_smoke
+    report_path = getattr(args, "report", None)
+    keep_home = bool(getattr(args, "keep_home", False) or report_path)
+    timeout = float(getattr(args, "timeout", 60.0) or 60.0)
+    report = input_smoke.run(keep_home=keep_home, timeout=timeout)
+    if report_path:
+        # Atomic temp+replace inside write_json: no .tmp residue on success.
+        lib.write_json(pathlib.Path(report_path), report)
+    stages = list(report.get("stages") or [])
+    lines = ["input smoke: %s" % ("ok" if report.get("ok") else "FAILED")]
+    for stage in stages:
+        lines.append("%s %-24s %s"
+                     % ("PASS" if stage.get("ok") else "FAIL",
+                        stage.get("name"),
+                        stage.get("error_code") or stage.get("state") or ""))
+    lines.append("temp home: %s (%s)"
+                 % (report.get("home"), report.get("cleanup")))
+    if not report.get("ok"):
+        failed = [str(stage.get("name")) for stage in stages
+                  if not stage.get("ok")]
+        details = {"failing_stage": failed[0] if failed else None,
+                   "failing_stages": failed,
+                   "report": report}
+        if report_path:
+            details["report_path"] = str(report_path)
+        raise lib.SwarmError(
+            "INPUT_SMOKE_FAILED",
+            "input smoke failed at %s" % (", ".join(failed) or "unknown stage"),
+            lib.EXIT_USAGE, details)
+    data = dict(report)
+    if report_path:
+        data["report_path"] = str(report_path)
+    return lib.Result("swarm.input.smoke", None, data, lines)
+
+
 def cmd_input(args, ctx):
     """Input automation configuration/dispatch/join commands."""
+    action = getattr(args, "input_command", None) or "list"
+    if action == "smoke":
+        return _input_smoke(args)
     from input import broker, launch_store, registry, setup as input_setup
     lib.require_home(ctx.home)
     home = pathlib.Path(ctx.home)
-    action = getattr(args, "input_command", None) or "list"
     if action == "setup":
         cfg = input_setup.configure(
             home, enable=getattr(args, "enable", None),
@@ -1666,6 +1710,17 @@ def add_subcommands(subparsers, top):
     in_dispatch.add_argument("--no-verify", dest="no_verify", action="store_true")
     in_dispatch.add_argument("--verify-timeout", dest="verify_timeout", type=float)
     in_dispatch.set_defaults(handler=cmd_input)
+    in_smoke = input_sub.add_parser(
+        "smoke", parents=[lib.common_parent_parser()],
+        help="run the deterministic input automation smoke")
+    in_smoke.add_argument("--keep-home", dest="keep_home",
+                          action="store_true",
+                          help="keep the throwaway temp home for inspection")
+    in_smoke.add_argument("--report",
+                          help="write the JSON report to this path")
+    in_smoke.add_argument("--timeout", type=float, default=60.0,
+                          help="per-stage timeout in seconds (default 60)")
+    in_smoke.set_defaults(handler=cmd_input)
     input_cmd.set_defaults(handler=cmd_input)
     capabilities = lib.add_subcommand(
         subparsers, "capabilities",

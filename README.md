@@ -100,7 +100,7 @@ v1.9 完成两份评审的剩余 P2/P3（共 391 个测试）：
   limit 校验、`bench` 10 万事件基线；性能冷路径未达标已如实记录。
 
 v1.10 吸收 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT，研究原型）
-的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 481 个测试）：
+的四个机制并改造为纯文件/对等实现（映射见 [reference/dsh-superagent-mapping.md](reference/dsh-superagent-mapping.md)，共 490 个测试）：
 
 - **dropped 报告语义**：持单者发现「无需处理」（不可复现/与已完成工作重复/已被替代）时
   `claim_task.py drop --task T --reason`：claim 归档、任务置 `dropped`、原因写进 notes 与
@@ -150,7 +150,7 @@ v1.11 修正「做完任务不交接，其他客户端一直等」：
 - 协议/模板同步：`protocols/verification.md`、`protocols/implementation.md`、`protocols/task-market.md`、
   `reference/cli-reference.md`、worker `WORKER_PROMPT.md`/`WORK_ORDER.md` 全部写明「交棒后立刻领下一单」。
 - 测试：新增 `tests/test_handoff.py`（4 项：submit 释放 claim / 验收者无 claim 验证 / 拒绝回 ready
-  他人可 claim / 重新提交需 claim）；全量 481 项。
+  他人可 claim / 重新提交需 claim）；全量 490 项。
 
 v1.12 预规划竞选制选举（`design-proposal-election-attention-final-20261103.md` 的落地）：
 
@@ -169,7 +169,7 @@ v1.12 预规划竞选制选举（`design-proposal-election-attention-final-20261
   回到 v1.11 行为；`discover_project.py enter --no-election` 在创建时冻结关闭；旧项目无 planner
   时 fallback created_by。竞选期 create/update goal 返回 `ELECTION_IN_PROGRESS`。
 - 测试：新增 `tests/test_election.py`（campaign 闸门 / 投票整合 / 错峰 / 重选举 / 注意力路由 /
-  gate 转移 / --no-election）；全量 481 项。
+  gate 转移 / --no-election）；全量 490 项。
 
 v1.13 跨客户端输入自动化（`input-ui-automation-design-20261103.md` 的落地）：
 
@@ -188,7 +188,7 @@ v1.13 跨客户端输入自动化（`input-ui-automation-design-20261103.md` 的
 - **可选依赖**：桌面 UI Automation 需要 `uiautomation`（或等价 UIA 后端）；未安装时桌面
   adapter 返回 `SKIP_UNSUPPORTED`，CLI/手动输入仍可用。核心 swarm 仍只依赖 Python 标准库。
 - 测试：新增 `tests/test_input.py`（setup/手动增删、launch 排除 initiator、dry-run、join ack、
-  配置校验、adapter probe）；全量 481 项。
+  配置校验、adapter probe）；全量 490 项。
 
 v1.13.1 跨客户端自动输入 E2E 修复（2026-11-03 实测）：
 
@@ -332,7 +332,7 @@ v1.14 让位与续接（LLM 限流/欠费时任务不烂在手里）：
   `rate_limited` 可用 `--resume-after` 保留原 Agent 的优先回抢权。
 - 新事件：`task.checkpoint` / `task.yielded` / `task.resumed` / `task.at_risk` / `agent.fatigued`；
   新 schema：`checkpoint` / `handover`；新脚本 `scripts/handover.py`，协议见
-  [protocols/handover.md](protocols/handover.md)；测试 +11（全量 481 项）。
+  [protocols/handover.md](protocols/handover.md)；测试 +11（全量 490 项）。
 
 v1.15.1 控制台插件联调修复（真实分发失败排查）：
 
@@ -354,6 +354,19 @@ v1.15.2 恢复控制台注入内容为 `/agent-swarm <插件输入>`：
   单命令行 spawn、Pi `--model deepseek-flash`、`auto_dispatch` 读 input 配置、切 tab 不丢 busy。
 - 实测：dsh + workbuddy + pi 收到完全一致的 `/agent-swarm 审查代码，只审查不修改`，
   三者 JOINED 同一项目 P-goal-0e07fe94bb37，status=COMPLETED（60.8s）。
+
+v1.15.3 确定性输入冒烟（一条命令验证输入层）：
+
+- `python scripts/swarm.py input smoke --json` 在一次性临时 home 内跑完
+  init → setup/validate → launch dry-run（排除发起者）→ 模拟 goal 转发入群 →
+  dispatch JOINED，并断言 `INPUT_WORKDIR_MISMATCH` / `INPUT_CONFIG_INVALID`
+  两个护栏；全程不打开任何真实客户端。
+- 安全闸：模拟 enter 前把 `input.auto_dispatch` 固定为 false，目标客户端的
+  launch 命令替换为不存在的命令；成功默认删除临时 home，`--keep-home` 保留，
+  `--report PATH` 写出完整 JSON 报告。
+- 测试：`tests/test_input_smoke.py`（6 个用例）；用法、阶段与边界见
+  [docs/input-smoke.md](docs/input-smoke.md)。真实 UIA/CDP 注入仍由
+  `swarm.py input probe` / 控制台检查覆盖。
 
 跨机器（共享网络盘）仍是**可选/预留能力**，本机模式不需要任何配置。
 
@@ -534,7 +547,8 @@ python scripts/swarm.py duplicates --json
 python scripts/swarm.py init                         # 幂等；首次运行创建 home
 python scripts/swarm.py doctor                       # 全绿（15 schemas / 11 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
-python -m unittest discover -s tests -v              # 481 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
+python scripts/swarm.py input smoke --json           # 输入层冒烟（临时 home，不打开客户端）
+python -m unittest discover -s tests -v              # 490 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -569,7 +583,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 13 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告**、监控用法、共享 OV 配置 |
-| `tests/` | 481 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
+| `tests/` | 490 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装

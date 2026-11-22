@@ -3,8 +3,9 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
+// v4：prepare 步骤改为「代码所有」（丢弃持久化旧数组）+ 桌面客户端注入重试。
 // v3：新增 defaults.election.score_weights（metrics 决胜的评分权重，配置页可调）。
-export const CONFIG_VERSION = 3
+export const CONFIG_VERSION = 4
 
 // 评分分项默认权重 —— 与 scripts/election.py 的 DEFAULT_SCORE_WEIGHTS 保持一致。
 export const DEFAULT_SCORE_WEIGHTS = {
@@ -67,7 +68,7 @@ export function defaultClients() {
         { action: 'dismiss', times: 2, waitMs: 400 },
         { action: 'clickText', text: '新建任务', optional: true, real: true, retry: 2, waitMs: 1200 },
         { action: 'openMenu', selector: '[class*="workspace-chip"]', readyText: '创建项目', attempts: 8, retryMs: 1000 },
-        { action: 'clickText', text: '{workdirBase}', minX: 600, optional: true, retry: 3, retryMs: 600, waitMs: 1000 },
+        { action: 'clickText', text: '{workdirBase}', minX: 600, optional: true, partial: true, retry: 3, retryMs: 600, waitMs: 1000 },
         { action: 'openMenu', selector: '[class*="workspace-chip"]', readyText: '创建项目', attempts: 8, retryMs: 1000, optional: true, onlyIfSkipped: '{workdirBase}' },
         { action: 'clickText', text: '创建项目', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 2000 },
         { action: 'fillSelector', selector: 'input[placeholder="新项目"]', value: '{workdirBase}', optional: true, onlyIfSkipped: '{workdirBase}', waitMs: 500 },
@@ -87,11 +88,7 @@ export function defaultClients() {
         // 「确认启用」是 disabled）→「确认启用」。这段顺序是实测可用的；建/选项目会重置权限，
         // 所以它必须排在项目步骤之后。
         { action: 'dismiss', times: 2, waitMs: 500 },
-        { action: 'openMenu', textRegex: '^(完全访问|变更前确认|自主模式|计划模式)$', readyText: '完全访问', attempts: 8, retryMs: 1000, waitMs: 1000 },
-        { action: 'clickText', container: '[role="menuitemradio"],[role="menuitemcheckbox"]', text: '完全访问', partial: true, real: true, retry: 3, retryMs: 700, waitMs: 1600 },
-        { action: 'clickSelector', selector: '[role="checkbox"]', optional: true, waitMs: 800 },
-        { action: 'clickText', text: '确认启用', optional: true, real: true, retry: 3, retryMs: 800, waitMs: 2200 },
-        { action: 'expectText', container: 'button', text: '完全访问', partial: true, retry: 6, retryMs: 800, optional: true },
+        { action: 'forcePermission', want: '完全访问', waitMs: 1200 },
       ],
     },
     workbuddy: {
@@ -110,16 +107,14 @@ export function defaultClients() {
       prepare: [
         { action: 'clickText', text: '新建任务', optional: true, waitMs: 1200 },
         { action: 'openMenu', selector: '.cr-workspace-picker', readyText: '搜索分组' },
-        { action: 'clickText', container: 'li.wb-dropdown__item', text: '{workdirBase}', optional: true, waitMs: 1500 },
+        { action: 'clickText', container: 'li.wb-dropdown__item', text: '{workdirBase}', optional: true, partial: true, waitMs: 1500 },
         { action: 'clickText', container: 'li.wb-dropdown__item', text: '选择本地文件夹', optional: true, real: true, waitMs: 1800 },
         { action: 'nativeFolder', optional: true, timeoutMs: 25000, waitMs: 2000 },
         { action: 'expectText', container: '.cr-workspace-picker', text: '{workdirBase}', optional: true },
                         // WorkBuddy：控件文案「允许完全访问」→ 点开后是「确认允许完全访问？」对话框，
         // 要勾「我已了解风险，并对自己的数据安全负责」再点「允许完全访问」；未开时芯片显示「默认权限」。
         { action: 'dismiss', times: 2, waitMs: 500 },
-        { action: 'ensurePermission', readSelector: '.cr-permission-setting', want: '允许完全访问',
-          selector: '.cr-permission-setting', container: '[role="menuitem"]', option: '允许完全访问',
-          checkbox: 'input[type="checkbox"]', confirm: '允许完全访问', attempts: 3, waitMs: 800, optional: true },
+        { action: 'forcePermission', want: '允许完全访问', waitMs: 1200 },
       ],
     },
     codebuddy: {
@@ -239,6 +234,18 @@ function normalizeClient(id, value, fallback) {
   merged.surface = { ...base.surface, ...((value && value.surface) || {}) }
   merged.submit = { ...base.submit, ...((value && value.submit) || {}) }
   merged.ready = { ...(base.ready || {}), ...((value && value.ready) || {}) }
+  // prepare 步骤归代码所有：clients.json 是持久化的，旧数组会永远覆盖新默认
+  // （实测 zcode 的 18 步旧数组没有 optional 修复，导致代码修好后依然 PREPARE_FAILED）。
+  // 控制台不提供 prepare 编辑入口，因此这里直接丢弃持久化值，只认代码默认。
+  merged.prepare = JSON.parse(JSON.stringify(base.prepare || []))
+  // 桌面客户端注入重试：cdp 默认 2 次重试（共 3 次尝试），dsh-native 默认 1 次重试；
+  // CLI 仍为 0（CLI 失败多为环境/额度问题，重试只会更慢）。
+  const retryDefault = base.method === 'cdp' ? 2 : (base.method === 'dsh-native' ? 1 : 0)
+  const retry = Number(merged.retry_attempts)
+  merged.retry_attempts = Number.isFinite(retry) && retry >= 0
+    ? Math.min(4, Math.floor(retry)) : retryDefault
+  const backoff = Number(merged.retry_backoff_ms)
+  merged.retry_backoff_ms = Number.isFinite(backoff) && backoff >= 0 ? backoff : 3000
   merged.enabled = Boolean(merged.enabled)
   merged.port = Number.isFinite(Number(merged.port)) ? Number(merged.port) : base.port
   return merged

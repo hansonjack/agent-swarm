@@ -55,7 +55,8 @@ import fs from 'node:fs/promises'
 import nodeFs from 'node:fs'
 import os from 'node:os'
 import nodePath from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath } from "node:url"
+import { createHash } from "node:crypto"
 
 import { probeDshNative } from './dsh-native.js'
 
@@ -476,7 +477,27 @@ export async function runPrepare(ctx) {
         }
         if (option) await clickAt(session, option[0], option[1])
         if (step.checkbox) {
-          const cb = await session.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(step.checkbox)}); if (!el || el.offsetParent === null) return null; const r = el.getBoundingClientRect(); return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]; })()`)
+          // 复选框形态不统一：ZCode/WorkBuddy 用的是 button[role="checkbox"]（不是 input）。
+          // 依次尝试配置选择器 → [role="checkbox"] → 「我已了解风险」文字标签，避免点不中。
+          const trySelectors = [step.checkbox, '[role="alertdialog"] [role="checkbox"]', '[role="checkbox"]',
+            'label:has-text("我已了解风险")'].filter(Boolean)
+          let cb = null
+          for (const sel of trySelectors) {
+            cb = await session.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el || el.offsetParent === null) return null; const r = el.getBoundingClientRect(); if (r.width < 4 || r.height < 4) return null; return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)]; })()`)
+            if (cb) break
+          }
+          if (!cb) {
+            // 兜底：按文字找风险确认标签并点击（label 文字命中通常也能切换选中态）。
+            const labelPt = await session.evaluate(`(() => {
+              const nodes = [...document.querySelectorAll('label,span,div')]
+                .filter((n) => n.offsetParent !== null && (n.innerText || '').includes('我已了解风险'));
+              const pick = nodes.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length)[0];
+              if (!pick) return null;
+              const r = pick.getBoundingClientRect();
+              return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)];
+            })()`)
+            if (labelPt) { await clickAt(session, labelPt[0], labelPt[1]); await sleep(500) }
+          }
           if (cb) { await clickAt(session, cb[0], cb[1]); await sleep(500) }
         }
         if (step.confirm) {
@@ -496,7 +517,74 @@ export async function runPrepare(ctx) {
           : { ok: false, reason: 'PERMISSION_NOT_APPLIED', current: after ? after.current : null, tries }
       }
       done.push({ step: action, want, ...result, duration_ms: Date.now() - started })
+    } else if (action === 'forcePermission') {
+      // ZCode 的权限菜单没有标准 role（普通 div），clickText/ensurePermission 都可能找不到。
+      // 这里按「文字 + 可见 + 小面积」直接操作：读芯片 → 已是目标则跳过 → 点芯片 →
+      // 点含目标文字的菜单项 → 处理 alertdialog 勾选/确认 → 回读校验。
+      const want = render(step.want || step.text || '', workdir)
+      const read = () => session.evaluate(`(() => {
+        const want = ${JSON.stringify(want)};
+        const nodes = [...document.querySelectorAll('button,div,span')]
+          .filter((n) => n.offsetParent !== null && (n.innerText || '').trim() === want);
+        return nodes.length ? want : null;
+      })()`)
+      const clickChip = () => session.evaluate(`(() => {
+        const re = /^(完全访问|变更前确认|自主模式|计划模式)$/;
+        const nodes = [...document.querySelectorAll('button,div,span')]
+          .filter((n) => n.offsetParent !== null && re.test((n.innerText || '').trim()));
+        const pick = nodes.sort((a, b) => {
+          const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+          return (ra.width * ra.height) - (rb.width * rb.height);
+        })[0];
+        if (!pick) return false;
+        pick.click();
+        return true;
+      })()`)
+      const clickOption = () => session.evaluate(`(() => {
+        const want = ${JSON.stringify(want)};
+        const nodes = [...document.querySelectorAll('div,button,[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"]')]
+          .filter((n) => n.offsetParent !== null && (n.innerText || '').includes(want));
+        const pick = nodes.sort((a, b) => {
+          const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+          return (ra.width * ra.height) - (rb.width * rb.height);
+        })[0];
+        if (!pick) return false;
+        pick.click();
+        return true;
+      })()`)
+      const handleDialog = () => session.evaluate(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const dlg = document.querySelector('[role="alertdialog"]');
+        if (!dlg) return 'no-dialog';
+        const box = dlg.querySelector('[role="checkbox"]') || dlg.querySelector('input[type="checkbox"]');
+        if (box && box.getAttribute('aria-checked') !== 'true' && !box.checked) {
+          box.click();
+          await sleep(400);
+        }
+        const btn = [...dlg.querySelectorAll('button')].find((b) => (b.innerText || '').trim() === '确认启用');
+        if (!btn) return 'no-confirm';
+        for (let i = 0; i < 10 && btn.disabled; i += 1) await sleep(200);
+        if (btn.disabled) return 'confirm-disabled';
+        btn.click();
+        await sleep(800);
+        return 'confirmed';
+      })()`)
+      let ok = Boolean(await read())
+      if (!ok) {
+        await clickChip()
+        await sleep(1000)
+        await clickOption()
+        await sleep(1200)
+        const dialogResult = await handleDialog()
+        await sleep(800)
+        ok = Boolean(await read())
+        result = ok ? { ok: true, dialog: dialogResult } : { ok: false, reason: 'PERMISSION_NOT_APPLIED', dialog: dialogResult }
+      } else {
+        result = { ok: true, already: true }
+      }
+      done.push({ step: action, want, ...result, duration_ms: Date.now() - started })
     } else if (action === 'press') {
+
       const key = step.key || 'Enter'
       await session.call('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key, windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
       await session.call('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
@@ -1292,6 +1380,13 @@ function dataDirCompat() {
   return process.env.AGENT_SWARM_CONSOLE_DIR || nodePath.join(os.homedir(), '.dsh', 'agent-swarm-console')
 }
 
+/** 每个 launch 独立的 CLI agent id；与 scripts/input/cli_base.py 的 _agent_id_for 同算法。 */
+export function cliAgentId(clientId, launchId) {
+  const slug = String(clientId || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "cli"
+  const digest = createHash("sha256").update(String(launchId || ""), "utf8").digest("hex").slice(0, 12)
+  return "A-" + slug + "-cli-" + digest
+}
+
 export async function injectViaCli(client, prompt, options = {}) {
   const { command, arguments: args = [] } = client.launch || {}
   if (!command) throw new DriverError('LAUNCH_NOT_CONFIGURED', 'launch.command is empty')
@@ -1313,7 +1408,7 @@ export async function injectViaCli(client, prompt, options = {}) {
     // 客户端身份：技能侧把 AGENT_SWARM_CLIENT / AGENT_SWARM_AGENT 当作 --client/--agent 的默认值，
     // 避免 Agent 自己编一个（实测 opencode 曾自称 zcode，导致入群归属错）。
     AGENT_SWARM_CLIENT: clientId,
-    AGENT_SWARM_AGENT: 'A-' + String(clientId).replace(/[^A-Za-z0-9]+/g, '-') + '-cli',
+    AGENT_SWARM_AGENT: cliAgentId(clientId, options.launchId || options.traceId),
     AGENT_SWARM_WORKDIR: options.workdir || '',
   }
   const spawnOptions = {

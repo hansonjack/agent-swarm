@@ -2442,6 +2442,15 @@ def count_tasks_by_status(tasks):
     return counts
 
 
+def same_client(left, right) -> bool:
+    """两个客户端名是否指同一个客户端（claude_code == claude-code）。
+
+    客户端自报与配置 id 的下划线/连字符写法不同；任何「按客户端名比较」的地方
+    都必须用这个函数，否则会漏判（实测 broker 的入群判定因此失效）。
+    """
+    return normalize_client(left) == normalize_client(right)
+
+
 def require_not_aborted(project: dict, action: str = "work") -> None:
     """终止项目（election aborted）不允许再建任务/认领/规划。
 
@@ -2683,7 +2692,7 @@ def client_agent_stats(pdir, client, config):
     """A18.2: per-client capacity accounting (stale agents free a slot)."""
     client = normalize_client(client)
     agents = [doc for doc in all_agents(pdir)
-              if doc.get("client") == client]
+              if same_client(doc.get("client"), client)]
     now = now_utc()
     active = [doc for doc in agents if not agent_is_stale(doc, config, now)]
     capacity = max_agents_per_client(config)
