@@ -1207,7 +1207,8 @@ export async function injectViaCdp(client, text, options = {}) {
     // Workspace first: a prompt must land in the project directory the user
     // picked in the console, not in whatever conversation happened to be open.
     const warnings = []
-    if (Array.isArray(client.prepare) && client.prepare.length) {
+    // 声明式步骤序列（runPrepare）：作为 agent 模式的回退，也供 prepare_mode='declarative' 使用。
+    const runDeclarative = async () => {
       const prepared = await runPrepare({ session, steps: client.prepare, workdir: options.workdir })
       for (const item of prepared.steps || []) steps.push({ step: 'prepare:' + item.step, ...item })
       for (const item of prepared.skipped || []) {
@@ -1215,6 +1216,37 @@ export async function injectViaCdp(client, text, options = {}) {
           text: item.text || item.selector })
         warnings.push(`WORKDIR_STEP_SKIPPED:${item.step}${item.text ? ':' + item.text : ''}`)
       }
+      return prepared
+    }
+    const hasDeclarative = Array.isArray(client.prepare) && client.prepare.length > 0
+    // prepare_mode='agent'：宿主模型驱动的自适应 prepare（最终方案，UI 变了自动适应）。
+    // 失败时回退到声明式步骤（双保险），避免模型偶发失误直接让分发失败。
+    if (client.prepare_mode === 'agent') {
+      const { agentPrepare } = await import('./agent-prepare.js')
+      let prepared
+      try {
+        prepared = await agentPrepare({ session, client, workdir: options.workdir, onPhase: options.onPhase })
+      } catch (error) {
+        prepared = { ok: false, failed: { step: 'agent', reason: String(error.message || error) }, steps: [] }
+      }
+      for (const item of prepared.steps || []) steps.push({ step: 'prepare:' + item.step, ...item })
+      if (!prepared.ok) {
+        if (hasDeclarative) {
+          steps.push({ step: 'prepare-agent-fallback', status: 'retry', reason: (prepared.failed || {}).reason })
+          const fallback = await runDeclarative()
+          if (!fallback.ok) {
+            const failed = fallback.failed || {}
+            throw new DriverError('PREPARE_FAILED',
+              `agent+declarative prepare failed at ${failed.step}: ${failed.reason || ''}`, { failed, steps })
+          }
+        } else {
+          const failed = prepared.failed || {}
+          throw new DriverError('PREPARE_FAILED',
+            `agent prepare failed: ${failed.reason || 'unknown'}`, { failed, steps })
+        }
+      }
+    } else if (hasDeclarative) {
+      const prepared = await runDeclarative()
       if (!prepared.ok) {
         const failed = prepared.failed || {}
         throw new DriverError('PREPARE_FAILED',

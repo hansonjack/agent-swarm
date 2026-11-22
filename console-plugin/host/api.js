@@ -11,6 +11,7 @@ import { checkCli, readCliChecks } from './cli-check.js'
 import { readElections } from './election.js'
 import { listDshWorkspaces } from './dsh-native.js'
 import { readProjectDetail } from './projects.js'
+import { probeLlm, setDefaultModel } from './agent-prepare.js'
 
 const CLI_CHECK_MEMO = new Map()
 const CLI_CHECK_INFLIGHT = new Map()
@@ -139,6 +140,9 @@ export function createApi({ ctx, home }) {
     'GET /config': async () => ({ config: await loadConfig(dataDir()) }),
     'POST /config': async (_url, payload) => ({ config: await saveConfig(dataDir(), payload) }),
     'GET /capabilities': async () => ({ ok: true, home }),
+    // Agent 驱动 prepare 的模型链路探针：确认宿主 ctx.llm + 默认模型可用。
+    'GET /agent-prepare/probe': async () => probeLlm(),
+    'POST /agent-prepare/model': async (_url, payload) => setDefaultModel(payload && payload.provider, payload && payload.model),
     // 运维可观测：宿主推进器跑了多少轮、推进/跳过/错误数、最近的退避项目。
     'GET /ticker': async () => readTickerStats(),
     // DSH 原生工作区列表：面板的目录选择器与原生「添加工作区目录」保持一致

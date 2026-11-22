@@ -64,3 +64,14 @@ test('qoder 持久化覆盖 launch.command 为绝对路径时保留（不在 PAT
   // 参数仍来自代码默认（launch 合并只覆盖 command）
   assert.deepEqual(config.clients.qoder.launch.arguments, ['-p', '{prompt}'])
 })
+
+test('prepare_mode：cdp 桌面客户端默认 agent，CLI 默认 declarative，持久化可覆盖', () => {
+  const config = normalizeConfig({ clients: {} })
+  assert.equal(config.clients.workbuddy.prepare_mode, 'agent')
+  assert.equal(config.clients.zcode.prepare_mode, 'agent')
+  assert.equal(config.clients.claude_code.prepare_mode, 'declarative')
+  assert.equal(config.clients.qoder.prepare_mode, 'declarative')
+  const overridden = normalizeConfig({ clients: { workbuddy: { prepare_mode: 'declarative' }, zcode: { prepare_mode: 'agent' } } })
+  assert.equal(overridden.clients.workbuddy.prepare_mode, 'declarative')
+  assert.equal(overridden.clients.zcode.prepare_mode, 'agent')
+})

@@ -250,6 +250,11 @@ function normalizeClient(id, value, fallback) {
   // （实测 zcode 的 18 步旧数组没有 optional 修复，导致代码修好后依然 PREPARE_FAILED）。
   // 控制台不提供 prepare 编辑入口，因此这里直接丢弃持久化值，只认代码默认。
   merged.prepare = JSON.parse(JSON.stringify(base.prepare || []))
+  // prepare 模式：'agent'=宿主模型驱动的自适应 prepare（最终方案，UI 变了自动适应，失败回退声明式）；
+  // 'declarative'=步骤序列。桌面 GUI（cdp）客户端默认 agent；持久化值可覆盖。
+  merged.prepare_mode = (value && (value.prepare_mode === 'agent' || value.prepare_mode === 'declarative'))
+    ? value.prepare_mode
+    : (base.prepare_mode || (base.method === 'cdp' ? 'agent' : 'declarative'))
   // 桌面客户端注入重试：cdp 默认 2 次重试（共 3 次尝试），dsh-native 默认 1 次重试；
   // CLI 仍为 0（CLI 失败多为环境/额度问题，重试只会更慢）。
   const retryDefault = base.method === 'cdp' ? 2 : (base.method === 'dsh-native' ? 1 : 0)
