@@ -770,6 +770,8 @@ export async function advanceElections({ home, dataDir } = {}) {
 
 export async function dispatch({ goal, workdir, targets, dryRun = false, initiator = 'dsh', trace: presetTrace = null }) {
   if (!goal || !goal.trim()) throw new PluginError('USAGE', 'goal is required')
+  // 分发前自动确保各客户端接本地共享 OV（幂等，一会话一次，无需用户配置）。
+  try { const { autoSetupSharedOv } = await import('./openviking.js'); autoSetupSharedOv() } catch { /* 静默降级 */ }
   // 目录必须在动手之前校验：空/相对路径/看起来像目标文本/不存在 → USAGE 拒绝。
   const checkedWorkdir = await validateWorkdir(workdir, dryRun)
   const home = resolveHome()

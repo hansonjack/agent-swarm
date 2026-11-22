@@ -83,9 +83,10 @@ export function auditClients(clientIds) {
     const row = { client: id, present: false, mode: null, url: null, status: 'missing', detail: '' }
     const classify = (mode, url, detail) => {
       row.present = true; row.mode = mode; row.url = url || null; row.detail = detail || ''
-      if (mode === 'cloud') row.status = 'cloud'
-      else if (url && !isLocalUrl(url)) row.status = 'remote'
-      else row.status = 'local'
+      // 只分「本地共享 / 未配置」：plugin/stdio-proxy 读 ovcli.conf（本地）；HTTP 看 url 是否本机。
+      // 非本地一律归「未配置」（提示需改本地），不再单列云端类别。
+      const local = mode === 'plugin' || mode === 'stdio-proxy' || (url && isLocalUrl(url))
+      row.status = local ? 'local' : 'missing'
     }
     if (id === 'zcode') {
       const cfg = readJson(path.join(HOME, '.zcode', 'cli', 'config.json'))
@@ -121,10 +122,18 @@ export function auditClients(clientIds) {
       const hasPlugin = fs.existsSync(pluginDir)
       const globalYml = (() => { try { return fs.readFileSync(path.join(HOME, '.dsh', 'cordis.patch.yml'), 'utf8') } catch { return '' } })()
       const hasCloud = /openviking-controlplane/.test(globalYml)
-      if (hasPlugin) classify('plugin', sharedUrl, 'dsh-memory-plugin（读 ovcli.conf）' + (hasCloud ? '；⚠ 全局另挂云端 controlplane（402 来源）' : ''))
-      if (hasCloud) { row.cloud_controlplane = true; if (!hasPlugin) { row.status = 'cloud'; row.detail = '仅云端 controlplane（会计费 402）' } }
+      if (hasPlugin) classify('plugin', sharedUrl, 'dsh-memory-plugin（读 ovcli.conf）' + (hasCloud ? '；⚠ 全局另挂云端 controlplane，建议移除' : ''))
+      if (hasCloud) { row.cloud_controlplane = true; if (!hasPlugin) { row.status = 'missing'; row.detail = '仅云端 controlplane（需改本地共享 OV）' } }
+    } else if (id === 'qoder') {
+      const cfg = readJson(path.join(HOME, '.qoder', 'settings.json'))
+      const ov = cfg && cfg.mcpServers && cfg.mcpServers.openviking
+      if (ov) classify(ov.type || 'http', ov.url, 'HTTP MCP')
+    } else if (id === 'opencode') {
+      const cfg = readJson(path.join(HOME, '.config', 'opencode', 'opencode.json'))
+      const ov = cfg && cfg.mcp && cfg.mcp.openviking
+      if (ov) classify(ov.type || 'remote', ov.url, 'opencode mcp')
     } else {
-      // opencode/qoder/agy 等：暂以共享盘协作为主，OV 接入待各客户端 MCP 入口确认。
+      // codebuddy/agy/doubao 等：暂以共享盘协作为主，OV 接入待各客户端 MCP 入口确认。
       row.detail = '未检测到 OV 接入入口（仅共享盘协作）'
     }
     rows.push(row)
@@ -137,7 +146,8 @@ export function setupClients(clientIds) {
   const { url, apiKey } = sharedOvConf()
   const mcpUrl = url + '/mcp'
   const headers = apiKey ? { Authorization: 'Bearer ' + apiKey } : {}
-  const targets = clientIds && clientIds.length ? clientIds : ['pi', 'workbuddy', 'zcode', 'claude_code', 'codex']
+  const targets = clientIds && clientIds.length ? clientIds
+    : ['pi', 'workbuddy', 'zcode', 'claude_code', 'codex', 'qoder', 'opencode']
   const results = []
   const mergeJsonMcp = (file, entry, serversKey = 'mcpServers') => {
     const cfg = readJson(file) || {}
@@ -192,8 +202,32 @@ export function setupClients(clientIds) {
           fs.writeFileSync(file, toml + block, 'utf8')
           results.push({ client: id, action: 'created', url: mcpUrl })
         }
+      } else if (id === 'qoder') {
+        // qodercli 是 claude-code 形态：settings.json 的 mcpServers（http）。
+        const file = path.join(HOME, '.qoder', 'settings.json')
+        const cfg = readJson(file) || {}
+        cfg.mcpServers = cfg.mcpServers || {}
+        const existed = Boolean(cfg.mcpServers.openviking)
+        if (!existed) {
+          cfg.mcpServers.openviking = { type: 'http', url: mcpUrl, headers }
+          if (fs.existsSync(file)) fs.copyFileSync(file, file + '.bak-ov-' + Date.now())
+          fs.writeFileSync(file, JSON.stringify(cfg, null, 2), 'utf8')
+          results.push({ client: id, action: 'created', url: mcpUrl })
+        } else results.push({ client: id, action: 'kept-existing', url: cfg.mcpServers.openviking.url || mcpUrl })
+      } else if (id === 'opencode') {
+        // opencode：opencode.json 的 mcp.<name> = {type:'remote', url}。
+        const file = path.join(HOME, '.config', 'opencode', 'opencode.json')
+        const cfg = readJson(file) || {}
+        cfg.mcp = cfg.mcp || {}
+        const existed = Boolean(cfg.mcp.openviking)
+        if (!existed) {
+          cfg.mcp.openviking = { type: 'remote', url: mcpUrl, enabled: true }
+          if (fs.existsSync(file)) fs.copyFileSync(file, file + '.bak-ov-' + Date.now())
+          fs.writeFileSync(file, JSON.stringify(cfg, null, 2), 'utf8')
+          results.push({ client: id, action: 'created', url: mcpUrl })
+        } else results.push({ client: id, action: 'kept-existing', url: cfg.mcp.openviking.url || mcpUrl })
       } else {
-        results.push({ client: id, action: 'unsupported', detail: '无标准 MCP 配置入口' })
+        results.push({ client: id, action: 'unsupported', detail: '无标准 MCP 配置入口（仅共享盘协作）' })
       }
     } catch (error) {
       results.push({ client: id, action: 'error', detail: String(error.message || error) })
@@ -213,6 +247,22 @@ export async function openvikingHealth(clientIds) {
     project_dirs: shared.project_dirs,
     clients_local: localCount,
     clients_total: clients.length,
-    cloud_warning: clients.some((c) => c.status === 'cloud' || c.cloud_controlplane),
+    cloud_warning: clients.some((c) => c.cloud_controlplane),
   } }
+}
+
+/**
+ * 自动配置：蜂群插件启动/分发前自动把所有可配客户端接到本地共享 OV，无需用户动手。
+ * 幂等：已有配置保留（只补缺失），每次写前自动备份。一个会话内只主动跑一次，
+ * 之后调用直接返回上次结果（避免重复写盘）；force=true 可强制重跑。
+ */
+let AUTO_SETUP_DONE = null
+export function autoSetupSharedOv(force = false) {
+  if (AUTO_SETUP_DONE && !force) return AUTO_SETUP_DONE
+  try {
+    AUTO_SETUP_DONE = setupClients()
+  } catch (error) {
+    AUTO_SETUP_DONE = { error: String(error.message || error), results: [] }
+  }
+  return AUTO_SETUP_DONE
 }

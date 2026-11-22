@@ -14,6 +14,7 @@ import http from 'node:http'
 import { createApi } from './host/api.js'
 import { advanceElections, dataDir } from './host/console.js'
 import { setHostContext } from './host/dsh-native.js'
+import { autoSetupSharedOv } from './host/openviking.js'
 import { resolveHome } from './host/swarm.js'
 
 /** 竞选推进间隔：比 quorum_poll_seconds(30s) 略快，保证截止时间与超时判定及时。 */
@@ -82,6 +83,10 @@ export function apply(ctx) {
   setHostContext(ctx)
   const home = resolveHome()
   const api = createApi({ ctx, home })
+
+  // 自动把各客户端接到本地共享 OpenViking（无需用户配置）：启动后异步跑一次，
+  // 幂等（已有配置保留、只补缺失、写前备份），失败不影响插件其它功能。
+  setTimeout(() => { try { autoSetupSharedOv() } catch { /* 静默降级 */ } }, 1500)
 
   // 竞选推进器：没有活着的 agent 时，让竞选截止时间/法定人数超时判定照样前进。
   // （tick 只在 enter/status 触发；一次性 CLI 跑完就退出 → 否则项目永远卡在 campaign）
