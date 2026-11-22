@@ -1,4 +1,4 @@
-﻿# 填写并确认 Windows「选择文件夹」对话框（不依赖 UIA，纯 Win32 消息）。
+# 填写并确认 Windows「选择文件夹」对话框（不依赖 UIA，纯 Win32 消息）。
 #
 # 为什么不用 uiautomation：Electron 的 dialog.showOpenDialog 打开的是 Shell 的
 # Common Item Dialog；当宿主主进程处于模态等待时，UIA 查询会拿不到这个窗口，
@@ -12,8 +12,8 @@ param(
   [Parameter(Mandatory = $true)][string]$Path,
   [string]$OutFile = '',
   [string]$ProcessId = '',
-  [string]$Titles = '浏览文件夹|选择文件夹|选择目录|Select Folder|Browse For Folder',
-  [string]$ConfirmNames = '选择文件夹|确定|打开|Select Folder|OK|Open',
+  [string]$Titles = '浏览文件夹|选择文件夹|选择目录|选择工作目录|工作目录|Select Folder|Browse For Folder|Open|打开',
+  [string]$ConfirmNames = '选择文件夹|选择|确定|打开|Select Folder|Select|OK|Open',
   [int]$TimeoutSeconds = 10
 )
 
@@ -91,7 +91,11 @@ while ((Get-Date) -lt $deadline) {
     if (-not [FolderDialogWin32]::IsWindowVisible($hwnd)) { continue }
     if ([FolderDialogWin32]::Cls($hwnd) -ne '#32770') { continue }
     $text = [FolderDialogWin32]::Text($hwnd)
-    if ($titleList -notcontains $text) { continue }
+    # 标题用「包含」匹配而非全等：WorkBuddy/Electron 的文件夹对话框标题常带后缀或自定义
+    # （如「选择工作目录」），全等匹配会 DIALOG_NOT_FOUND。仍是 #32770 + 可见 + 刚弹出，安全。
+    $matched = $false
+    foreach ($t in $titleList) { if ($text -and $text.Contains($t)) { $matched = $true; break } }
+    if (-not $matched) { continue }
     $dialogs += $hwnd
   }
   if ($dialogs.Count -gt 0) { break }

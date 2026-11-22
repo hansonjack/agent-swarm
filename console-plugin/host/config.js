@@ -106,8 +106,11 @@ export function defaultClients() {
       // 新建任务 → 点「选择分组」→ 选同名分组；没有该分组时「选择本地文件夹」弹原生对话框。
       prepare: [
         { action: 'clickText', text: '新建任务', optional: true, waitMs: 1200 },
-        { action: 'openMenu', selector: '.cr-workspace-picker', readyText: '搜索分组' },
-        { action: 'clickText', container: 'li.wb-dropdown__item', text: '{workdirBase}', optional: true, partial: true, waitMs: 1500 },
+        // readySelector 等「分组项真正渲染」而不是只等搜索框：实测搜索框先出现、分组项
+        // 异步晚到，旧 readyText='搜索分组' 通过后立刻点分组会 TEXT_NOT_FOUND，误入原生文件夹分支。
+        { action: 'openMenu', selector: '.cr-workspace-picker', readySelector: '.cr-workspace-picker-popover__item', readyText: '搜索分组' },
+        // 分组项可能仍在加载：带重试直到同名分组出现并选中（选中后下拉自动闭合）。
+        { action: 'clickText', container: 'li.wb-dropdown__item', text: '{workdirBase}', optional: true, partial: true, retry: 6, retryMs: 700, waitMs: 1500 },
         { action: 'clickText', container: 'li.wb-dropdown__item', text: '选择本地文件夹', optional: true, real: true, waitMs: 1800 },
         { action: 'nativeFolder', optional: true, timeoutMs: 25000, waitMs: 2000 },
         { action: 'expectText', container: '.cr-workspace-picker', text: '{workdirBase}', optional: true },
