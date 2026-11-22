@@ -12,9 +12,19 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { execFileSync } from 'node:child_process'
 
 const HOME = os.homedir()
 export const SHARED_ROOT = 'viking://resources/agent-swarm'
+
+/** agy 用自带 CLI 管理 MCP（agy mcp add/list）；经 shell 跑 agy.cmd。失败返回 null。 */
+function runAgy(args, timeoutMs = 15000) {
+  try {
+    return execFileSync('agy', args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, shell: true })
+  } catch (error) {
+    return (error.stdout || '') + ''
+  }
+}
 
 export function sharedOvConf() {
   const file = path.join(HOME, '.openviking', 'ovcli.conf')
@@ -132,8 +142,19 @@ export function auditClients(clientIds) {
       const cfg = readJson(path.join(HOME, '.config', 'opencode', 'opencode.json'))
       const ov = cfg && cfg.mcp && cfg.mcp.openviking
       if (ov) classify(ov.type || 'remote', ov.url, 'opencode mcp')
+    } else if (id === 'agy') {
+      // agy 用 CLI 管理 MCP：agy mcp list 输出含 openviking 行即已配置。
+      const list = runAgy(['mcp', 'list'])
+      const line = String(list || '').split('\n').find((l) => /openviking/.test(l))
+      if (line) {
+        const urlMatch = line.match(/https?:\/\/\S+/)
+        classify('http', urlMatch ? urlMatch[0] : sharedUrl, 'agy mcp（CLI 管理）')
+      }
+    } else if (id === 'codebuddy') {
+      row.detail = '本机未安装 CodeBuddy（未检测到命令/进程/配置目录）'
+    } else if (id === 'doubao') {
+      row.detail = '豆包桌面版为消费级助手，无 MCP 配置入口（仅共享盘协作）'
     } else {
-      // codebuddy/agy/doubao 等：暂以共享盘协作为主，OV 接入待各客户端 MCP 入口确认。
       row.detail = '未检测到 OV 接入入口（仅共享盘协作）'
     }
     rows.push(row)
@@ -147,7 +168,7 @@ export function setupClients(clientIds) {
   const mcpUrl = url + '/mcp'
   const headers = apiKey ? { Authorization: 'Bearer ' + apiKey } : {}
   const targets = clientIds && clientIds.length ? clientIds
-    : ['pi', 'workbuddy', 'zcode', 'claude_code', 'codex', 'qoder', 'opencode']
+    : ['pi', 'workbuddy', 'zcode', 'claude_code', 'codex', 'qoder', 'opencode', 'agy']
   const results = []
   const mergeJsonMcp = (file, entry, serversKey = 'mcpServers') => {
     const cfg = readJson(file) || {}
@@ -226,6 +247,16 @@ export function setupClients(clientIds) {
           fs.writeFileSync(file, JSON.stringify(cfg, null, 2), 'utf8')
           results.push({ client: id, action: 'created', url: mcpUrl })
         } else results.push({ client: id, action: 'kept-existing', url: cfg.mcp.openviking.url || mcpUrl })
+      } else if (id === 'agy') {
+        // agy 用自带 CLI：agy mcp add --type http openviking <url>（add or update，幂等）。
+        const list = runAgy(['mcp', 'list'])
+        if (/openviking/.test(String(list || ''))) {
+          results.push({ client: id, action: 'kept-existing', url: mcpUrl })
+        } else {
+          const out = runAgy(['mcp', 'add', '--type', 'http', 'openviking', mcpUrl])
+          const ok = /Added|Updated|already/i.test(String(out || '')) || /openviking/.test(String(runAgy(['mcp', 'list']) || ''))
+          results.push({ client: id, action: ok ? 'created' : 'error', url: mcpUrl, detail: ok ? '' : String(out || '').slice(0, 120) })
+        }
       } else {
         results.push({ client: id, action: 'unsupported', detail: '无标准 MCP 配置入口（仅共享盘协作）' })
       }

@@ -176,3 +176,25 @@ python scripts/ov_check.py --json
 - **共享生效判定**：所有客户端 status=local 且同一 URL；经验写 `viking://resources/agent-swarm/<goal_key>/`
   才跨客户端可见（见 §5 与 `protocols/openviking-swarm.md`）。
 
+## 9. 各客户端 MCP 接入方式（实测调研，v1.8）
+
+插件 `setupClients`/`autoSetupSharedOv` 自动按下表配置（启动 + 分发前，幂等、写前备份）：
+
+| 客户端 | 接入方式 | 配置位置 / 命令 |
+|---|---|---|
+| dsh | memory-plugin（读 ovcli.conf） | `@openviking/dsh-memory-plugin`，本地无需改 |
+| zcode | stdio proxy（读 ovcli.conf） | `~/.zcode/cli/config.json` `mcp.servers.openviking` |
+| claude_code | HTTP MCP / 插件 | `~/.claude.json` `mcpServers.openviking`（type:http） |
+| pi | HTTP MCP | `~/.pi/agent/mcp.json` `mcpServers.openviking` |
+| workbuddy | streamableHttp | `~/.workbuddy/mcp.json` `mcpServers.openviking` |
+| codex | HTTP MCP | `~/.codex/config.toml` `[mcp_servers.openviking]` url |
+| qoder | HTTP MCP | `~/.qoder/settings.json` `mcpServers.openviking`（type:http） |
+| opencode | remote MCP | `~/.config/opencode/opencode.json` `mcp.openviking`（type:remote） |
+| agy | CLI 管理 | `agy mcp add --type http openviking http://127.0.0.1:1933/mcp`（审计用 `agy mcp list`） |
+| codebuddy | — | **本机未安装**（无命令/进程/配置目录）；安装后按 CodeBuddy MCP 文档补 |
+| doubao | — | **豆包桌面版是消费级助手，无 MCP 配置入口**（联网查证 + `public_config.json` 仅 text_picker）；仅共享盘协作 |
+
+> agy 的 MCP 由其 CLI 管理（`agy mcp add/remove/list`），不直接写配置文件；插件经 shell 调 `agy.cmd`。
+> codebuddy/doubao 无法接 OV 时，仍通过共享盘（任务板/research/decisions/交付）参与协作，不影响蜂群运转。
+
+
