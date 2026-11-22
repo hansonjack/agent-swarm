@@ -148,6 +148,15 @@ export function defaultClients() {
       // 全部权限：跳过审批与沙箱
       permission: { args: ['--dangerously-bypass-approvals-and-sandbox'] },
     },
+    qoder: {
+      display_name: 'Qoder', method: 'cli', enabled: false,
+      // qodercli 是 claude-code 形态：-p/--print 非交互单轮。默认不在 PATH 时，
+      // 在配置里把 launch.command 覆盖成绝对路径（如 ~/.qoder/bin/qodercli/qodercli.exe）。
+      launch: { command: 'qodercli', arguments: ['-p', '{prompt}'] },
+      permission: { args: ['--dangerously-skip-permissions'] },
+      // 与 claude 同类：冷启动 + 模型响应慢，放宽验证窗口。
+      verify_seconds: 420,
+    },
     opencode: {
       display_name: 'OpenCode', method: 'cli', enabled: true,
       launch: { command: 'opencode', arguments: ['run', '{prompt}'] },

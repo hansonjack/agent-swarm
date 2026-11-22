@@ -15,7 +15,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 
-import { resolveWindowsShim } from './drivers.js'
+import { resolveWindowsShim, refreshedEnv } from './drivers.js'
 
 export const CLI_CHECK_TTL_MS = 60 * 60 * 1000 // 1 小时
 // 真跑一轮最小 prompt 的超时。实测 pi 冷启动 64s、偶发 122s 就被判 TIMEOUT，
@@ -67,7 +67,7 @@ function runProbe(program, args, options = {}) {
       child = spawn(program, args, {
         cwd: options.cwd || os.tmpdir(),
         windowsHide: true,
-        env: { ...process.env, ...(options.env || {}) },
+        env: { ...refreshedEnv(), ...(options.env || {}) },
         stdio: ['ignore', 'pipe', 'pipe'],
       })
     } catch (error) {

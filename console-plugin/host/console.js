@@ -270,6 +270,8 @@ export function setDispatchPhase(trace, phase, extra = {}) {
 export function finishDispatchProgress(trace, { status, joined = [], failed = [], error = null }) {
   const record = DISPATCH_PROGRESS.get(trace)
   if (!record) return
+  // 分发落定 = 看板有新项目/新参与者：列表缓存立刻失效，下次打开看到最新。
+  invalidateOverviewCache()
   record.status = error ? 'failed' : (status || 'completed')
   record.phase = 'done'
   record.finished_at = nowIso()
@@ -1103,16 +1105,48 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
 
 /* --------------------------------------------------------------- status -- */
 
+// 列表页性能：以前每次 GET /overview 都串行起 2 个 Python 进程（capabilities + status，
+// 各 300~700ms），ticker/分发/CLI 自检在跑时抢 CPU 会拖到数秒。看板事实源仍是 JSON 文件
+// （与 Python 技能共享，不引入第二份数据库），这里只加：①两个 Python 调用并行；
+// ②capabilities 长缓存（技能版本等几乎不变）；③整份 overview 短 TTL 读缓存，
+// 写操作（dispatch/act）后主动失效，保证列表不会长时间显示旧数据。
+const OVERVIEW_TTL_MS = 2500
+const CAPS_TTL_MS = 60000
+let OVERVIEW_CACHE = null
+let CAPS_CACHE = null
+
+export function invalidateOverviewCache() {
+  OVERVIEW_CACHE = null
+}
+
 export async function overview() {
   const home = resolveHome()
-  const config = await loadConfig(dataDir())
-  let caps = null
-  let capabilityError = null
-  try { caps = await capabilities(home) } catch (error) { capabilityError = error.message }
-  let board = null
-  try { board = await status(home) } catch (error) {
-    return { ok: false, error: error.message, config, capabilities: caps }
+  const now = Date.now()
+  if (OVERVIEW_CACHE && OVERVIEW_CACHE.home === home && now - OVERVIEW_CACHE.at < OVERVIEW_TTL_MS) {
+    return OVERVIEW_CACHE.payload
   }
+  const config = await loadConfig(dataDir())
+  const [capsResult, boardResult] = await Promise.all([
+    (async () => {
+      try {
+        if (CAPS_CACHE && CAPS_CACHE.home === home && now - CAPS_CACHE.at < CAPS_TTL_MS) {
+          return { caps: CAPS_CACHE.caps }
+        }
+        const caps = await capabilities(home)
+        CAPS_CACHE = { home, at: Date.now(), caps }
+        return { caps }
+      } catch (error) { return { capabilityError: error.message } }
+    })(),
+    (async () => {
+      try { return { board: await status(home) } } catch (error) { return { boardError: error.message } }
+    })(),
+  ])
+  const caps = capsResult.caps || null
+  const capabilityError = capsResult.capabilityError || null
+  if (boardResult.boardError) {
+    return { ok: false, error: boardResult.boardError, config, capabilities: caps }
+  }
+  const board = boardResult.board
   const projects = await enrichProjects(home, board.projects || [])
   // 列表倒序：最近有动静的项目排最前（updated_at 优先，退回 created_at）
   projects.sort((a, b) => {
@@ -1128,7 +1162,7 @@ export async function overview() {
     project.workdir = known ? known.workdir : null
     project.workdir_base = known ? (known.base || null) : null
   }
-  return {
+  const payload = {
     ok: true,
     skill: caps,
     capability_error: capabilityError,
@@ -1146,6 +1180,8 @@ export async function overview() {
       open_claims: projects.reduce((sum, p) => sum + (p.open_claims || 0), 0),
     },
   }
+  OVERVIEW_CACHE = { home, at: Date.now(), payload }
+  return payload
 }
 
 export async function listClients(options = {}) {
@@ -1336,6 +1372,8 @@ function git(cwd, args) {
 
 export async function act({ action, project, agent = 'A-console', client = 'dsh', task, payload = {} }) {
   const home = resolveHome()
+  // 控制台动作会改看板（认领/验收/审批）：列表缓存立刻失效。
+  invalidateOverviewCache()
   switch (action) {
     case 'claim.renew':
       return runSkill('claim_task.py',

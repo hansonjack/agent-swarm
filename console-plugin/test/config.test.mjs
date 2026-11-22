@@ -43,3 +43,24 @@ test('显式 retry_attempts 生效且被限制在 0..4', () => {
   assert.equal(config.clients.zcode.retry_attempts, 3)
   assert.equal(config.clients.workbuddy.retry_attempts, 4)
 })
+
+test('qoder 客户端默认：cli 形态、-p 非交互、跳过权限、放宽验证窗口', () => {
+  const config = normalizeConfig({ clients: {} })
+  const q = config.clients.qoder
+  assert.ok(q, 'qoder 必须出现在默认客户端里')
+  assert.equal(q.method, 'cli')
+  assert.equal(q.launch.command, 'qodercli')
+  assert.deepEqual(q.launch.arguments, ['-p', '{prompt}'])
+  assert.deepEqual(q.permission.args, ['--dangerously-skip-permissions'])
+  assert.equal(q.verify_seconds, 420)
+  assert.equal(q.retry_attempts, 0) // CLI 不重试
+})
+
+test('qoder 持久化覆盖 launch.command 为绝对路径时保留（不在 PATH 的安装方式）', () => {
+  const exe = 'C:\\Users\\jack\\.qoder\\bin\\qodercli\\qodercli.exe'
+  const config = normalizeConfig({ clients: { qoder: { enabled: true, launch: { command: exe } } } })
+  assert.equal(config.clients.qoder.launch.command, exe)
+  assert.equal(config.clients.qoder.enabled, true)
+  // 参数仍来自代码默认（launch 合并只覆盖 command）
+  assert.deepEqual(config.clients.qoder.launch.arguments, ['-p', '{prompt}'])
+})

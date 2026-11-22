@@ -153,11 +153,11 @@ export function createApi({ ctx, home }) {
         return { checks: { [id]: await checkCliForced({ ...client, id }) } }
       }
       // 显式点「跑自检」= 强制重跑；缓存只服务自动路径（面板首屏、分发闸门）。
-      const checks = {}
-      for (const [clientId, client] of Object.entries(config.clients || {})) {
-        if (client.method !== 'cli') continue
-        checks[clientId] = await checkCliForced({ ...client, id: clientId })
-      }
+      // 并行跑：串行时 N 个 CLI 的 smoke 逐个等（实测 27s+），并行后接近最慢的一个。
+      const entries = Object.entries(config.clients || {}).filter(([, client]) => client.method === 'cli')
+      const results = await Promise.all(entries.map(async ([clientId, client]) =>
+        [clientId, await checkCliForced({ ...client, id: clientId })]))
+      const checks = Object.fromEntries(results)
       return { checks }
     },
     'GET /cli/checks': async () => readCliChecks(dataDir()),

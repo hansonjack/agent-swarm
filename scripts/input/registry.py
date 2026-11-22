@@ -17,7 +17,7 @@ import swarmlib as lib
 CLIENT_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 KNOWN_ADAPTERS = {
     "dsh", "zcode", "workbuddy", "doubao", "zhipu_autoclaw",
-    "qianwen_office", "claude_code", "pi", "opencode", "codex",
+    "qianwen_office", "claude_code", "pi", "opencode", "codex", "qoder",
 }
 
 CLIENT_DEFAULTS = [
@@ -66,6 +66,10 @@ CLIENT_DEFAULTS = [
     {
         "id": "codex", "display_name": "Codex", "kind": "cli", "adapter": "codex",
         "commands": ["codex"],
+    },
+    {
+        "id": "qoder", "display_name": "Qoder", "kind": "cli", "adapter": "qoder",
+        "commands": ["qodercli"],
     },
 ]
 

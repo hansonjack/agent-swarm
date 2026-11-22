@@ -1326,6 +1326,32 @@ function whichSync(name) {
  *   claude.cmd → "%dp0%\node_modules\...\claude.exe" %*
  * 解析成功就能绕开 cmd.exe（没有 cmd 就没有控制台窗口）。
  */
+// Windows 环境变量刷新：DSH 宿主常在用户设置 API key 之前启动，process.env 里没有
+// 后来写入「用户/机器级」的变量（实测 codex 需要 OPENAI_API_KEY，用户级有、宿主进程没有
+// → codex 一律报 Missing environment variable）。这里在拉起 CLI 前把注册表里的
+// 用户/机器级变量合并进来（process.env 优先，保留宿主自己的覆盖），60s 缓存。
+// 不读取/不落盘任何凭据值本身，只是让子进程拿到用户已经配置好的环境。
+let ENV_REFRESH_CACHE = null
+export function refreshedEnv() {
+  if (process.platform !== 'win32') return { ...process.env }
+  const now = Date.now()
+  if (ENV_REFRESH_CACHE && now - ENV_REFRESH_CACHE.at < 60000) return ENV_REFRESH_CACHE.env
+  const merged = {}
+  const readKey = (key) => {
+    try {
+      const out = execFileSync('reg', ['query', key], { encoding: 'utf8', windowsHide: true, timeout: 5000 })
+      for (const m of out.matchAll(/^\s+([^\s]+)\s+REG_(?:EXPAND_)?SZ\s+(.+)$/gm)) {
+        merged[m[1]] = m[2].trim()
+      }
+    } catch { /* 读不到就用 process.env */ }
+  }
+  readKey('HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment')
+  readKey('HKCU\\Environment')
+  const env = { ...merged, ...process.env }
+  ENV_REFRESH_CACHE = { at: now, env }
+  return env
+}
+
 export function resolveWindowsShim(command) {
   if (!command || /\s/.test(command)) return null
   if (process.platform !== 'win32') return null
@@ -1403,7 +1429,7 @@ export async function injectViaCli(client, prompt, options = {}) {
   const { fd: logFd, file: logFile } = openCliLog(options.traceId, clientId)
   const stdio = ['ignore', logFd === null ? 'ignore' : logFd, logFd === null ? 'ignore' : logFd]
   const baseEnv = {
-    ...process.env,
+    ...refreshedEnv(),
     AGENT_SWARM_ENTRY_PROMPT: prompt,
     // 客户端身份：技能侧把 AGENT_SWARM_CLIENT / AGENT_SWARM_AGENT 当作 --client/--agent 的默认值，
     // 避免 Agent 自己编一个（实测 opencode 曾自称 zcode，导致入群归属错）。

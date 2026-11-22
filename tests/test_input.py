@@ -40,12 +40,12 @@ class InputTests(helpers.SwarmTestCase):
             "swarm")
         return body
 
-    def test_setup_writes_ten_clients_and_is_editable(self):
+    def test_setup_writes_eleven_clients_and_is_editable(self):
         body = self.setup("--enable", "dsh,zcode,codex")
         self.assertEqual(set(body["data"]["enabled"]), {"dsh", "zcode", "codex"})
         path = self.home / "input" / "clients.json"
         cfg = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(len(cfg["clients"]), 10)
+        self.assertEqual(len(cfg["clients"]), 11)
         self.assertTrue(cfg["clients"]["dsh"]["enabled"])
         # manual delete/disable is respected by the next read
         cfg["clients"]["zcode"]["enabled"] = False

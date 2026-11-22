@@ -270,7 +270,7 @@ RISK_LEVELS = ["low", "medium", "high"]
 CLAIM_STATUSES = ["active", "released", "expired", "taken_over", "completed"]
 CLIENTS = [
     "dsh", "zcode", "workbuddy", "qwen", "claude-code", "codex", "doubao",
-    "claude_code", "pi", "opencode", "agy", "zhipu_autoclaw", "qianwen_office", "other",
+    "claude_code", "pi", "opencode", "agy", "qoder", "zhipu_autoclaw", "qianwen_office", "other",
 ]
 APPROVAL_STATUSES = ["asked", "approved", "rejected", "cancelled", "expired"]
 APPROVAL_DECISIONS = ["approve", "reject"]
@@ -4961,8 +4961,16 @@ class Ctx(object):
         self.agent_id = normalize_agent_id(getattr(args, "agent", None)
                                            or os.environ.get("AGENT_SWARM_AGENT"))
         # A13: --client -> AGENT_SWARM_CLIENT -> agents/<agent>.client -> other
-        self._client_flag = (getattr(args, "client", None)
-                             or os.environ.get("AGENT_SWARM_CLIENT"))
+        # 控制台注入的 AGENT_SWARM_CLIENT 是权威身份。实测 qoder 会显式传 --client other
+        # （通用 fallback），但 env 里是具体的 qoder —— 此时以 env 为准，否则 qoder 永远
+        # 被归成 other，选举/计票/参与者表里认不出它。命令行给了具体客户端时仍尊重命令行。
+        _flag = getattr(args, "client", None)
+        _env = os.environ.get("AGENT_SWARM_CLIENT")
+        if (_env and normalize_client(_env) != "other"
+                and normalize_client(_flag or "") == "other"):
+            self._client_flag = _env
+        else:
+            self._client_flag = _flag or _env
         self._client_cache = None
         self.session_id = (getattr(args, "session", None)
                            or os.environ.get("AGENT_SWARM_SESSION") or "")
