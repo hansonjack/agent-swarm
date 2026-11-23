@@ -78,5 +78,21 @@ class ClientCapacityOverrideTests(unittest.TestCase):
         self.assertEqual(stats["slots_free"], 3)
 
 
+class ParallelDefaultsTests(unittest.TestCase):
+    def test_coordinator_worker_max_concurrency_defaults(self):
+        d = lib.DEFAULT_CONFIG["defaults"]
+        self.assertEqual(d["coordinator_max_concurrency"], 3)
+        self.assertEqual(d["worker_max_concurrency"], 1)
+
+    def test_config_schema_accepts_parallel_keys(self):
+        import json
+        schema = json.loads((pathlib.Path(__file__).resolve().parent.parent
+                             / "schemas" / "config.schema.json").read_text(encoding="utf-8"))
+        props = schema["properties"]["defaults"]["properties"]
+        self.assertIn("client_capacity", props)
+        self.assertIn("coordinator_max_concurrency", props)
+        self.assertIn("worker_max_concurrency", props)
+
+
 if __name__ == "__main__":
     unittest.main()

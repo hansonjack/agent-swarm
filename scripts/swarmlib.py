@@ -374,6 +374,8 @@ DEFAULT_CONFIG = {
         "max_task_depth": 4,
         "max_events_per_minute": 40,
         "max_agents_per_client": 4,
+        "coordinator_max_concurrency": 3,
+        "worker_max_concurrency": 1,
         "agent_stale_seconds": 900,
         "max_tasks_per_agent_session": 12,
         "max_verify_rounds": 3,
@@ -944,8 +946,14 @@ def write_json_versioned(path, doc, expected_version):
     path = pathlib.Path(path)
     with _version_lock(path):
         current = read_json(path)
+        # Missing version = legacy/fixture document: treat as v0 for CAS so
+        # versionless seed tasks (e2e fixtures) can be claimed. The stored
+        # version is still checked, so a stale None after a write conflicts.
         actual = current.get("version")
-        if actual != expected_version:
+        if actual is None:
+            actual = 0
+        expected = 0 if expected_version is None else int(expected_version)
+        if actual != expected:
             raise SwarmError(
                 "VERSION_CONFLICT",
                 "version conflict on %s: expected %s, found %s"
@@ -953,7 +961,7 @@ def write_json_versioned(path, doc, expected_version):
                 EXIT_CONFLICT,
                 {"path": str(path), "expected": expected_version, "actual": actual})
         new_doc = copy.deepcopy(doc)
-        new_doc["version"] = int(expected_version) + 1
+        new_doc["version"] = int(expected) + 1
         if "updated_at" in new_doc:
             new_doc["updated_at"] = ts_str()
         write_json(path, new_doc)

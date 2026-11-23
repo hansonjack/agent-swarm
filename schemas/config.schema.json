@@ -83,6 +83,18 @@
           },
           "description": "策略 C：每客户端容量覆盖（client-id → 活跃 agent 上限）。CLI 弹性扩容时由宿主 autoscaler 写入（≤ cli_hard_cap）；缺省回退 max_agents_per_client。"
         },
+        "coordinator_max_concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "策略 C：协调者在途任务上限（多认领/流水线）。默认 3。协调者 enter 用 --max-concurrency 取此值。"
+        },
+        "worker_max_concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4,
+          "description": "策略 C：worker 在途任务上限（周转）。默认 1，短批次可 2。"
+        },
         "max_tasks_per_agent_session": {
           "type": "integer",
           "minimum": 1,

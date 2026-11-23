@@ -87,11 +87,14 @@ spawn_count     > 0
 ```bash
 python scripts/discover_project.py enter --goal-file /tmp/agent-swarm-goal.txt \
   --agent "$COORD" --client "$CLIENT" --session "$SESSION" \
-  --capabilities research,implementation,testing --max-concurrency 2 \
+  --capabilities research,implementation,testing --max-concurrency 3 \
   --pick random --top-k 5 --jitter-ms 800 --claim --json
 ```
 
 - 默认 `--role coordinator`；`data.client_capacity` 给出 `slots_free`。
+- **多认领（策略 C §5.2）**：协调者 `--max-concurrency` 取 `defaults.coordinator_max_concurrency`（默认 **3**，
+  原 2→3，提高在途/流水线吞吐）；worker 取 `defaults.worker_max_concurrency`（默认 1，短批次可 2）。
+  claim 引擎在锁内校验 `max_concurrency`，不会超领。
 - 若 `needs_plan=true` 且 `planning.owner=true`：先按 [goal-decomposition.md](goal-decomposition.md)
   规划；worker 永不做这一步。
 - `PROJECT_ARCHIVED` / `wait_status=planning`：按 [goal-decomposition.md](goal-decomposition.md) 处理。

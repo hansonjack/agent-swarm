@@ -33,6 +33,7 @@ const STATS = {
   runs: 0, last_run_at: null, last_duration_ms: 0,
   spawned: 0, skipped_disabled: 0, skipped_cooldown: 0, skipped_lock: 0,
   skipped_no_deficit: 0, errors: 0, last_burst_at: null, last_deficit: 0,
+  verifiers_dispatched: 0, materialize_nudges: 0,
 }
 let LAST_BURST = 0
 export function readAutoscalerStats() {
@@ -148,7 +149,229 @@ export function buildWorkerPrompt({ workerId, parent, client, projectId, goal, s
 
 // ---- 主 loop ----
 
-/** 一个扩缩 tick：读事实 → 算 deficit → burst spawn 无头 CLI worker。返回本轮动作。 */
+// ---- 验证流水线 / 物化 nudge 参数（代码所有）----
+export const VERIFY_STALL_MS = 120000      // 交付 submitted 超过 2 分钟无人验证 → 分派独立验证者
+export const VERIFY_PER_TICK = 2           // 单轮最多分派的验证者
+export const VERIFY_COOLDOWN_MS = 180000   // 同一交付两次分派间隔
+export const VERIFY_LIMIT = 3              // 同一交付最多分派次数
+export const MATERIALIZE_COOLDOWN_MS = 120000 // 同一项目两次物化 nudge 间隔
+export const MATERIALIZE_LIMIT = 6
+
+async function readControllerState(dir) {
+  try { return JSON.parse(await fs.readFile(path.join(dir, 'controller.json'), 'utf8')) } catch { return {} }
+}
+async function writeControllerState(dir, state) {
+  try {
+    await fs.mkdir(dir, { recursive: true })
+    const file = path.join(dir, 'controller.json')
+    const temp = `${file}.${process.pid}.tmp`
+    await fs.writeFile(temp, JSON.stringify(state, null, 2), 'utf8')
+    await fs.rename(temp, file)
+  } catch { /* 状态写失败不影响本轮 */ }
+}
+
+/** 读项目交付：只取 submitted（待验证）。 */
+export async function readSubmittedDeliveries(home, projectId) {
+  const dir = path.join(home, 'projects', projectId, 'delivery')
+  const files = (await readdir(dir)).filter((f) => f.endsWith('.json'))
+  const out = []
+  for (const f of files) {
+    const d = await read(path.join(dir, f))
+    if (d && d.status === 'submitted') out.push(d)
+  }
+  return out
+}
+
+/** 独立验证者 prompt（验证指定交付，非交付者本人）。 */
+export function buildVerifierPrompt({ verifierId, client, deliveryId, taskId, projectId, skillRoot, home }) {
+  return [
+    `你是蜂群独立验证者（宿主验证流水线分派）。只验证这一单交付，不认领执行任务、不规划、不改 board。`,
+    `身份：verifier=${verifierId} client=${client} project=${projectId}；skill 根目录=${skillRoot}；home=${home}。`,
+    `立即执行：`,
+    `cd ${skillRoot}`,
+    `python scripts/validate_delivery.py show --delivery ${deliveryId} --json   # 先读交付与验收标准`,
+    `逐条核对 acceptance[].evidence 是否真实可复现（路径/行锚/sha256/exit_code/测试命令）；必要时复跑测试取证。`,
+    `证据充分且满足验收 → python scripts/validate_delivery.py verify --delivery ${deliveryId} --by ${verifierId} --json`,
+    `不满足 → python scripts/validate_delivery.py reject --delivery ${deliveryId} --by ${verifierId} --reason "<具体哪条验收缺什么证据>" --json`,
+    `你不是交付者本人，禁止自验；高风险交付必须独立复核。完成后即退出，不领其它任务。`,
+  ].join('\n')
+}
+
+/** 选一个已验证 CLI 客户端做验证者：优先与交付者不同的客户端（独立性）。 */
+export function pickVerifierClient(cliClients, submitterClient, facts, hardCap) {
+  const submitter = norm(submitterClient || '')
+  const ordered = [...cliClients].sort((a, b) => {
+    const aDiff = a.id !== submitter ? 0 : 1
+    const bDiff = b.id !== submitter ? 0 : 1
+    return aDiff - bDiff
+  })
+  for (const cli of ordered) {
+    const active = facts.byClient[cli.id] || 0
+    if (clientSpawnRoom({ active, hardCap }) > 0) return cli
+  }
+  return null
+}
+
+/** 验证流水线分派（§5.5）：submitted 交付停滞 → spawn 独立验证者（其他客户端优先）。 */
+export async function dispatchVerifiers({ root, dir, config, p, now, state, skillRoot }) {
+  const checks = readCliChecks(dir)
+  const cliClients = Object.entries(config.clients || {})
+    .filter(([, c]) => c.method === 'cli' && c.enabled && c.launch && c.launch.command)
+    .filter(([id]) => { const e = (checks.checks || {})[id]; return e && e.ok })
+    .map(([id, c]) => ({ id: norm(id), config: c }))
+  if (!cliClients.length || !skillRoot) return []
+  const hardCap = p.cli_hard_cap || 8
+  const dispatched = []
+  const names = (await readdir(path.join(root, 'projects'))).slice(0, MAX_PROJECTS_PER_TICK * 3)
+  for (const id of names) {
+    if (dispatched.length >= VERIFY_PER_TICK) break
+    const facts = await readProjectFacts(root, id, 900)
+    if (!facts || !['execution', 'integrating'].includes(facts.election_phase)) continue
+    const deliveries = await readSubmittedDeliveries(root, id)
+    for (const d of deliveries) {
+      if (dispatched.length >= VERIFY_PER_TICK) break
+      const submittedAt = Date.parse(d.submitted_at || '')
+      if (!Number.isFinite(submittedAt) || now - submittedAt < VERIFY_STALL_MS) continue
+      const key = `${id}:verify:${d.delivery_id}`
+      const rec = state[key] || { count: 0, last_at: 0 }
+      if (rec.count >= VERIFY_LIMIT) continue
+      if (now - Number(rec.last_at || 0) < VERIFY_COOLDOWN_MS) continue
+      // 提交者客户端：从 agent 记录解析（验证者优先选不同客户端，独立性最好）。
+      const submitterDoc = await read(path.join(root, 'projects', id, 'agents', (d.agent_id || '') + '.json'))
+      const submitterClient = (submitterDoc && submitterDoc.client) || ''
+      const cli = pickVerifierClient(cliClients, submitterClient, facts, hardCap)
+      if (!cli) continue
+      const slot = nextWorkerSlot(facts.agent_ids.concat(dispatched.map((x) => x.agent_id)), cli.id)
+      const verifierId = `A-${cli.id}-verify-w${slot}`
+      const active = facts.byClient[cli.id] || 0
+      try { await raiseClientCapacity(root, cli.id, Math.min(hardCap, active + 1)) } catch { continue }
+      const prompt = buildVerifierPrompt({
+        verifierId, client: cli.id, deliveryId: d.delivery_id, taskId: d.task_id,
+        projectId: id, skillRoot, home: root,
+      })
+      try {
+        const r = await injectViaCli(cli.config, prompt, {
+          workdir: root, clientId: cli.id, traceId: `verify-${now}`, launchId: `verify-${id}-${d.delivery_id}`,
+        })
+        dispatched.push({ project: id, client: cli.id, agent_id: verifierId, delivery: d.delivery_id, task: d.task_id, pid: r.pid || null })
+        facts.agent_ids.push(verifierId)
+        facts.byClient[cli.id] = (facts.byClient[cli.id] || 0) + 1
+        state[key] = { count: rec.count + 1, last_at: now }
+        STATS.verifiers_dispatched = (STATS.verifiers_dispatched || 0) + 1
+      } catch { STATS.errors += 1 }
+    }
+  }
+  return dispatched
+}
+
+/** 物化 nudge（§5.4）：就绪任务不足以喂饱上下文（ready<C）且 open<上限 → 催协调者继续拆任务。 */
+export async function nudgeMaterialization({ root, dir, config, p, now, state }) {
+  const maxOpen = p.max_open_tasks || 60
+  const nudged = []
+  const names = (await readdir(path.join(root, 'projects'))).slice(0, MAX_PROJECTS_PER_TICK * 3)
+  for (const id of names) {
+    const facts = await readProjectFacts(root, id, 900)
+    if (!facts || !['execution', 'integrating'].includes(facts.election_phase)) continue
+    // 就绪不足以喂饱现有上下文，且还有背压余量 → 需要更多 ready 任务。
+    if (!(facts.ready < facts.contexts && facts.open < maxOpen)) continue
+    const key = `${id}:materialize`
+    const rec = state[key] || { count: 0, last_at: 0 }
+    if (rec.count >= MATERIALIZE_LIMIT) continue
+    if (now - Number(rec.last_at || 0) < MATERIALIZE_COOLDOWN_MS) continue
+    // 找协调者客户端（planner_client 优先），重投同一段 goal 让它继续规划/物化。
+    const project = await read(path.join(root, 'projects', id, 'PROJECT.json'))
+    const plannerClient = norm((project && (project.planner_client || project.created_by_client)) || '')
+    const target = Object.entries(config.clients || {}).find(([cid, c]) =>
+      c.method === 'cli' && c.enabled && c.launch && c.launch.command &&
+      (norm(cid) === plannerClient || !plannerClient))
+    if (!target) continue
+    const [cid, client] = target
+    const goal = facts.goal
+    if (!goal) continue
+    try {
+      await injectViaCli(client, `/agent-swarm ${goal}`, {
+        workdir: root, clientId: norm(cid), traceId: `materialize-${now}`, launchId: `materialize-${id}`,
+      })
+      state[key] = { count: rec.count + 1, last_at: now }
+      nudged.push({ project: id, client: norm(cid), ready: facts.ready, contexts: facts.contexts })
+      STATS.materialize_nudges = (STATS.materialize_nudges || 0) + 1
+    } catch { STATS.errors += 1 }
+  }
+  return nudged
+}
+
+/** 扩缩核心（原 autoscaleTick 的 spawn 逻辑）：返回本轮 spawn 的 worker。 */
+async function autoscaleOnce({ root, dir, config, p, now }) {
+  const a = p.autoscaler || {}
+  const spawned = []
+  if (now - LAST_BURST < (a.cooldown_ms || 60000)) return { spawned, skipped: 'cooldown' }
+  const staleSeconds = 900
+  const globalMax = p.global_max_agents || 40
+  const budget = a.budget || globalMax
+  const margin = a.margin || 2
+  const burst = a.burst || 4
+  const hardCap = p.cli_hard_cap || 8
+  const checks = readCliChecks(dir)
+  const cliClients = Object.entries(config.clients || {})
+    .filter(([, c]) => c.method === 'cli' && c.enabled && c.launch && c.launch.command)
+    .filter(([id]) => { const e = (checks.checks || {})[id]; return e && e.ok })
+    .map(([id, c]) => ({ id: norm(id), config: c }))
+  if (!cliClients.length) return { spawned, skipped: 'no_verified_cli' }
+  const names = (await readdir(path.join(root, 'projects'))).slice(0, MAX_PROJECTS_PER_TICK * 3)
+  let globalActive = 0
+  let skillRoot = null
+  for (const id of names) {
+    if (spawned.length >= burst) break
+    const facts = await readProjectFacts(root, id, staleSeconds)
+    if (!facts) continue
+    if (!['execution', 'integrating'].includes(facts.election_phase)) continue
+    if (facts.ready <= 0) continue
+    globalActive += facts.contexts
+    const deficit = computeDeficit({ ready: facts.ready, contexts: facts.contexts, globalMax, margin, budget })
+    STATS.last_deficit = deficit
+    if (deficit <= 0) { STATS.skipped_no_deficit += 1; continue }
+    let want = Math.min(deficit, burst - spawned.length, globalMax - globalActive)
+    if (want <= 0) continue
+    if (!skillRoot) { try { skillRoot = await findSkillRoot() } catch { skillRoot = null } }
+    if (!skillRoot) break
+    for (const cli of cliClients) {
+      if (want <= 0) break
+      const active = facts.byClient[cli.id] || 0
+      const room = clientSpawnRoom({ active, hardCap })
+      if (room <= 0) continue
+      const n = Math.min(want, room)
+      const newCap = Math.min(hardCap, active + n)
+      try { await raiseClientCapacity(root, cli.id, newCap) } catch { continue }
+      const parent = facts.coordinators[cli.id] || facts.created_by || null
+      for (let i = 0; i < n; i += 1) {
+        const slot = nextWorkerSlot(facts.agent_ids.concat(spawned.map((s) => s.agent_id)), cli.id)
+        const workerId = workerAgentId(cli.id, slot)
+        const prompt = buildWorkerPrompt({
+          workerId, parent, client: cli.id, projectId: id, goal: facts.goal,
+          skillRoot, home: root, maxTasks: WORKER_MAX_TASKS, runMinutes: WORKER_RUN_MINUTES,
+        })
+        try {
+          const r = await injectViaCli(cli.config, prompt, {
+            workdir: root, clientId: cli.id, traceId: `autoscale-${now}`, launchId: `autoscale-${id}-${workerId}`,
+          })
+          spawned.push({ project: id, client: cli.id, agent_id: workerId, parent, pid: r.pid || null })
+          facts.agent_ids.push(workerId)
+          facts.byClient[cli.id] = (facts.byClient[cli.id] || 0) + 1
+          globalActive += 1
+          want -= 1
+          STATS.spawned += 1
+        } catch { STATS.errors += 1 }
+      }
+    }
+  }
+  if (spawned.length) { LAST_BURST = now; STATS.last_burst_at = new Date(now).toISOString() }
+  return { spawned, skillRoot }
+}
+
+/**
+ * 控制器 tick（策略 C §4）：同一注入锁内依次做 扩缩 → 验证分派 → 物化 nudge → 统计。
+ * 扩缩有自己的 cooldown；验证/物化各有 per-key cooldown，互不阻塞。
+ */
 export async function autoscaleTick({ home, dataDir, now = Date.now() } = {}) {
   const startedAt = Date.now()
   const root = home || resolveHome()
@@ -157,89 +380,25 @@ export async function autoscaleTick({ home, dataDir, now = Date.now() } = {}) {
     STATS.runs += 1
     STATS.last_run_at = new Date().toISOString()
     STATS.last_duration_ms = Date.now() - startedAt
-    return { spawned: [], ...extra }
+    return { spawned: [], verifiers: [], materialize: [], ...extra }
   }
   let config
   try { config = await loadConfig(dir) } catch { return finish({ skipped: 'config_error' }) }
   const p = (config.defaults && config.defaults.parallel) || {}
-  const a = p.autoscaler || {}
   if (!p.enabled) { STATS.skipped_disabled += 1; return finish({ skipped: 'disabled' }) }
-  if (now - LAST_BURST < (a.cooldown_ms || 60000)) { STATS.skipped_cooldown += 1; return finish({ skipped: 'cooldown' }) }
   if (!acquireInjectLock('autoscaler')) { STATS.skipped_lock += 1; return finish({ skipped: 'lock_busy' }) }
-
-  const spawned = []
   try {
-    const staleSeconds = 900
-    const globalMax = p.global_max_agents || 40
-    const budget = a.budget || globalMax
-    const margin = a.margin || 2
-    const burst = a.burst || 4
-    const hardCap = p.cli_hard_cap || 8
-    // 只扩「已验证 CLI」：cli-check ok 且未过期。
-    const checks = readCliChecks(dir)
-    const cliClients = Object.entries(config.clients || {})
-      .filter(([, c]) => c.method === 'cli' && c.enabled && c.launch && c.launch.command)
-      .filter(([id]) => { const e = (checks.checks || {})[id]; return e && e.ok })
-      .map(([id, c]) => ({ id: norm(id), config: c }))
-    if (!cliClients.length) return finish({ skipped: 'no_verified_cli' })
-
-    const projectsDir = path.join(root, 'projects')
-    const names = (await readdir(projectsDir)).slice(0, MAX_PROJECTS_PER_TICK * 3)
-    let globalActive = 0
-    let skillRoot = null
-    for (const id of names) {
-      if (spawned.length >= burst) break
-      const facts = await readProjectFacts(root, id, staleSeconds)
-      if (!facts) continue
-      // 只在选举已封盘（execution/integrating）且有就绪任务的项目扩容。
-      if (!['execution', 'integrating'].includes(facts.election_phase)) continue
-      if (facts.ready <= 0) continue
-      globalActive += facts.contexts
-      const deficit = computeDeficit({ ready: facts.ready, contexts: facts.contexts, globalMax, margin, budget })
-      STATS.last_deficit = deficit
-      if (deficit <= 0) { STATS.skipped_no_deficit += 1; continue }
-      let want = Math.min(deficit, burst - spawned.length, globalMax - globalActive)
-      if (want <= 0) continue
-      if (!skillRoot) { try { skillRoot = await findSkillRoot() } catch { skillRoot = null } }
-      if (!skillRoot) break
-      for (const cli of cliClients) {
-        if (want <= 0) break
-        const active = facts.byClient[cli.id] || 0
-        const room = clientSpawnRoom({ active, hardCap })
-        if (room <= 0) continue
-        const n = Math.min(want, room)
-        // 提容量到 hard_cap 内（worker enter 的 check_client_capacity 才放行）。
-        const newCap = Math.min(hardCap, active + n)
-        try { await raiseClientCapacity(root, cli.id, newCap) } catch { /* 容量写失败则本轮不扩该客户端 */ continue }
-        const parent = facts.coordinators[cli.id] || facts.created_by || null
-        for (let i = 0; i < n; i += 1) {
-          const slot = nextWorkerSlot(facts.agent_ids.concat(spawned.map((s) => s.agent_id)), cli.id)
-          const workerId = workerAgentId(cli.id, slot)
-          const prompt = buildWorkerPrompt({
-            workerId, parent, client: cli.id, projectId: id, goal: facts.goal,
-            skillRoot, home: root, maxTasks: WORKER_MAX_TASKS, runMinutes: WORKER_RUN_MINUTES,
-          })
-          try {
-            const r = await injectViaCli(cli.config, prompt, {
-              workdir: root, clientId: cli.id, traceId: `autoscale-${now}`, launchId: `autoscale-${id}-${workerId}`,
-            })
-            spawned.push({ project: id, client: cli.id, agent_id: workerId, parent, pid: r.pid || null })
-            facts.agent_ids.push(workerId)
-            facts.byClient[cli.id] = (facts.byClient[cli.id] || 0) + 1
-            globalActive += 1
-            want -= 1
-            STATS.spawned += 1
-          } catch (error) {
-            STATS.errors += 1
-          }
-        }
-      }
-    }
-    if (spawned.length) { LAST_BURST = now; STATS.last_burst_at = new Date(now).toISOString() }
-    return finish({ spawned, deficit: STATS.last_deficit })
+    const state = await readControllerState(dir)
+    const { spawned, skipped, skillRoot } = await autoscaleOnce({ root, dir, config, p, now })
+    let resolvedSkillRoot = skillRoot
+    if (!resolvedSkillRoot) { try { resolvedSkillRoot = await findSkillRoot() } catch { resolvedSkillRoot = null } }
+    const verifiers = await dispatchVerifiers({ root, dir, config, p, now, state, skillRoot: resolvedSkillRoot })
+    const materialize = await nudgeMaterialization({ root, dir, config, p, now, state })
+    if (spawned.length || verifiers.length || materialize.length) await writeControllerState(dir, state)
+    return finish({ spawned, verifiers, materialize, deficit: STATS.last_deficit, skipped })
   } catch {
     STATS.errors += 1
-    return finish({ spawned, skipped: 'error' })
+    return finish({ skipped: 'error' })
   } finally {
     releaseInjectLock('autoscaler')
   }

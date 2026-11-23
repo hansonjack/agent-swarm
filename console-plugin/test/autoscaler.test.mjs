@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   computeDeficit, clientSpawnRoom, nextWorkerSlot, workerAgentId, buildWorkerPrompt,
+  buildVerifierPrompt, pickVerifierClient,
 } from '../host/autoscaler.js'
 import { acquireInjectLock, releaseInjectLock, injectLockBusy, withInjectLock } from '../host/inject-lock.js'
 import { normalizeParallel, DEFAULT_PARALLEL, CONFIG_VERSION } from '../host/config.js'
@@ -83,4 +84,29 @@ test('normalizeParallel：默认值、夹取、autoscaler 子块', () => {
   assert.equal(c.autoscaler.burst, 16)
   assert.equal(c.autoscaler.tick_ms, 3000)
   assert.equal(CONFIG_VERSION, 5)
+})
+
+test('buildVerifierPrompt：独立验证者身份 + verify/reject 命令 + 禁自验', () => {
+  const p = buildVerifierPrompt({
+    verifierId: 'A-opencode-verify-w1', client: 'opencode', deliveryId: 'DL-001',
+    taskId: 'T-001', projectId: 'P-goal-x', skillRoot: '/skill', home: '/home',
+  })
+  assert.match(p, /--delivery DL-001/)
+  assert.match(p, /--by A-opencode-verify-w1/)
+  assert.match(p, /validate_delivery.py verify/)
+  assert.match(p, /validate_delivery.py reject/)
+  assert.match(p, /禁止自验/)
+})
+
+test('pickVerifierClient：优先与交付者不同的客户端，且要有容量空位', () => {
+  const cli = (id) => ({ id, config: {} })
+  const clients = [cli('pi'), cli('opencode'), cli('claude-code')]
+  const facts = { byClient: { pi: 1, opencode: 0, 'claude-code': 0 } }
+  // 交付者是 pi → 优先选 opencode（不同客户端）
+  assert.equal(pickVerifierClient(clients, 'pi', facts, 8).id, 'opencode')
+  // 交付者是 opencode → 选 pi（不同）
+  assert.equal(pickVerifierClient(clients, 'opencode', facts, 8).id, 'pi')
+  // 所有不同客户端都满 → 回退到仍有空位的（pi 满，opencode/claude 满）→ 无
+  const full = { byClient: { pi: 8, opencode: 8, 'claude-code': 8 } }
+  assert.equal(pickVerifierClient(clients, 'pi', full, 8), null)
 })
