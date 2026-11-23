@@ -127,6 +127,10 @@ contexts(client)      = active(client)                   # 每个 agent≈1 执�
   每客户端 contexts、吞吐（任务/分钟）、排队等待时长。用数据定位瓶颈层，再调参。
 - 自动调参（P3，可选）：ready≫C 时提示/触发补扇出或唤醒空闲客户端；C≫ready 时回收空闲 worker。
 
+### W7 按任务数自主扩缩 CLI 客户端/agent（弹性扩缩容，P1）
+- 见 §9 专节。核心：ready≫上下文时自动 spawn 更多**无头 CLI worker**；ready 收缩时停止扩容、
+  worker 自然退出。只扩 CLI（便宜、无 UI 竞态），不自动扩桌面客户端。
+
 ---
 
 ## 5. 配置建议表（权衡）
@@ -149,6 +153,7 @@ contexts(client)      = active(client)                   # 每个 agent≈1 执�
 - **P0（激活）**：补 worker-adapters 能力探测；按判定式扇出；coordinator/worker max_concurrency 调参；
   pull 循环保持流水线满。预期：8×1 → ≥4×4，20 任务零/低排队。
 - **P1（调度）**：ready 充足+关键路径+渐进分解+验证流水线+watchdog 唤醒空闲。预期：周转率↑、墙钟↓。
+  **含 W7 弹性扩缩 CLI**：ready≫C 自动 spawn CLI worker，idle 自然回落。
 - **P2（隔离）**：git 写任务可选 worktree；其余 artifacts 命名空间。预期：并行写代码不互踩。
 - **P3（观测/自调）**：monitor 指标+自动调参。预期：瓶颈可定位、容量自适应。
 
@@ -178,10 +183,69 @@ contexts(client)      = active(client)                   # 每个 agent≈1 执�
 - 20 任务 / 8 客户端：排队等待时长≈0（或显著下降）；墙钟较 N×1 基线明显缩短。
 - 无 CLIENT_CAPACITY_EXCEEDED 滥用、无重复 claim、无自验；降级客户端如实标注。
 - monitor：ready/WIP/C/扇出率/吞吐 曲线可复算。
+- 弹性（W7）：ready=20/C=8 时能自动扩到 C≥20；ready 回落后 C 自然回落；不超 global_max/hard_cap/预算；
+  无重复 agent_id、无双重 spawn。
 
 ---
 
-## 9. 结论
+## 9. 弹性 CLI 扩缩容（W7）：按任务数自主增加 CLI 客户端/agent
+
+> 用户诉求：任务多时插件应**自主增加蜂群数量（客户端数，主要 CLI 类型）**。本节给出可行设计。
+> 仍只设计不改动。落地宿主为 console-plugin（新增 autoscaler 循环，复用 `injectViaCli`/`swarm.py agents`/
+> `validate_task list --ready-only`/watchdog）。
+
+### 9.1 为什么扩 CLI 而不是桌面客户端
+- CLI 是**无头进程**：`injectViaCli` 已 `detached+windowsHide`、注入 `AGENT_SWARM_CLIENT/AGENT` 身份，
+  spawn 成本≈一次进程创建，无 UI 竞态、无单实例锁，可秒级横向扩。
+- 桌面客户端（CDP）有单实例锁/UI 状态/重启接管成本，自动扩会互相抢窗口，**不自动扩**，只靠 W1 扇出。
+- 因此「增加客户端数量」在实现上=**增加 CLI agent 实例数**（同一 client id 下新 worker，或动态提容量）。
+
+### 9.2 控制 loop（设计伪码）
+```
+每 TICK(15s):
+  ready    = count(validate_task list --ready-only)          # 需求
+  C        = Σ active agents(有能力客户端)                    # 供给(swarm.py agents)
+  target   = min(ready + margin, global_max_agents, budget_cap)
+  deficit  = target - C
+  if deficit > 0 且 cooldown 到期:
+     burst = min(deficit, burst_limit, 可用CLI槽位)
+     重复 burst 次:
+        选一个 已验证(cli-check ok) 且 slots_free>0 的 CLI 客户端
+        (若全满: 在 hard_cap 内动态上调该 client 的 max_agents_per_client)
+        spawn CLI worker: injectViaCli(client, WORKER_PULL_PROMPT,
+             { clientId, agentId: A-<client>-<host>-wN, role: worker, workdir })
+        # prompt 指示 enter --role worker --follow --claim --pick random 循环，做完即领
+  # 缩容: 不主动杀; worker 连续 K=3 timeout / run_limit / no_tasks 自然退出
+```
+
+### 9.3 边界与防抖（必须有）
+- **总量上限** `global_max_agents`（如 32）与 **per-client hard_cap**（如 8），防无限扩。
+- **预算**：读 `goal.budget`/token-plan 配额，超预算停止扩（CLI 越多 API 调用越多）。
+- **滞回**：scale-out 阈值 `ready > C + margin`；scale-in 不主动杀、靠自然退出；cooldown≥60s、burst≤4/轮，防 thrash。
+- **只扩已验证 CLI**：cli-check ok 的 pi/opencode/claude/codex/agy；未安装/未验证不扩。
+- **容量语义**：同 client id 下 worker 计入 `max_agents_per_client`；要超 4 需动态提容量（写 config，
+  受 hard_cap 约束）或注册为独立虚拟 client。推荐前者（保持 client 集合稳定）。
+- **身份唯一**：`A-<client>-<host>-wN` N 不重复；parent=coordinator；board claim 为唯一事实，不重复派单。
+
+### 9.4 与现有机制的衔接
+- 扩出来的 worker 走标准 A18 worker 循环（pull/assigned、renew、delivery、独立验证），**不是新物种**。
+- watchdog 负责「断线拉回」，autoscaler 负责「不够就加」；二者互补，共享 `swarm.py agents` 事实。
+- 缩容后容量回落：autoscaler 在 idle 时把动态上调的 capacity 降回默认，避免幽灵容量。
+
+### 9.5 20 任务 / 8 客户端 弹性推演
+- 初始 C=8（全 coordinator）。ready=20 → deficit=12 → 分 3 轮 burst(4) spawn 12 个 CLI worker
+  （pi/opencode/claude 各 +4，容量 4→8 在 hard_cap 内）→ C=20 → 零排队。
+- 任务消化到 ready=3 → 停止扩容；多余 worker 连续 timeout 自然退出 → C 回落。
+- 若只有 2 个 CLI 已验证：hard_cap 8×2=16 + 桌面 6=22≥20，仍够；否则提示安装/验证更多 CLI。
+
+### 9.6 风险
+- 扩太多→API 配额/费用超支（预算 cap 兜底）；worker 空转（worker 数≤ready 兜底）。
+- 动态改 capacity 影响所有同 client agent（需 hard_cap+回落）；身份冲突（N 唯一性校验）。
+- 与 watchdog 同时注入同一客户端→用 IN_FLIGHT 锁/冷却互斥，避免双重 spawn。
+
+---
+
+## 10. 结论
 
 客户端数不是并行上限，**agent 数才是**。8×4=32≥20，数学上足够；现实差距在「扇出未激活」。
 方案以「激活扇出+多认领」为主引擎，「调度+验证流水线」提周转，「worktree」做可选隔离，
