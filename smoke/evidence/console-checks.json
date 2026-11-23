@@ -1,0 +1,41 @@
+{
+  "ok": true,
+  "checks": [
+    {
+      "name": "console.config_static",
+      "status": "PASS",
+      "detail": "version=True prepare_code_owned=True retry_method_defaults=True",
+      "evidence": "D:\\agent-swarm\\console-plugin\\host\\config.js"
+    },
+    {
+      "name": "console.node_tests",
+      "status": "PASS",
+      "detail": "node --test passed 1 file(s)",
+      "evidence": "C:\\Users\\jack\\AppData\\Local\\Temp\\agent-swarm-input-smoke-jaif6z7b\\evidence\\console-node-tests.log"
+    },
+    {
+      "name": "console.version",
+      "status": "PASS",
+      "detail": "all assertions passed",
+      "evidence": "C:\\Users\\jack\\AppData\\Local\\Temp\\agent-swarm-input-smoke-jaif6z7b\\evidence\\console-normalize.log"
+    },
+    {
+      "name": "console.prepare_code_owned",
+      "status": "PASS",
+      "detail": "all assertions passed",
+      "evidence": "C:\\Users\\jack\\AppData\\Local\\Temp\\agent-swarm-input-smoke-jaif6z7b\\evidence\\console-normalize.log"
+    },
+    {
+      "name": "console.retry_defaults",
+      "status": "PASS",
+      "detail": "all assertions passed",
+      "evidence": "C:\\Users\\jack\\AppData\\Local\\Temp\\agent-swarm-input-smoke-jaif6z7b\\evidence\\console-normalize.log"
+    },
+    {
+      "name": "console.retry_override",
+      "status": "PASS",
+      "detail": "all assertions passed",
+      "evidence": "C:\\Users\\jack\\AppData\\Local\\Temp\\agent-swarm-input-smoke-jaif6z7b\\evidence\\console-normalize.log"
+    }
+  ]
+}

@@ -8,8 +8,10 @@ No shell=True is ever used.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import time
@@ -19,6 +21,27 @@ from .contract import (
     CapabilityReport, ClientKind, DispatchResult, DispatchState, InputAdapter,
 )
 from . import launch_store
+
+
+def _launch_suffix(launch_id):
+    """launch id 的确定性短后缀，两个启动器共用同一算法。
+
+    sha256 前 12 位，保证不同 launch id 得到不同 agent id；同一 launch id
+    永远得到同一值。实测两个并发 CLI 会话都叫 A-claude-code-cli 时，后者的
+    renew 会把前者的 claim 顶掉（LEASE_LOST）。
+    """
+    return hashlib.sha256(str(launch_id or "").encode("utf-8")).hexdigest()[:12]
+
+
+def _agent_id_for(client_id, launch_id):
+    """Derive the per-launch child agent id exactly like the JS launcher does.
+
+    console-plugin/host/drivers.js cliAgentId uses the same slug + sha256
+    suffix, so the Python adapter and the console host agree for one launch id
+    while two concurrent launches get distinct agent identities.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", str(client_id or "").lower()).strip("-")
+    return "A-%s-cli-%s" % (slug or "cli", _launch_suffix(launch_id))
 
 
 class CliAdapter(InputAdapter):
@@ -106,6 +129,11 @@ class CliAdapter(InputAdapter):
             "AGENT_SWARM_ENTRY_PROMPT": ctx.entry_prompt,
             "AGENT_SWARM_PROJECT": str(launch.get("project_id") or ""),
             "AGENT_SWARM_WORKDIR": self.working_directory(ctx),
+            # Parity with the JS launcher (console-plugin/host/drivers.js
+            # injectViaCli): the skill uses these as defaults for --client /
+            # --agent so the child cannot self-report a wrong identity.
+            "AGENT_SWARM_CLIENT": lib.normalize_client(self.client_id),
+            "AGENT_SWARM_AGENT": _agent_id_for(self.client_id, ctx.launch_id),
         })
         log_path = ctx.launch_dir / ("stdout-%s.log" % self.client_id)
         log_path.parent.mkdir(parents=True, exist_ok=True)

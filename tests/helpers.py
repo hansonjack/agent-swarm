@@ -464,14 +464,16 @@ def _decode(raw):
 def subprocess_env(extra=None):
     """Environment for the child: never inherit a real swarm home/agent.
 
-    ``--home`` is always passed explicitly by the tests, but scrubbing these variables
-    guarantees the developer's real home can never be touched even if a flag is missed.
+    The whole AGENT_SWARM_* namespace is scrubbed. A test run started from a
+    client that the input layer dispatched inherits the entry prompt, launch id,
+    goal file, project/workdir and trace id; any of them can make a child CLI
+    act on the dispatcher state. Tests opt back in through ``extra``; the two
+    defaults below are applied after the scrub.
     """
     env = {
         key: value
         for key, value in os.environ.items()
-        if key not in ("AGENT_SWARM_HOME", "AGENT_SWARM_AGENT", "AGENT_SWARM_CLIENT",
-                       "AGENT_SWARM_SESSION", "AGENT_SWARM_ELECTION")
+        if not key.startswith("AGENT_SWARM_")
     }
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
@@ -481,6 +483,8 @@ def subprocess_env(extra=None):
     # Never let a non-interactive test run fall into the install-time input
     # wizard; test_input exercises setup explicitly.
     env["AGENT_SWARM_NO_INPUT_SETUP"] = "1"
+    # Test safety: never let a unit test auto-dispatch a real client process.
+    env["AGENT_SWARM_NO_AUTO_DISPATCH"] = "1"
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})
     return env

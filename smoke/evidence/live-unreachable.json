@@ -1,0 +1,24 @@
+{
+  "exit_code": 0,
+  "ok": true,
+  "live_rows": [
+    {
+      "name": "live.config",
+      "status": "SKIP",
+      "detail": "host unreachable at http://127.0.0.1:9/agent-swarm-console/api/config (URLError: <urlopen error [WinError 10061] 由于目标计算机积极拒绝，无法连接。>)",
+      "evidence": "C:\\Users\\jack\\AppData\\Local\\Temp\\agent-swarm-input-smoke-q6h1ia4d\\evidence\\live-config.json"
+    },
+    {
+      "name": "live.progress",
+      "status": "SKIP",
+      "detail": "host unreachable at http://127.0.0.1:9/agent-swarm-console/api/dispatch/progress (URLError: <urlopen error [WinError 10061] 由于目标计算机积极拒绝，无法连接。>)",
+      "evidence": "C:\\Users\\jack\\AppData\\Local\\Temp\\agent-swarm-input-smoke-q6h1ia4d\\evidence\\live-progress.json"
+    },
+    {
+      "name": "live.ticker",
+      "status": "SKIP",
+      "detail": "host unreachable at http://127.0.0.1:9/agent-swarm-console/api/ticker (URLError: <urlopen error [WinError 10061] 由于目标计算机积极拒绝，无法连接。>)",
+      "evidence": "C:\\Users\\jack\\AppData\\Local\\Temp\\agent-swarm-input-smoke-q6h1ia4d\\evidence\\live-ticker.json"
+    }
+  ]
+}

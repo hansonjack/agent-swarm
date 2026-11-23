@@ -86,6 +86,14 @@
       "type": "integer",
       "minimum": 1,
       "description": "CAS version, incremented on every write (CONTRACT §6.2)."
+    },
+    "yield_reason": {
+      "type": "string",
+      "description": "Optional; terminal (yielded) claim only. Why the holder handed the task back, e.g. inferred_stale from the watchdog."
+    },
+    "yielded_by": {
+      "type": "string",
+      "description": "Optional; terminal (yielded) claim only. Agent id or system actor (e.g. system:watchdog) that performed the yield."
     }
   },
   "definitions": {
@@ -143,7 +151,8 @@
         "expired",
         "taken_over",
         "completed",
-        "handoff_to_review"
+        "handoff_to_review",
+        "yielded"
       ],
       "description": "Claim status enum (CONTRACT §4.4)."
     }

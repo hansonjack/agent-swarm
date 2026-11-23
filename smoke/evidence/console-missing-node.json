@@ -1,0 +1,15 @@
+{
+  "ok": true,
+  "rows": [
+    {
+      "name": "console.config_static",
+      "status": "PASS",
+      "detail": "version=True prepare_code_owned=True retry_method_defaults=True"
+    },
+    {
+      "name": "console.node",
+      "status": "SKIP",
+      "detail": "node executable not found on PATH; install Node or skip this layer"
+    }
+  ]
+}

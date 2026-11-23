@@ -188,6 +188,57 @@ class InputTests(helpers.SwarmTestCase):
         finally:
             cdp._http_json = original
 
+    def test_cli_dispatch_exports_client_and_agent_identity(self):
+        import time
+        from input.adapters.claude_code import Adapter
+        from input.contract import ClientSpec, LaunchContext
+
+        out = self.home / "identity.json"
+        probe = (
+            "import json, os, sys; "
+            "json.dump(dict(client=os.environ.get('AGENT_SWARM_CLIENT'), "
+            "agent=os.environ.get('AGENT_SWARM_AGENT')), "
+            "open(sys.argv[1], 'w', encoding='utf-8'))"
+        )
+        spec = ClientSpec.from_dict("claude_code", {
+            "adapter": "claude_code",
+            "kind": "cli",
+            "launch": {
+                "command": sys.executable,
+                "arguments": ["-c", probe, str(out)],
+                "stdin": False,
+            },
+        })
+        ctx = LaunchContext(
+            home=self.home,
+            launch_id="L-20261121-000000-abcdef",
+            launch={},
+            goal_file=self.goal,
+            entry_prompt="/agent-swarm identity probe",
+            working_directory=self.home,
+        )
+        result = Adapter(spec).dispatch(ctx)
+        self.assertEqual(result.state, "SENT", msg="dispatch must start the child")
+        for _ in range(200):
+            if out.is_file():
+                break
+            time.sleep(0.05)
+        self.assertTrue(out.is_file(), msg="child did not write identity.json")
+        identity = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(identity.get("client"), "claude-code",
+                         msg="AGENT_SWARM_CLIENT must be the canonical client id")
+        agent = identity.get("agent") or ""
+        self.assertTrue(helpers.AGENT_ID_RE.match(agent),
+                        msg="AGENT_SWARM_AGENT must be a valid agent id, got %r" % agent)
+        from input.cli_base import _agent_id_for
+        expected = _agent_id_for("claude_code", "L-20261121-000000-abcdef")
+        self.assertRegex(expected, r"^A-claude-code-cli-[0-9a-f]{12}$")
+        self.assertEqual(agent, expected)
+        self.assertNotEqual(
+            _agent_id_for("claude_code", "L-20261121-000000-abcdef"),
+            _agent_id_for("claude_code", "L-20261121-000001-abcdef"),
+            msg="two launches must not share an agent id")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,24 @@
+{
+  "exit_code": 0,
+  "ok": true,
+  "live_rows": [
+    {
+      "name": "live.config",
+      "status": "STALE",
+      "detail": "CONFIG_VERSION=3 (code expects 4); zcode.retry_attempts missing; zcode.retry_backoff_ms missing; dsh.retry_attempts missing -> restart the DSH host to load console-plugin v4",
+      "evidence": "C:\\Users\\jack\\AppData\\Local\\Temp\\agent-swarm-input-smoke-_2cd5oed\\evidence\\live-config.json"
+    },
+    {
+      "name": "live.progress",
+      "status": "SKIP",
+      "detail": "no retried client in retained history; retry fields not observable yet",
+      "evidence": "C:\\Users\\jack\\AppData\\Local\\Temp\\agent-swarm-input-smoke-_2cd5oed\\evidence\\live-progress.json"
+    },
+    {
+      "name": "live.ticker",
+      "status": "PASS",
+      "detail": "ticker exposes last_status_ms=0",
+      "evidence": "C:\\Users\\jack\\AppData\\Local\\Temp\\agent-swarm-input-smoke-_2cd5oed\\evidence\\live-ticker.json"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+command: C:\soft\py\python.exe -m pytest tests/test_input.py tests/test_input_smoke.py -q
+exit: 0
+stdout:
+...............                                                          [100%]
+15 passed in 38.16s
+
+stderr:
+

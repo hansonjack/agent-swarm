@@ -293,3 +293,31 @@ class HandoverTestCase(helpers.SwarmTestCase):
         self.assertFalse(row["checkpoint_stale"])
         self.assertEqual(row["yields"], 0)
         self.assertIn("next_step", row)
+
+
+    def test_yielded_claim_history_passes_claim_schema(self):
+        import sys
+
+        sys.path.insert(0, str(helpers.SCRIPTS_DIR))
+        import swarmlib as lib
+
+        self.hold_task()
+        live = helpers.read_live_claim(self.home, self.project, self.task)
+        self.assertEqual(lib.validate_doc('claim', live), [],
+                         msg='live claims must keep validating unchanged')
+
+        self.assert_ok(self.checkpoint(), 'handover')
+        self.assert_ok(self.cli('handover.py', 'yield', '--task', self.task,
+                                '--reason', 'quota_exhausted'), 'handover')
+        history_path = (self.pdir() / 'board' / 'claims' / 'history'
+                        / ('%s.1.json' % self.task))
+        claim = json.loads(history_path.read_text(encoding='utf-8'))
+        self.assertEqual(claim['status'], 'yielded')
+        self.assertEqual(claim['yield_reason'], 'quota_exhausted')
+        self.assertEqual(claim['yielded_by'], self.AGENT)
+        self.assertEqual(lib.validate_doc('claim', claim), [],
+                         msg='yielded history must pass the claim schema')
+
+        unknown = dict(claim, status='definitely_not_a_status')
+        self.assertTrue(lib.validate_doc('claim', unknown),
+                        msg='unknown claim status must stay rejected')
