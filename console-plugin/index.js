@@ -16,6 +16,7 @@ import { advanceElections, dataDir } from './host/console.js'
 import { setHostContext } from './host/dsh-native.js'
 import { autoSetupSharedOv } from './host/openviking.js'
 import { resolveHome } from './host/swarm.js'
+import { monitorClients, WATCHDOG_DEFAULTS } from './host/watchdog.js'
 
 /** 竞选推进间隔：比 quorum_poll_seconds(30s) 略快，保证截止时间与超时判定及时。 */
 const ELECTION_TICK_MS = Number(process.env.AGENT_SWARM_ELECTION_TICK_MS || 20000)
@@ -99,6 +100,21 @@ export function apply(ctx) {
         .catch(() => {})
         .finally(() => { running = false })
     }, ELECTION_TICK_MS)
+    if (typeof timer.unref === 'function') timer.unref()
+    return () => clearInterval(timer)
+  })
+
+  // 客户端持续监控：持有者（planner/closure）断线时把它拉回原会话继续主持。
+  // 与竞选推进器独立：推进器只管 campaign/vote/integrating，监控覆盖所有 active 项目。
+  ctx.effect(() => {
+    let running = false
+    const timer = setInterval(() => {
+      if (running) return
+      running = true
+      monitorClients({ home, dataDir: dataDir() })
+        .catch(() => {})
+        .finally(() => { running = false })
+    }, WATCHDOG_DEFAULTS.tick_ms)
     if (typeof timer.unref === 'function') timer.unref()
     return () => clearInterval(timer)
   })

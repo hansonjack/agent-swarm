@@ -15,6 +15,7 @@ import {
 // DSH 自身：宿主原生会话注入（不做 CDP）。宿主 Context 由 index.js 的 apply
 // 通过 setHostContext 交给它；宿主服务仍在每次注入时惰性解析。
 import { injectViaDshNative } from './dsh-native.js'
+import { recordClientSession } from './watchdog.js'
 import {
   PluginError, agents, capabilities, findSkillRoot, recentJoins, resolveHome, runSkill, status,
 } from './swarm.js'
@@ -878,6 +879,12 @@ export async function dispatch({ goal, workdir, targets, dryRun = false, initiat
         states[clientId] = { state: 'SENT', confirmed: result.confirmed, trace_id: trace,
           target: result.target || null, warnings: result.warnings || [], attempts: attemptNo }
         mark(clientId, { state: 'sent', detail: '已发送，等待入群', confirmed: result.confirmed, attempts: attemptNo })
+        // 记录会话档案：watchdog 断线拉回时据此复用原会话（dsh）/原工作目录。
+        await recordClientSession(dataDir(), {
+          projectId: expectedProjectId(goal), clientId, method: client.method,
+          sessionId: result.target && result.target.session_id, workspaceId: result.target && result.target.workspace_id,
+          workdir: checkedWorkdir, goal,
+        }).catch(() => {})
         sent = true
       } catch (error) {
         // 先把失败前已完成的步骤写进 trace（否则看不到卡在哪一步）

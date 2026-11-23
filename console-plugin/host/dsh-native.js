@@ -184,7 +184,7 @@ function findUserMessage(session, requestId, prompt) {
  * @param {{workdir:string, prompt:string, preset?:string}} input
  * @returns {Promise<{steps:Array, warnings:string[], confirmed:boolean, target:object}>}
  */
-export async function injectViaDshNative({ workdir, prompt, preset, onPhase } = {}) {
+export async function injectViaDshNative({ workdir, prompt, preset, onPhase, resumeSessionId } = {}) {
   requireContext()
   if (!workdir || !String(workdir).trim()) {
     throw new NativeError('WORKDIR_REQUIRED', 'dsh-native 注入需要工作目录')
@@ -256,18 +256,25 @@ export async function injectViaDshNative({ workdir, prompt, preset, onPhase } = 
     created: workspaceCreated,
   })
 
-  // 4) 会话：只传 workspaceId（传 cwd 且与 workspace.path 不一致会让 attach 失败）。
-  const created = await controller.create({ workspaceId: workspace.id })
-  const sessionId = created && (created.sessionId || created.id)
-  if (!sessionId) {
-    throw new NativeError('SESSION_NOT_CREATED', 'sessionController.create 未返回会话 id',
-      { workspace_id: String(workspace.id), result: created, steps })
+  // 4) 会话：resumeSessionId 优先（watchdog 把断线的持有者拉回**原会话**继续主持，
+  //    而不是新开一个会话丢掉上下文）；否则只传 workspaceId 新建。
+  let sessionId = resumeSessionId ? String(resumeSessionId) : null
+  let resumed = Boolean(sessionId)
+  if (sessionId) {
+    add('session', 'ok', { session_id: sessionId, resumed: true })
+  } else {
+    const created = await controller.create({ workspaceId: workspace.id })
+    sessionId = created && (created.sessionId || created.id)
+    if (!sessionId) {
+      throw new NativeError('SESSION_NOT_CREATED', 'sessionController.create 未返回会话 id',
+        { workspace_id: String(workspace.id), result: created, steps })
+    }
+    add('session', 'ok', {
+      session_id: String(sessionId),
+      ...(created.agentPreset ? { agent_preset: created.agentPreset } : {}),
+    })
   }
-  onPhase && onPhase('ready', { stage: 'session' })
-  add('session', 'ok', {
-    session_id: String(sessionId),
-    ...(created.agentPreset ? { agent_preset: created.agentPreset } : {}),
-  })
+  onPhase && onPhase('ready', { stage: 'session', resumed })
 
   // 5) 入账：create 内部已经 attach 过，这里再显式 attach 一次（幂等），
   //    保证重启后侧栏还能列出该会话（只存在磁盘上的会话会「消失」）。

@@ -13,6 +13,7 @@ import { listDshWorkspaces } from './dsh-native.js'
 import { readProjectDetail } from './projects.js'
 import { probeLlm, setDefaultModel } from './agent-prepare.js'
 import { openvikingHealth, setupClients } from './openviking.js'
+import { readWatchdogStats, snapshotHolders, monitorClients } from './watchdog.js'
 
 const CLI_CHECK_MEMO = new Map()
 const CLI_CHECK_INFLIGHT = new Map()
@@ -155,6 +156,10 @@ export function createApi({ ctx, home }) {
     'POST /openviking/setup': async (_url, payload) => setupClients(payload && payload.targets),
     // 运维可观测：宿主推进器跑了多少轮、推进/跳过/错误数、最近的退避项目。
     'GET /ticker': async () => readTickerStats(),
+    // 客户端监控：持有者活性快照 + 拉回统计（只读）。
+    'GET /watchdog/status': async () => ({ stats: readWatchdogStats(), holders: await snapshotHolders({}) }),
+    // 手动触发一次监控 tick（立即检查并拉回断线持有者）。
+    'POST /watchdog/tick': async () => monitorClients({ dataDir: dataDir() }),
     // DSH 原生工作区列表：面板的目录选择器与原生「添加工作区目录」保持一致
     'GET /workspaces': async () => listDshWorkspaces(),
     // CLI 自检：真跑 --version 作为「能运行」的证据；分发前必须通过。
