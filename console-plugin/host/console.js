@@ -41,7 +41,9 @@ export async function validateWorkdir(workdir, dryRun = false) {
   const isAbsolute = /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\')
   if (!isAbsolute) throw new PluginError('USAGE', `workdir is not an absolute path: ${raw}`)
   // 只拦截明确不是路径的东西；含空格的真实目录是合法的（由存在性检查兜底）。
-  if (raw.includes('/agent-swarm') || raw.includes('\n') || /[\u4e00-\u9fff]/.test(raw)) {
+  // 中文目录名完全合法（如 D:\0skwork\数据\监控），不能按 CJK 字符拒绝；
+  // 只拦截「明显是目标文本」：/agent-swarm 斜杠命令开头或含换行。存在性由 fs.stat 兜底。
+  if (raw.startsWith('/agent-swarm') || raw.includes('\n')) {
     throw new PluginError('USAGE', `workdir looks like a goal text, not a directory: ${raw}`)
   }
   let stat = null
