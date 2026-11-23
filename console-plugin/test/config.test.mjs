@@ -2,8 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { CONFIG_VERSION, defaultClients, normalizeConfig } from '../host/config.js'
 
-test('CONFIG_VERSION 已升到 4（prepare 代码所有 + 重试）', () => {
-  assert.equal(CONFIG_VERSION, 4)
+test('CONFIG_VERSION 已升到 5（策略 C defaults.parallel）', () => {
+  assert.equal(CONFIG_VERSION, 5)
 })
 
 test('持久化的旧 prepare 数组必须被丢弃，以代码默认为准', () => {
@@ -74,4 +74,16 @@ test('prepare_mode：cdp 桌面客户端默认 agent，CLI 默认 declarative，
   const overridden = normalizeConfig({ clients: { workbuddy: { prepare_mode: 'declarative' }, zcode: { prepare_mode: 'agent' } } })
   assert.equal(overridden.clients.workbuddy.prepare_mode, 'declarative')
   assert.equal(overridden.clients.zcode.prepare_mode, 'agent')
+})
+
+test('defaults.parallel：策略 C 调参代码所有，旧配置无此块时用默认', () => {
+  const config = normalizeConfig({ clients: {} })
+  assert.ok(config.defaults.parallel, 'normalizeConfig 必须带 defaults.parallel')
+  assert.equal(config.defaults.parallel.global_max_agents, 40)
+  assert.equal(config.defaults.parallel.cli_hard_cap, 8)
+  assert.equal(config.defaults.parallel.coordinator_max_concurrency, 3)
+  assert.equal(config.defaults.parallel.autoscaler.burst, 4)
+  // 持久化覆盖生效
+  const c2 = normalizeConfig({ clients: {}, defaults: { parallel: { global_max_agents: 20 } } })
+  assert.equal(c2.defaults.parallel.global_max_agents, 20)
 })

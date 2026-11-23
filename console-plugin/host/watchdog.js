@@ -17,6 +17,7 @@ import { loadConfig } from './config.js'
 import { resolveHome } from './swarm.js'
 import { injectViaCdp, injectViaCli } from './drivers.js'
 import { injectViaDshNative } from './dsh-native.js'
+import { withInjectLock } from './inject-lock.js'
 
 const read = async (f) => { try { return JSON.parse(await fs.readFile(f, 'utf8')) } catch { return null } }
 const norm = (v) => String(v || '').trim().toLowerCase().replaceAll('_', '-')
@@ -30,7 +31,7 @@ export const WATCHDOG_DEFAULTS = {
   revive_min_interval_ms: 180000, // 两次拉回间隔 ≥3 分钟
 }
 
-const STATS = { runs: 0, last_run_at: null, last_duration_ms: 0, revived: 0, skipped_live: 0, errors: 0, holders: 0 }
+const STATS = { runs: 0, last_run_at: null, last_duration_ms: 0, revived: 0, skipped_live: 0, errors: 0, holders: 0, inject_skipped: 0 }
 export function readWatchdogStats() { return { ...STATS, defaults: { ...WATCHDOG_DEFAULTS } } }
 
 // ---- 会话档案：dispatch 时记录，watchdog 拉回时复用原会话 ----
@@ -199,7 +200,17 @@ export async function monitorClients({ home, dataDir } = {}) {
     const stateFile = path.join(dir, 'watchdog.json')
     let state = {}
     try { state = JSON.parse(await fs.readFile(stateFile, 'utf8')) } catch { state = {} }
-    revived = await reviveStaleHolders({ home: root, dataDir: dir, config, state })
+    // 与竞选注入器/autoscaler 共享注入互斥：锁被占用就跳过本轮拉回（下轮再来），防双注入。
+    const { skipped, result } = await withInjectLock('watchdog',
+      () => reviveStaleHolders({ home: root, dataDir: dir, config, state }))
+    if (skipped) {
+      STATS.inject_skipped += 1
+      STATS.runs += 1
+      STATS.last_run_at = new Date().toISOString()
+      STATS.last_duration_ms = Date.now() - startedAt
+      return { revived: [], skipped: true }
+    }
+    revived = result || []
     if (revived.length) {
       await fs.mkdir(dir, { recursive: true })
       const temp = `${stateFile}.${process.pid}.tmp`

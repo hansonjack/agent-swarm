@@ -16,6 +16,7 @@ import {
 // 通过 setHostContext 交给它；宿主服务仍在每次注入时惰性解析。
 import { injectViaDshNative } from './dsh-native.js'
 import { recordClientSession } from './watchdog.js'
+import { acquireInjectLock, releaseInjectLock } from './inject-lock.js'
 import {
   PluginError, agents, capabilities, findSkillRoot, recentJoins, resolveHome, runSkill, status,
 } from './swarm.js'
@@ -672,7 +673,7 @@ const INTEGRATING_TICK_MIN_MS = 120000  // integrating 项目最多 2 分钟推�
 const STATUS_CONCURRENCY = 4            // election status 并行度
 const MAX_PROJECTS_PER_TICK = 24
 const INTEGRATING_LAST = new Map()      // projectId -> last tick ms
-let INJECTION_IN_FLIGHT = false
+// 注入互斥改用共享 inject-lock（与 watchdog/autoscaler 防双 spawn），见 inject-lock.js。
 
 /** 是否需要为这个项目跑一次 tick（省掉没必要的 python 进程）。 */
 export function needsTick(electionState, now) {
@@ -739,10 +740,9 @@ export async function advanceElections({ home, dataDir } = {}) {
   TICKER_STATS.last_status_ms = Date.now() - statusStartedAt
   // 唤醒/补发是「发消息给客户端」，不再是推进器必须等待的事：放后台跑，
   // 上一轮没跑完就跳过本轮（实测同步 await 注入把单轮拖到 155 秒）。
-  if (INJECTION_IN_FLIGHT) {
+  if (!acquireInjectLock('election')) {
     TICKER_STATS.inject_skipped = (TICKER_STATS.inject_skipped || 0) + 1
   } else {
-    INJECTION_IN_FLIGHT = true
     const injectionStartedAt = Date.now()
     void (async () => {
       const stateDir = dataDir || resolveHome()
@@ -758,7 +758,7 @@ export async function advanceElections({ home, dataDir } = {}) {
         TICKER_STATS.nudged += nudgedRows.length
       } catch { /* 唤醒/补发失败不影响推进 */ } finally {
         TICKER_STATS.last_inject_ms = Date.now() - injectionStartedAt
-        INJECTION_IN_FLIGHT = false
+        releaseInjectLock('election')
       }
     })()
   }

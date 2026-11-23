@@ -14,6 +14,7 @@ import { readProjectDetail } from './projects.js'
 import { probeLlm, setDefaultModel } from './agent-prepare.js'
 import { openvikingHealth, setupClients } from './openviking.js'
 import { readWatchdogStats, snapshotHolders, monitorClients } from './watchdog.js'
+import { readAutoscalerStats, autoscaleTick, parallelSnapshot } from './autoscaler.js'
 
 const CLI_CHECK_MEMO = new Map()
 const CLI_CHECK_INFLIGHT = new Map()
@@ -160,6 +161,12 @@ export function createApi({ ctx, home }) {
     'GET /watchdog/status': async () => ({ stats: readWatchdogStats(), holders: await snapshotHolders({}) }),
     // 手动触发一次监控 tick（立即检查并拉回断线持有者）。
     'POST /watchdog/tick': async () => monitorClients({ dataDir: dataDir() }),
+    // 策略 C 弹性扩缩：统计 + 并行观测快照（ready/open/C/扇出率，只读）。
+    'GET /autoscaler/status': async () => ({ stats: readAutoscalerStats(), parallel: await parallelSnapshot({}) }),
+    // 手动触发一次扩缩 tick（立即算 deficit 并 burst spawn 无头 CLI worker）。
+    'POST /autoscaler/tick': async () => autoscaleTick({ dataDir: dataDir() }),
+    // 并行观测快照（每项目 ready/open/contexts/扇出率）。
+    'GET /parallel/snapshot': async () => parallelSnapshot({}),
     // DSH 原生工作区列表：面板的目录选择器与原生「添加工作区目录」保持一致
     'GET /workspaces': async () => listDshWorkspaces(),
     // CLI 自检：真跑 --version 作为「能运行」的证据；分发前必须通过。

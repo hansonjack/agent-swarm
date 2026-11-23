@@ -17,6 +17,8 @@ import { setHostContext } from './host/dsh-native.js'
 import { autoSetupSharedOv } from './host/openviking.js'
 import { resolveHome } from './host/swarm.js'
 import { monitorClients, WATCHDOG_DEFAULTS } from './host/watchdog.js'
+import { autoscaleTick } from './host/autoscaler.js'
+import { DEFAULT_PARALLEL } from './host/config.js'
 
 /** 竞选推进间隔：比 quorum_poll_seconds(30s) 略快，保证截止时间与超时判定及时。 */
 const ELECTION_TICK_MS = Number(process.env.AGENT_SWARM_ELECTION_TICK_MS || 20000)
@@ -115,6 +117,21 @@ export function apply(ctx) {
         .catch(() => {})
         .finally(() => { running = false })
     }, WATCHDOG_DEFAULTS.tick_ms)
+    if (typeof timer.unref === 'function') timer.unref()
+    return () => clearInterval(timer)
+  })
+
+  // 策略 C 弹性扩缩：就绪任务多于活跃上下文时，burst spawn 无头 CLI worker 补并行度；
+  // 闲了靠 worker 自然退出缩容。与 watchdog/竞选注入器共享 inject-lock 防双 spawn。
+  ctx.effect(() => {
+    let running = false
+    const timer = setInterval(() => {
+      if (running) return
+      running = true
+      autoscaleTick({ home, dataDir: dataDir() })
+        .catch(() => {})
+        .finally(() => { running = false })
+    }, DEFAULT_PARALLEL.autoscaler.tick_ms)
     if (typeof timer.unref === 'function') timer.unref()
     return () => clearInterval(timer)
   })

@@ -74,6 +74,15 @@
           "maximum": 32,
           "description": "Hard cap on active swarm agents per client (coordinator counts). Default 4."
         },
+        "client_capacity": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "description": "策略 C：每客户端容量覆盖（client-id → 活跃 agent 上限）。CLI 弹性扩容时由宿主 autoscaler 写入（≤ cli_hard_cap）；缺省回退 max_agents_per_client。"
+        },
         "max_tasks_per_agent_session": {
           "type": "integer",
           "minimum": 1,

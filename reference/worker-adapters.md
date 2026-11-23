@@ -31,6 +31,25 @@
 
 > 不确定时不要猜：先看客户端是否有"新建 Agent / 子任务 / Task / Team"入口；没有就降级。
 
+## 策略 C：宿主弹性扩缩（autoscaler）与两类扇出
+
+并行单位 = **agent（执行上下文）**，不是客户端。扇出分两条路，互补：
+
+| 客户端类型 | 扇出方式 | 谁触发 | 容量上限 |
+|---|---|---|---|
+| 桌面（dsh/zcode/workbuddy/豆包…） | 协调者用本客户端**原生 sub-agent/Task/Team** 派生 worker | 协调者（LLM）按 worker-fanout 协议 | `max_agents_per_client`（默认 4） |
+| CLI（claude_code/pi/codex/qoder/opencode/agy） | 宿主 **autoscaler** burst spawn **无头 CLI worker**（`injectViaCli` + pull prompt） | 宿主 `host/autoscaler.js` 每 tick | `cli_hard_cap`（默认 8，动态提 `client_capacity`） |
+
+- **autoscaler 只扩「已验证 CLI」**（cli-check ok）；桌面不自动扩（桌面扇出是协调者职责）。
+- 无头 worker 自己跑 `enter --role worker --claim --pick random --follow` 认领（claim 引擎锁内校验
+  `max_concurrency`），做完一单立刻回任务市场领下一单（**pull 循环**）；连续 K=3 无活 / 到 run_limit 自然退出 → 缩容。
+- 硬约束：单客户端 ≤ `cli_hard_cap`、全局 ≤ `global_max_agents`（默认 40）、单轮 ≤ `burst`（4）、
+  两次扩容 ≥ `cooldown`（60s）；与 watchdog/竞选注入器共享 inject-lock **防双 spawn**。
+- 身份 `A-<client>-auto-w<N>`（N 不与现有 worker 冲突）、`parent_agent`=该客户端协调者；
+  容量由宿主写 `swarm.config.json:defaults.client_capacity.<client>`（只升不降，≤ hard_cap）。
+- 观测：`GET /agent-swarm-console/api/autoscaler/status`（stats + 每项目 ready/open/contexts/扇出率）、
+  `POST /autoscaler/tick`（手动触发）。**不伪造 worker**：spawn 失败/无能力就如实降级标注。
+
 ## 协调者派生流程（最小版）
 
 ```bash

@@ -3,9 +3,10 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
+// v5：新增 defaults.parallel（策略 C 并行吞吐：global_max/CLI hard_cap/autoscaler/多认领）。
 // v4：prepare 步骤改为「代码所有」（丢弃持久化旧数组）+ 桌面客户端注入重试。
 // v3：新增 defaults.election.score_weights（metrics 决胜的评分权重，配置页可调）。
-export const CONFIG_VERSION = 4
+export const CONFIG_VERSION = 5
 
 // 评分分项默认权重 —— 与 scripts/election.py 的 DEFAULT_SCORE_WEIGHTS 保持一致。
 export const DEFAULT_SCORE_WEIGHTS = {
@@ -30,6 +31,57 @@ export function normalizeScoreWeights(raw) {
   }
   const total = Object.values(out).reduce((a, b) => a + b, 0)
   return total > 0 ? out : { ...DEFAULT_SCORE_WEIGHTS }
+}
+
+// ---- 策略 C 并行吞吐（docs/parallel-throughput-proposal.md §6）----
+// 并行单位 = agent（执行上下文），不是客户端。稳态 C = min(T_ready, global_max, 预算)。
+// 这些是宿主侧调参；技能侧容量硬校验仍走 swarm.config.json 的 defaults（见 client_capacity）。
+export const DEFAULT_PARALLEL = {
+  enabled: true,
+  global_max_agents: 40,        // 总上下文上限（Σ 各客户端 active agents）
+  cli_hard_cap: 8,              // 单 CLI 客户端动态扩容上限（桌面不自动扩）
+  desktop_capacity: 4,          // 桌面 max_agents_per_client（coordinator 占 1）
+  coordinator_max_concurrency: 3, // 协调者在途/流水线（2→3）
+  worker_max_concurrency: 1,    // worker 周转（短批次可 2）
+  max_open_tasks: 60,           // 背压：open=ready+claimed+in_progress+review
+  max_depth: 4,                 // 任务拆分深度上限
+  max_verify_rounds: 3,         // 防返工
+  autoscaler: {
+    tick_ms: 15000,             // 扩缩 loop 周期
+    burst: 4,                   // 单轮最多 burst spawn 的无头 CLI worker
+    cooldown_ms: 60000,         // 两次扩容间隔（防抖）
+    margin: 2,                  // deficit = min(ready+margin, global_max, budget) - C
+    budget: 40,                 // 预算上限（可低于 global_max）
+  },
+}
+
+/** 归一 defaults.parallel：未知键丢弃、数值夹取、autoscaler 子块合并。代码所有。 */
+export function normalizeParallel(raw) {
+  const src = (raw && typeof raw === 'object') ? raw : {}
+  const clampInt = (v, lo, hi, dflt) => {
+    const n = Number(v)
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.round(n))) : dflt
+  }
+  const a = (src.autoscaler && typeof src.autoscaler === 'object') ? src.autoscaler : {}
+  const d = DEFAULT_PARALLEL
+  return {
+    enabled: src.enabled === undefined ? d.enabled : Boolean(src.enabled),
+    global_max_agents: clampInt(src.global_max_agents, 1, 256, d.global_max_agents),
+    cli_hard_cap: clampInt(src.cli_hard_cap, 1, 32, d.cli_hard_cap),
+    desktop_capacity: clampInt(src.desktop_capacity, 1, 32, d.desktop_capacity),
+    coordinator_max_concurrency: clampInt(src.coordinator_max_concurrency, 1, 8, d.coordinator_max_concurrency),
+    worker_max_concurrency: clampInt(src.worker_max_concurrency, 1, 4, d.worker_max_concurrency),
+    max_open_tasks: clampInt(src.max_open_tasks, 1, 500, d.max_open_tasks),
+    max_depth: clampInt(src.max_depth, 1, 12, d.max_depth),
+    max_verify_rounds: clampInt(src.max_verify_rounds, 1, 10, d.max_verify_rounds),
+    autoscaler: {
+      tick_ms: clampInt(a.tick_ms, 3000, 300000, d.autoscaler.tick_ms),
+      burst: clampInt(a.burst, 1, 16, d.autoscaler.burst),
+      cooldown_ms: clampInt(a.cooldown_ms, 5000, 600000, d.autoscaler.cooldown_ms),
+      margin: clampInt(a.margin, 0, 32, d.autoscaler.margin),
+      budget: clampInt(a.budget, 1, 256, d.autoscaler.budget),
+    },
+  }
 }
 
 /** The ten clients the console knows about; `enabled` means "auto dispatch". */
@@ -293,6 +345,8 @@ export function normalizeConfig(raw) {
           raw && raw.defaults && raw.defaults.election
             ? raw.defaults.election.score_weights : null),
       },
+      // 策略 C 并行吞吐调参（代码所有；旧配置无此块时用默认，保存即落盘）。
+      parallel: normalizeParallel(raw && raw.defaults ? raw.defaults.parallel : null),
     },
   }
 }

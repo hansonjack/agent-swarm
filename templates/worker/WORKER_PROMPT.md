@@ -59,6 +59,9 @@ python scripts/validate_delivery.py submit --project {{PROJECT_ID}} --task <T> -
 同一任务被拒交付 3 轮后再 submit 会 `VERIFY_ROUNDS_EXHAUSTED`：升级给协调者走人工审批，不要继续硬交。
 
 3. 回到第 1 步领下一个任务，直到达到上限或满足停止条件。
+   **pull 循环（吞吐关键）**：submit 成功即释放 claim，**立刻**回 `enter --claim --pick random` 领下一单，
+   不要原地等验收、不要空闲刷心跳。宿主 autoscaler 派生的无头 worker 尤其要保持流水线满：
+   有就绪任务就一直在领→做→交→再领；只有连续 3 轮无活 / 到 `{{MAX_TASKS}}`/`{{RUN_MINUTES}}` 上限才退出。
 
 ## 停止条件
 

@@ -2614,7 +2614,16 @@ def derive_client_slot(agent_id):
     return int(match.group(1)) if match else None
 
 
-def max_agents_per_client(config):
+def max_agents_per_client(config, client=None):
+    # 策略 C：每客户端容量覆盖 defaults.client_capacity.<client>（CLI 弹性扩到 hard_cap）。
+    # 无覆盖时回退全局 defaults.max_agents_per_client（默认 4），完全向后兼容。
+    if client:
+        override = config_get(config, "defaults.client_capacity.%s" % normalize_client(client), None)
+        if override is not None:
+            try:
+                return max(1, int(override))
+            except (TypeError, ValueError):
+                pass
     try:
         return int(config_get(config, "defaults.max_agents_per_client", 4))
     except (TypeError, ValueError):
@@ -2695,7 +2704,7 @@ def client_agent_stats(pdir, client, config):
               if same_client(doc.get("client"), client)]
     now = now_utc()
     active = [doc for doc in agents if not agent_is_stale(doc, config, now)]
-    capacity = max_agents_per_client(config)
+    capacity = max_agents_per_client(config, client)
     return {
         "client": client,
         "capacity": capacity,
