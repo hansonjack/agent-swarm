@@ -3110,6 +3110,112 @@ def task_deps_satisfied(pdir, task, tasks_by_id=None):
     return not problems, problems
 
 
+def promote_ready_tasks(pdir, project, agent_id, client=None, session_id=None,
+                        config=None, dry_run=False):
+    """Auto-promote ``proposed`` tasks whose dependencies are all completed.
+
+    Why this exists: ``CLAIMABLE_TASK_STATUSES`` only admits ``ready`` and
+    ``needs_approval``, while ``validate_task create`` derives ``proposed``
+    unless the creator passes ``--ready`` *and* every dependency is already
+    completed. Nothing used to promote ``proposed`` afterwards, so a planner
+    that authored a task graph up-front left every downstream task stuck in
+    ``proposed`` forever — the claim market looked empty and every agent but
+    the single one holding the frontier task sat idle (observed: 11 agents
+    online, ``current_tasks=[]``, one ``in_progress``, seven ``proposed``).
+
+    Rules (deliberately conservative):
+      * only ``proposed`` -> ``ready``; no other transition is automated;
+      * every dependency must be ``completed`` (``task_deps_satisfied``);
+      * ``risk_level == 'high'`` is **never** auto-promoted — it must keep
+        going through the human approval gate in ``validate_task transition``;
+      * CAS write per task under the per-task lock (same as transition), so a
+        concurrent claim/transition makes this a no-op instead of a rollback;
+      * emits ``task.updated`` (no new event type) with reason
+        ``auto-promote: dependencies satisfied``.
+
+    Returns ``{"promoted": [...], "skipped": [...], "bottlenecks": [...]}``.
+    """
+    tasks_by_id = {task.get("task_id"): task for task in all_tasks(pdir)
+                   if task.get("task_id")}
+    promoted = []
+    skipped = []
+    for task_id in sorted(tasks_by_id):
+        task = tasks_by_id[task_id]
+        if task.get("status") != "proposed":
+            continue
+        deps = task.get("dependencies") or []
+        if not deps:
+            # No dependencies at all: a plain proposed task is claimable as
+            # soon as the planner says so, but silently promoting every
+            # dependency-free task would bypass the planner's intent. Only
+            # dependency-gated tasks are handled here.
+            skipped.append({"task_id": task_id, "reason": "no_dependencies"})
+            continue
+        if task.get("risk_level") == "high":
+            skipped.append({"task_id": task_id, "reason": "high_risk_needs_approval"})
+            continue
+        ok, problems = task_deps_satisfied(pdir, task, tasks_by_id)
+        if not ok:
+            skipped.append({"task_id": task_id, "reason": "deps_unsatisfied",
+                            "problems": problems})
+            continue
+        promoted.append(task_id)
+        if dry_run:
+            continue
+        with lock(pdir, "task-%s" % task_id,
+                  timeout=lock_timeout_of(config),
+                  stale_seconds=stale_lock_of(config)):
+            current = read_task(pdir, task_id)
+            # Re-check under the lock: a concurrent claim/transition wins.
+            if current.get("status") != "proposed":
+                promoted.pop()
+                skipped.append({"task_id": task_id, "reason": "changed_under_lock"})
+                continue
+            merged = copy.deepcopy(current)
+            merged["status"] = "ready"
+            write_json_versioned(task_path(pdir, task_id), merged,
+                                 current.get("version"))
+        emit_event(pdir, project.get("project_id"), agent_id, client, session_id,
+                   "task.updated",
+                   "%s proposed -> ready (auto-promote: dependencies satisfied)"
+                   % task_id,
+                   task_id=task_id,
+                   details={"from": "proposed", "to": "ready",
+                            "reason": "auto-promote: dependencies satisfied",
+                            "dependencies": deps},
+                   config=config)
+    return {"promoted": promoted, "skipped": skipped,
+            "bottlenecks": dependency_bottlenecks(tasks_by_id)}
+
+
+def dependency_bottlenecks(tasks_by_id, min_blocked=2):
+    """Report tasks that gate the most unfinished work (parallelism killers).
+
+    A planner that chains every downstream task behind one prerequisite turns
+    a wide graph into a single-file queue: the board can only ever expose one
+    claimable task, so no amount of agents/contexts can run in parallel. This
+    surfaces that shape so the controller can nudge the planner to unchain the
+    tasks that do not really depend on the gate.
+    """
+    blocked_by = {}
+    for task in tasks_by_id.values():
+        if task.get("status") in ("completed", "cancelled", "superseded",
+                                  "failed", "dropped"):
+            continue
+        for dep in (task.get("dependencies") or []):
+            record = blocked_by.setdefault(dep, [])
+            record.append(task.get("task_id"))
+    rows = []
+    for dep, waiting in blocked_by.items():
+        if len(waiting) < min_blocked:
+            continue
+        gate = tasks_by_id.get(dep) or {}
+        rows.append({"task_id": dep, "status": gate.get("status"),
+                     "blocks": len(waiting), "blocked_tasks": sorted(waiting)})
+    rows.sort(key=lambda row: (-row["blocks"], row["task_id"]))
+    return rows
+
+
 def find_dependency_cycles(deps_by_id):
     """Return dependency cycles as lists of task ids (each cycle appears once)."""
     cycles = []

@@ -34,11 +34,15 @@ const STATS = {
   spawned: 0, skipped_disabled: 0, skipped_cooldown: 0, skipped_lock: 0,
   skipped_no_deficit: 0, errors: 0, last_burst_at: null, last_deficit: 0,
   verifiers_dispatched: 0, materialize_nudges: 0,
+  readiness_promoted: 0, readiness_projects: 0, bottlenecks_seen: 0,
 }
 let LAST_BURST = 0
 export function readAutoscalerStats() {
   return { ...STATS, lock: injectLockState() }
 }
+
+// 就绪刷新节流（代码所有）：每项目最多每 30s 扫一次，避免每 tick 起 python 进程。
+export const REFRESH_COOLDOWN_MS = 30000
 
 // ---- 纯函数（可单测）----
 
@@ -300,6 +304,49 @@ export async function nudgeMaterialization({ root, dir, config, p, now, state })
   return nudged
 }
 
+/**
+ * 就绪刷新（v1.16，供给修复）：把「依赖已全部完成但仍停在 proposed」的任务提升为 ready。
+ *
+ * 存在的理由：认领市场只收 ready/needs_approval，而 validate_task create 除非显式
+ * --ready 且依赖全完成，否则一律写成 proposed，之后**没有任何机制再提升它**。planner
+ * 一次性开图时，下游任务就永久躺在 proposed：市场看起来空、除持闸门者外全部 agent
+ * 空闲（实测 11 agent online / current_tasks=[] / 1 in_progress / 7 proposed）。
+ * 扩容以 ready 计数为输入，供给被饿死时扩多少都空转——所以必须先补供给再算 deficit。
+ *
+ * 节流：每项目 REFRESH_COOLDOWN_MS 扫一次。失败只计数，不影响本轮其它动作。
+ */
+export async function refreshReadiness({ root, dir, config, now = Date.now(), state }) {
+    const names = (await readdir(path.join(root, 'projects'))).slice(0, MAX_PROJECTS_PER_TICK * 3)
+    const refreshed = []
+    for (const id of names) {
+      const s = state || {}
+      const key = `${id}:refresh`
+      const rec = s[key] || { last_at: 0 }
+      if (now - Number(rec.last_at || 0) < REFRESH_COOLDOWN_MS) continue
+      const pdir = path.join(root, 'projects', id)
+      const project = await read(path.join(pdir, 'PROJECT.json'))
+      if (!project || ['completed', 'archived'].includes(String(project.status || ''))) continue
+      try {
+        const out = await runSkill('swarm.py', ['refresh-readiness', '--project', id, '--agent', 'A-host-controller', '--client', 'host'], { home: root, timeoutMs: 20000 })
+        const data = (out && out.data) || {}
+        const rows = data.projects || []
+        let promoted = 0
+        let bottlenecks = 0
+        for (const row of rows) {
+          promoted += (row.promoted || []).length
+          const bs = row.bottlenecks || []
+          bottlenecks = Math.max(bottlenecks, bs.length)
+          if (promoted || bs.length) refreshed.push({ project: id, promoted: row.promoted || [], bottlenecks: bs })
+        }
+        STATS.readiness_projects += 1
+        STATS.readiness_promoted += promoted
+        STATS.bottlenecks_seen = Math.max(STATS.bottlenecks_seen, bottlenecks)
+        if (state) state[key] = { last_at: now, promoted, bottlenecks }
+      } catch { STATS.errors += 1 }
+    }
+    return refreshed
+}
+
 /** 扩缩核心（原 autoscaleTick 的 spawn 逻辑）：返回本轮 spawn 的 worker。 */
 async function autoscaleOnce({ root, dir, config, p, now }) {
   const a = p.autoscaler || {}
@@ -380,7 +427,7 @@ export async function autoscaleTick({ home, dataDir, now = Date.now() } = {}) {
     STATS.runs += 1
     STATS.last_run_at = new Date().toISOString()
     STATS.last_duration_ms = Date.now() - startedAt
-    return { spawned: [], verifiers: [], materialize: [], ...extra }
+    return { spawned: [], verifiers: [], materialize: [], readiness: [], ...extra }
   }
   let config
   try { config = await loadConfig(dir) } catch { return finish({ skipped: 'config_error' }) }
@@ -389,13 +436,16 @@ export async function autoscaleTick({ home, dataDir, now = Date.now() } = {}) {
   if (!acquireInjectLock('autoscaler')) { STATS.skipped_lock += 1; return finish({ skipped: 'lock_busy' }) }
   try {
     const state = await readControllerState(dir)
+    // 供给优先：先把「依赖已满足的 proposed」提升为 ready，否则 deficit 永远为 0
+    // （ready 被低估 → 不扩容/不扇出 → 一堆 agent 空闲，实测根因）。
+    const readiness = await refreshReadiness({ root, dir, config, now, state })
     const { spawned, skipped, skillRoot } = await autoscaleOnce({ root, dir, config, p, now })
     let resolvedSkillRoot = skillRoot
     if (!resolvedSkillRoot) { try { resolvedSkillRoot = await findSkillRoot() } catch { resolvedSkillRoot = null } }
     const verifiers = await dispatchVerifiers({ root, dir, config, p, now, state, skillRoot: resolvedSkillRoot })
     const materialize = await nudgeMaterialization({ root, dir, config, p, now, state })
-    if (spawned.length || verifiers.length || materialize.length) await writeControllerState(dir, state)
-    return finish({ spawned, verifiers, materialize, deficit: STATS.last_deficit, skipped })
+    if (spawned.length || verifiers.length || materialize.length || readiness.length) await writeControllerState(dir, state)
+    return finish({ spawned, verifiers, materialize, readiness, deficit: STATS.last_deficit, skipped })
   } catch {
     STATS.errors += 1
     return finish({ skipped: 'error' })

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   computeDeficit, clientSpawnRoom, nextWorkerSlot, workerAgentId, buildWorkerPrompt,
-  buildVerifierPrompt, pickVerifierClient,
+  buildVerifierPrompt, pickVerifierClient, REFRESH_COOLDOWN_MS, readAutoscalerStats,
 } from '../host/autoscaler.js'
 import { acquireInjectLock, releaseInjectLock, injectLockBusy, withInjectLock } from '../host/inject-lock.js'
 import { normalizeParallel, DEFAULT_PARALLEL, CONFIG_VERSION } from '../host/config.js'
@@ -109,4 +109,17 @@ test('pickVerifierClient：优先与交付者不同的客户端，且要有容�
   // 所有不同客户端都满 → 回退到仍有空位的（pi 满，opencode/claude 满）→ 无
   const full = { byClient: { pi: 8, opencode: 8, 'claude-code': 8 } }
   assert.equal(pickVerifierClient(clients, 'pi', full, 8), null)
+})
+
+test('REFRESH_COOLDOWN_MS：就绪刷新节流存在且为正（防每 tick 起 python 进程）', () => {
+  assert.equal(typeof REFRESH_COOLDOWN_MS, 'number')
+  assert.ok(REFRESH_COOLDOWN_MS >= 5000, `cooldown too small: ${REFRESH_COOLDOWN_MS}`)
+})
+
+test('readAutoscalerStats：暴露就绪刷新与瓶颈计数（供给饿死可观测）', () => {
+  const s = readAutoscalerStats()
+  for (const key of ['readiness_promoted', 'readiness_projects', 'bottlenecks_seen']) {
+    assert.ok(key in s, `missing stat: ${key}`)
+    assert.equal(typeof s[key], 'number')
+  }
 })

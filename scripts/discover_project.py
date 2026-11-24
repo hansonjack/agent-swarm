@@ -1230,6 +1230,49 @@ def _enter_peers(pdir, agent):
     return peers
 
 
+def _enter_parallelism(pdir, tasks):
+    """v1.16: how wide can this board actually run right now?
+
+    The claim market only admits ``ready``/``needs_approval`` tasks, so the
+    number that matters is not "how many tasks exist" but "how many are
+    claimable at this instant". Two failure shapes make that number collapse:
+
+      * ``promotable > 0`` — the tasks are unblocked but still sit in
+        ``proposed``; the readiness sweep simply has not run yet.
+      * ``bottlenecks`` non-empty — one task gates many downstream ones, so
+        the graph is effectively a single-file queue and extra agents spin.
+
+    Returning both lets the coordinator fix the *shape* instead of adding
+    workers that have nothing to claim.
+    """
+    tasks_by_id = {task.get("task_id"): task for task in tasks
+                   if task.get("task_id")}
+    claimable = []
+    promotable = []
+    for task_id in sorted(tasks_by_id):
+        task = tasks_by_id[task_id]
+        status = task.get("status")
+        if status in ("ready", "needs_approval") and task.get("claim") is None:
+            claimable.append(task_id)
+        elif status == "proposed" and (task.get("dependencies") or []):
+            if task.get("risk_level") == "high":
+                continue
+            ok, _problems = lib.task_deps_satisfied(pdir, task, tasks_by_id)
+            if ok:
+                promotable.append(task_id)
+    return {
+        "claimable": claimable,
+        "claimable_count": len(claimable),
+        "promotable": promotable,
+        "bottlenecks": lib.dependency_bottlenecks(tasks_by_id),
+        "hint": ("可领任务=0 但有 promotable：先跑 swarm.py refresh-readiness "
+                 "把已解除依赖的 proposed 提升为 ready；bottlenecks 非空说明"
+                 "单点闸门（一个任务挡住多个下游），图退化成串行队列，应拆分"
+                 "闸门任务或删除下游的假依赖，否则加多少 agent 都只能排队。")
+        if (not claimable or lib.dependency_bottlenecks(tasks_by_id)) else None,
+    }
+
+
 def _enter_recent_events(pdir, limit=10):
     events = list(lib.iter_events(pdir))
     rows = [{
@@ -2290,6 +2333,8 @@ def cmd_enter(args, ctx):
                      "approval_id": row.get("approval_id")}
                     for row in approvals_state["pending"]],
     }
+    # v1.16 并行供给诊断（见下方 data["parallelism"]）。
+    parallelism = _enter_parallelism(pdir, tasks)
     nudge = None
     if wait_status == "timeout":
         # A19: no claimable work and the board is quiet -> nudge the worker with
@@ -2359,6 +2404,11 @@ def cmd_enter(args, ctx):
         "stalled": stalled,
         "orphaned_claims": orphaned,
         "approvals": approvals,
+        # v1.16 并行供给诊断：任务板「可并行宽度」而不是任务总数决定并行度。
+        # proposed 且依赖已满足的任务本应可领（缺少就绪刷新时它们永远躺着），
+        # bottlenecks 指出单点闸门——一个任务挡住 N 个下游，图就退化成一字队列，
+        # 再多 agent/上下文也只能串行。coordinator 必须据此解耦。
+        "parallelism": parallelism,
     }
     if nudge is not None:
         data["nudge"] = nudge
@@ -2399,6 +2449,40 @@ def cmd_enter(args, ctx):
                         "--reason \"<至少 %d 字，为什么选它>\" "
                         "--project %s --agent %s --client %s"
                         % (4, project_id, agent, ctx.client or "<client>")),
+        }
+    # v1.16 供给饿死必须变成强制动作，否则 agent 只把 bottlenecks 当"信息"读过去，
+    # 继续 enter --follow 空转（实测就是这样：一堆 agent 在线、current_tasks=[]）。
+    # 只有在「此刻无可领任务」时才强制，避免打断正在干活的人。
+    if ((wait_status not in ("campaign", "voting"))
+            and not claimed
+            and parallelism.get("claimable_count") == 0
+            and (parallelism.get("promotable") or parallelism.get("bottlenecks"))):
+        top = (parallelism.get("bottlenecks") or [None])[0]
+        data["required_action"] = {
+            "action": "unchain_bottleneck",
+            "why": ("此刻没有可领任务，并行度=0：任务要么仍停在 proposed"
+                    "（依赖已满足却没人提升），要么被单点闸门挡住（一个任务"
+                    "挡住 N 个下游，图退化成一字队列）。不修这个，spawn 再多 "
+                    "agent 也只能排队。"),
+            "claimable": parallelism.get("claimable") or [],
+            "promotable": parallelism.get("promotable") or [],
+            "bottleneck": top,
+            "commands": {
+                "refresh_readiness": ("python scripts/swarm.py refresh-readiness "
+                                      "--project %s --json" % project_id),
+                "inspect_gate": ("python scripts/validate_task.py show --task %s "
+                                 "--project %s --json"
+                                 % ((top or {}).get("task_id") or "<T-xxx>",
+                                    project_id)),
+                "unchain": ("python scripts/validate_task.py update --file "
+                            "task-%s.json --project %s --json  # 删除下游的假依赖，"
+                            "只保留真实数据/决策依赖"
+                            % ((top or {}).get("task_id") or "<T-xxx>",
+                               project_id)),
+            },
+            "rule": ("① 先跑 refresh_readiness；②若仍有瓶颈，判断闸门任务是否可拆："
+                     "能拆就 split 成可并行的子任务；③不能拆时，逐条检查下游 "
+                     "dependencies，删掉并非真实数据依赖的假依赖，让它们立刻可领。"),
         }
     lines = [
         "%s project %s (%s)" % (action, project_id, name),

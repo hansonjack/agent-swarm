@@ -1387,6 +1387,47 @@ def cmd_recover(args, ctx):
     return lib.Result("swarm.recover", ctx.project_id, data, lines)
 
 
+def cmd_refresh_readiness(args, ctx):
+    """v1.16: promote ``proposed`` tasks whose dependencies are all completed.
+
+    The claim market only admits ``ready``/``needs_approval`` tasks, but
+    nothing promoted ``proposed`` tasks after their dependencies finished, so
+    a planner that authored the whole graph up-front left every downstream
+    task permanently unclaimable and all agents but one idle. This command is
+    the missing readiness sweep; the host controller runs it every tick.
+    """
+    lib.require_home(ctx.home)
+    if ctx.project_id:
+        projects = [ctx.load_project_doc()]
+    else:
+        projects = list(_scan_projects(ctx.home))
+    results = []
+    for project in projects:
+        if (project.get("status") in ("completed", "archived")):
+            continue
+        pdir = lib.project_dir(ctx.home, project["project_id"])
+        report = lib.promote_ready_tasks(
+            pdir, project, ctx.agent_id or "A-host-controller", ctx.client,
+            ctx.session_id, ctx.config, dry_run=bool(args.dry_run))
+        if report["promoted"] or report["bottlenecks"]:
+            results.append({"project_id": project["project_id"], **report})
+    data = {"projects": results, "count": len(results),
+            "promoted_total": sum(len(r["promoted"]) for r in results)}
+    lines = []
+    for item in results:
+        if item["promoted"]:
+            lines.append("%s: promoted %s"
+                         % (item["project_id"],
+                            ", ".join(item["promoted"])))
+        for b in item["bottlenecks"]:
+            lines.append("  bottleneck %s (%s) blocks %d task(s): %s"
+                         % (b["task_id"], b["status"], b["blocks"],
+                            ", ".join(b["blocked_tasks"])))
+    if not lines:
+        lines = ["no proposed task is unblocked; nothing to promote"]
+    return lib.Result("swarm.refresh-readiness", ctx.project_id, data, lines)
+
+
 def cmd_agents(args, ctx):
     """A18.2: read-only agent roster with per-client capacity accounting."""
     lib.require_home(ctx.home)
@@ -1745,6 +1786,12 @@ def add_subcommands(subparsers, top):
         subparsers, "recover",
         "resolve crashed multi-step commands (.pending intents, v1.10)")
     recover.set_defaults(handler=cmd_recover)
+    refresh = lib.add_subcommand(
+        subparsers, "refresh-readiness",
+        "promote proposed tasks whose dependencies are all completed (v1.16)")
+    refresh.add_argument("--dry-run", dest="dry_run", action="store_true",
+                         help="report what would be promoted, change nothing")
+    refresh.set_defaults(handler=cmd_refresh_readiness)
     guard = lib.add_subcommand(
         subparsers, "session-guard",
         "may this client end its session? (v1.3: first entrant leaves last)")

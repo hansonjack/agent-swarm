@@ -133,6 +133,19 @@ nudge 再 follow；验收尽量由**另一个 Agent** 做（唯一在线且非�
 连续 3 轮 timeout 且 nudge 已执行过，且 `session-guard` 通过，才允许结束会话；否则继续 follow。
 项目有 `stalled: true` 或 `orphaned_claims` 时，协调者必须恢复而不是等（见 `recovery.md`）。
 
+### 0.3.1 供给诊断：`enter.parallelism`（v1.16，并行度的真正瓶颈）
+
+`enter` 返回 `parallelism: {claimable, claimable_count, promotable, bottlenecks, hint}`。
+**并行度取决于「此刻有多少任务可领」，不是任务总数。** 两个会让它塌成 1 的形状：
+
+| 字段 | 含义 | 必须做什么 |
+|---|---|---|
+| `claimable_count == 0` 且 `promotable` 非空 | 任务已解除依赖但仍停在 `proposed` | 立即 `python scripts/swarm.py refresh-readiness --project <P> --json` 把它们提升为 `ready`（宿主每 30s 也会自动跑一次） |
+| `bottlenecks` 非空 | 单点闸门：一个任务挡住 N 个下游，图退化成一字队列 | **拆闸门**：把该任务 split 成可并行的子任务；或删掉下游的**假依赖**（只保留真实数据/决策依赖）。否则 agent 再多也只能排队 |
+
+反模式：看到「没活干」就去 spawn 更多 worker 或催用户加客户端——供给没修，加多少都空转。
+协调者每次 `enter` 后都应看一眼 `parallelism`；`bottlenecks[0].blocks >= 3` 视为必须处理的串行化缺陷。
+
 ### 0.4 会话结束硬门（v1.2 → v1.3 先入后出）
 
 **不许「自己任务做完了」就默默结束。** 每轮循环末尾 / 会话结束前必须跑：
