@@ -104,7 +104,10 @@ python scripts/validate_delivery.py submit --task T-101 --file /tmp/DL-T-101.jso
   emit `delivery.submitted`。**v1.11 起同时自动释放你的 claim（handoff）**：任务进入无人持有的
   review，验收者/其他客户端可以立即 `verify`，不再等你 30 分钟的租约；你的容量槽同时释放。
 - 提交后立刻去领下一个任务（见 [task-market.md](task-market.md)），**不要原地等验收**。
-- 提交后**不要**再改产物；改了 hash 就与交付记录不一致，验证必失败。要改就重新 claim、重新提交新交付。
+- **证据快照（策略 C）**：submit 会把产物字节冻结成不可变的内容寻址快照
+  `artifacts/.blobs/<sha256>`，并在交付 artifact 里记录 `blob` 路径。验收对**快照**校验，
+  免疫提交后其他 agent 的并行写入/竞争版本——不再需要时间戳取证分辨「哪个是权威版」。
+  要改交付物就重新 claim、重新提交**新交付**；不要改已冻结的快照，也不要删别人的活文件。
 
 ### 步骤 3 — 验证者预演（干跑）
 
@@ -124,6 +127,10 @@ CLI 调用的执行身份，`--by` 才是"谁承担验证责任"——两者不�
 ```bash
 python scripts/validate_delivery.py verify --delivery DL-001 --by A-dsh-host02 --json
 ```
+
+**核对内容/行号时读 `blob` 快照**：交付 artifact 若带 `blob` 字段，验收者核对验收声明
+（如「04:54=C-01」这类行号锚点）必须读 `blob` 指向的不可变快照，**不要读活路径**——活路径
+可能已被并行 agent 写成竞争版本，读它会误判。哈希/字节校验已由脚本对快照自动完成。
 
 通过时：交付 `status: "verified"` + `verified_at`/`verified_by`（取 `--by`，未给则取 `--agent`），
 任务 → `completed`，`result` 填充（`summary/artifacts/evidence/tests/known_limits/follow_ups/

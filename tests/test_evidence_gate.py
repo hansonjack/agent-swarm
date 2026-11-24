@@ -24,6 +24,9 @@ except ImportError:  # pragma: no cover - direct `python tests/test_evidence_gat
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import helpers
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import swarmlib as lib
+
 
 ALL_CAPS = "research,design,implementation,testing,integration,verification,documentation,operations"
 
@@ -212,6 +215,41 @@ class EvidenceGateTests(helpers.SwarmTestCase):
                          msg="failed verification returns the task to the ready "
                              "pool with no holder (v1.11 handoff)")
         self.assertIsNone(task.get("claim"))
+
+    # -- 策略 C：冻结证据快照，免疫提交后的并行写入/竞争版本 ----------------------------
+
+    def test_verify_uses_frozen_snapshot_not_competing_live_version(self):
+        # 复现多 agent 竞争版本：submit 冻结证据快照后，另一 agent 把活文件写成不同内容，
+        # 本交付验收仍对快照校验通过（不做时间戳取证），且竞争版本原样保留（非破坏性）。
+        self.assert_ok(self.run_submit("artifacts/report.md#L1"), "validate_delivery")
+        delivery = json.loads(self.delivery_files()[0].read_text(encoding="utf-8"))
+        art = delivery["artifacts"][0]
+        self.assertIn("blob", art, "submit 必须记录不可变证据快照 blob")
+        pdir = helpers.project_dir(self.home, self.project)
+        blob = pdir / art["blob"]
+        self.assertTrue(blob.is_file(), "blob 快照必须落盘")
+        original = self.artifact.read_bytes()
+        self.assertEqual(blob.read_bytes(), original, "快照内容 == 提交时的交付物")
+        # 另一个 agent 并行把活文件写成竞争版本（不同字节）。
+        helpers.write_text_file(self.artifact, "COMPETING parallel version\n" * 200)
+        self.assertNotEqual(self.artifact.read_bytes(), original)
+        # verify 对冻结快照校验 → 仍通过，不被竞争版本干扰。
+        verify = self.cli("validate_delivery.py", "verify", "--task", self.task,
+                          "--by", "A-test-02")
+        verified = self.assert_ok(verify, "validate_delivery")
+        self.assertEqual(verified["data"]["task_status"], "completed")
+        # 非破坏性：竞争版本原样保留，未被删除/覆盖。
+        self.assertTrue(self.artifact.is_file())
+        self.assertNotEqual(self.artifact.read_bytes(), original)
+
+    def test_snapshot_is_content_addressed_and_idempotent(self):
+        self.assert_ok(self.run_submit("artifacts/report.md#L1"), "validate_delivery")
+        pdir = helpers.project_dir(self.home, self.project)
+        blob = pdir / "artifacts" / ".blobs" / self.digest
+        self.assertTrue(blob.is_file())
+        # 再次快照同一内容 → 复用同一 blob（内容寻址、幂等）。
+        again = lib.snapshot_artifact_blob(pdir, self.artifact, self.digest)
+        self.assertEqual(str(again), str(blob))
 
     # -- boundary: only the real placeholder word is rejected --------------------------
 

@@ -178,6 +178,10 @@
           "type": "integer",
           "minimum": 0,
           "description": "File size in bytes (>= 0)."
+        },
+        "blob": {
+          "$ref": "#/definitions/artifact_path",
+          "description": "策略 C：submit 时冻结的不可变证据快照（内容寻址 artifacts/.blobs/<sha256>）。verify 对此快照校验，免疫提交后的并行写入/竞争版本（TOCTOU）。可选：旧交付无此字段时回退活路径。"
         }
       }
     },

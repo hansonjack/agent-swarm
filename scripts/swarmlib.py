@@ -3172,6 +3172,71 @@ def resolve_artifact_path(pdir, rel_path):
 
 
 # --------------------------------------------------------------------------- #
+# 策略 C：不可变证据快照（content-addressed evidence blob）
+# --------------------------------------------------------------------------- #
+# 多 agent 并行写同一工作目录会产生竞争版本（同一 path 先后被写成不同内容）。
+# 交付只记「活路径 + 哈希」时，submit 与 verify 之间文件被改 → 哈希必炸（TOCTOU），
+# 验收者还得做时间戳取证分辨哪个是权威版——这是非目标开销。
+# 解决：submit 时把产物字节冻结成内容寻址的不可变 blob，交付记录 blob 路径，
+# verify 对 blob 校验。**非破坏性**：活文件原样保留，不删任何并行写入。
+
+def artifact_blob_path(pdir, sha256):
+    """Content-addressed immutable evidence blob path for an artifact sha256."""
+    return pathlib.Path(pdir) / "artifacts" / ".blobs" / str(sha256)
+
+
+def snapshot_artifact_blob(pdir, src, sha256):
+    """Freeze an artifact's bytes into an immutable content-addressed blob.
+
+    Idempotent (same sha256 == same content → reuse); non-destructive (the live
+    file is untouched). Atomic temp+rename; re-hashes the copy before finalizing.
+    Returns the blob path. Raises EVIDENCE_INVALID if the copy mismatches.
+    """
+    blob = artifact_blob_path(pdir, sha256)
+    if blob.is_file():
+        return blob
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    tmp = blob.with_name(blob.name + ".%d.tmp" % os.getpid())
+    try:
+        shutil.copyfile(str(src), str(tmp))
+        if sha256_file(tmp) != sha256:
+            raise SwarmError("EVIDENCE_INVALID",
+                             "artifact snapshot hash mismatch: %r" % str(src),
+                             EXIT_USAGE, {"path": str(src), "sha256": sha256})
+        os.replace(str(tmp), str(blob))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return blob
+
+
+def artifact_evidence_path(pdir, entry):
+    """Path to read for hash/bytes verification.
+
+    Prefer the immutable blob frozen at submit (entry['blob'], or by sha256);
+    fall back to the live project-relative path for legacy deliveries without a
+    blob. This makes verification immune to post-submit parallel writes.
+    """
+    rel_blob = entry.get("blob")
+    if rel_blob:
+        try:
+            resolved = resolve_artifact_path(pdir, rel_blob)
+            if resolved.is_file():
+                return resolved
+        except SwarmError:
+            pass
+    sha = entry.get("sha256")
+    if sha:
+        blob = artifact_blob_path(pdir, sha)
+        if blob.is_file():
+            return blob
+    return resolve_artifact_path(pdir, entry.get("path"))
+
+
+# --------------------------------------------------------------------------- #
 # v1.4 human approval gate (single-point, idempotent, mergeable, auditable)
 # --------------------------------------------------------------------------- #
 # A real run had T-007 and T-008 both in needs_approval and three clients each

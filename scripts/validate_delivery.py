@@ -239,7 +239,9 @@ def _compute_checks(pdir, delivery, task):
         rel = entry.get("path")
         label = "artifact %r" % (rel,)
         try:
-            resolved = lib.resolve_artifact_path(pdir, rel)
+            # 策略 C：优先读 submit 时冻结的不可变 blob（免疫提交后并行写入/竞争版本）；
+            # 旧交付无 blob 时回退活路径。
+            resolved = lib.artifact_evidence_path(pdir, entry)
         except lib.SwarmError as exc:
             checks["artifacts_exist"] = False
             checks["hashes_match"] = False
@@ -498,6 +500,21 @@ def cmd_submit(args, ctx):
             "delivery needs concrete evidence: %s" % "; ".join(evidence[:5]),
             lib.EXIT_USAGE,
             {"task_id": task_id, "evidence_errors": evidence})
+
+    # 策略 C：冻结证据快照（content-addressed blob），交付记录 blob 路径。verify 对
+    # blob 校验 → 免疫提交后的并行写入/竞争版本（TOCTOU）。**非破坏性**：活文件原样保留。
+    # 此刻 _compute_checks 已通过（活文件 == 记录哈希），快照冻结的正是这份交付物。
+    for entry in delivery.get("artifacts") or []:
+        sha = entry.get("sha256")
+        if not sha:
+            continue
+        try:
+            resolved = lib.resolve_artifact_path(pdir, entry.get("path"))
+            lib.snapshot_artifact_blob(pdir, resolved, sha)
+            entry["blob"] = "artifacts/.blobs/%s" % sha
+        except (lib.SwarmError, OSError):
+            # 快照失败不阻断提交：无 blob 时 verify 回退活路径（旧行为），保持健壮。
+            pass
 
     # v1.10 verify-round budget (borrowed from dsh-superagent's automated
     # review-round ceiling): submit/verify ping-pong has no built-in

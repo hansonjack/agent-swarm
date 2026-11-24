@@ -42,9 +42,11 @@ python scripts/board.py snapshot --project {{PROJECT_ID}} --agent {{AGENT_ID}} -
 ```bash
 python scripts/claim_task.py start --project {{PROJECT_ID}} --task <T> --agent {{AGENT_ID}} --json
 python scripts/validate_task.py show --project {{PROJECT_ID}} --task <T> --json
-# 产物写 <project>/artifacts/，测试证据写 <project>/tests/，命令和结果都留痕
+# 产物**必须**写 <project>/artifacts/<TASK_ID>/ 命名空间（每任务独立子目录）——多 agent 并行时
+#   绝不写共享/同名路径，避免竞争版本互踩；测试证据写 <project>/tests/，命令和结果都留痕。
 # 并行写隔离：implementation 任务且 workdir 是 git 仓库 → 按 reference/worktree-isolation.md
-#   建 per-task worktree+分支再改源文件；非 git/只读 → 只写 artifacts/<task>/ + 交接 patch，不改源文件。
+#   建 per-task worktree+分支再改源文件；非 git/只读 → 只写 artifacts/<TASK_ID>/ + 交接 patch，不改源文件。
+# submit 会自动把产物冻结成不可变证据快照（artifacts/.blobs/），验收对快照校验，免疫之后的并行写入。
 # 有可复用结论/失败教训就广播一条（不要写进度流水账）
 python scripts/board.py note --project {{PROJECT_ID}} --agent {{AGENT_ID}} --type FAIL \
   --content "<证伪了什么 + 复现入口>（<=100 字符）" --json
