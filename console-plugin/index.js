@@ -15,7 +15,7 @@ import { createApi } from './host/api.js'
 import { advanceElections, dataDir } from './host/console.js'
 import { setHostContext } from './host/dsh-native.js'
 import { autoSetupSharedOv } from './host/openviking.js'
-import { resolveHome } from './host/swarm.js'
+import { resolveHome, runSkill } from './host/swarm.js'
 import { monitorClients, WATCHDOG_DEFAULTS } from './host/watchdog.js'
 import { autoscaleTick } from './host/autoscaler.js'
 import { DEFAULT_PARALLEL } from './host/config.js'
@@ -132,6 +132,21 @@ export function apply(ctx) {
         .catch(() => {})
         .finally(() => { running = false })
     }, DEFAULT_PARALLEL.autoscaler.tick_ms)
+    if (typeof timer.unref === 'function') timer.unref()
+    return () => clearInterval(timer)
+  })
+
+  // 策略 C 审批自动决策：dry-run / 低风险审批自动批准（记 user:auto），
+  // 高风险非 dry-run 留给人类在面板一键批准/拒绝（解决 CLI 客户端没有审批入口而卡死）。
+  ctx.effect(() => {
+    let running = false
+    const timer = setInterval(() => {
+      if (running) return
+      running = true
+      runSkill('approval.py', ['auto-decide'], { home })
+        .catch(() => {})
+        .finally(() => { running = false })
+    }, 30000)
     if (typeof timer.unref === 'function') timer.unref()
     return () => clearInterval(timer)
   })

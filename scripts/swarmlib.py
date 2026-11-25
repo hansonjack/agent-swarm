@@ -381,6 +381,14 @@ DEFAULT_CONFIG = {
         "max_verify_rounds": 3,
         "dedup_similarity_threshold": 0.6,
         "goal_similarity_threshold": 0.92,
+        "approval": {
+            # 审批人机协同：默认开启自动决策，但只自动批准「安全」的（dry-run /
+            # 低风险）；高风险且非 dry-run 的留给人类在面板一键批准/拒绝。
+            "auto_decide": True,
+            "auto_approve_dry_run": True,      # 摘要含 dry-run/不执行实际删除 → 自动批准
+            "auto_approve_risk_levels": ["low"],  # 这些风险级别自动批准（用户可加 high 全自动）
+            "deny_when_unsafe": False,          # 高风险非 dry-run 是否自动拒绝（默认留给人类）
+        },
         "election": {
             "mode": "auto",
             "campaign_window_seconds": 120,

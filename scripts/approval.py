@@ -33,7 +33,10 @@ already answered, not owner, expired), 4 project/task/approval not found.
 
 from __future__ import annotations
 
+import argparse
 import copy
+import pathlib
+import re
 import sys
 
 import swarmlib as lib
@@ -731,6 +734,94 @@ def cmd_cancel(args, ctx):
 
 
 # --------------------------------------------------------------------------- #
+# 自动决策（策略 C 审批人机协同）
+# --------------------------------------------------------------------------- #
+
+_DRY_RUN_RE = re.compile(
+    r"dry[- ]?run|不执行任何实际(删除|动作|操作)|不执行任何删除|no actual (deletion|delete|action)",
+    re.IGNORECASE)
+
+
+def _decide_approval(policy, summary, risk_levels):
+    """返回 (decision|None, 理由)。None 表示留给人类在面板处理。"""
+    policy = policy or {}
+    if policy.get("auto_approve_dry_run", True) and _DRY_RUN_RE.search(summary or ""):
+        return "approve", "dry-run 实现，无不可逆动作"
+    allowed = [str(x).lower() for x in (policy.get("auto_approve_risk_levels") or ["low"])]
+    levels = [str(x or "medium").lower() for x in risk_levels]
+    if levels and all(level in allowed for level in levels):
+        return "approve", "风险级别在自动批准白名单 %s" % allowed
+    if policy.get("deny_when_unsafe") and any(level == "high" for level in levels):
+        return "reject", "高风险且非 dry-run，按策略自动拒绝"
+    return None, "需人工决策（风险 %s）" % "/".join(levels or ["?"])
+
+
+def cmd_auto_decide(args, ctx):
+    """按 defaults.approval 策略自动决策待审批，落账为 user:auto 自动决策。"""
+    policy = (ctx.config.get("defaults") or {}).get("approval") or {}
+    dry_run = bool(getattr(args, "dry_run", False))
+    if not policy.get("auto_decide", True):
+        return lib.Result("approval.auto-decide", None,
+                          {"enabled": False, "dry_run": dry_run, "decisions": []},
+                          ["auto-decide disabled by config defaults.approval.auto_decide=false"])
+    home = ctx.home
+    proj_root = pathlib.Path(home) / "projects"
+    decisions = []
+    if proj_root.is_dir():
+        for pdir in sorted(proj_root.iterdir()):
+            if not pdir.is_dir():
+                continue
+            try:
+                project = lib.load_project(home, pdir.name)
+            except Exception:
+                continue
+            if project.get("status") != "active":
+                continue
+            try:
+                state = lib.approval_state(pdir)
+            except Exception:
+                continue
+            active = state.get("active")
+            if not active or active.get("status") != "asked":
+                continue
+            covered = list(active.get("tasks") or [])
+            if not covered:
+                continue
+            risks = []
+            for tid in covered:
+                try:
+                    task = lib.read_task(pdir, tid)
+                    risks.append(str(task.get("risk_level") or "medium"))
+                except Exception:
+                    risks.append("medium")
+            decision, why = _decide_approval(policy, active.get("summary") or "", risks)
+            row = {"project": pdir.name, "approval_id": active.get("approval_id"),
+                   "tasks": covered, "risk_levels": risks,
+                   "decision": decision, "reason": why}
+            if decision and not dry_run:
+                ctx.project_id = pdir.name
+                note = "自动决策（%s）：%s" % (why, (active.get("summary") or "")[:200])
+                ans = argparse.Namespace(task=covered[0], decision=decision,
+                                         by="user:auto", note=note, relay=True)
+                try:
+                    cmd_answer(ans, ctx)
+                    row["applied"] = True
+                except Exception as exc:  # 单项目失败不阻断其它项目
+                    row["applied"] = False
+                    row["error"] = str(exc)
+            decisions.append(row)
+    applied = [row for row in decisions if row.get("applied")]
+    lines = ["auto-decide: %d 个待审批，%d 个已自动决策%s"
+             % (len(decisions), len(applied), "（dry-run 未落账）" if dry_run else "")]
+    for row in decisions:
+        lines.append("  %s %s -> %s（%s）%s"
+                     % (row["project"], row["approval_id"], row["decision"] or "留给人类",
+                        row["reason"], "" if not row.get("error") else " ERR:" + row["error"]))
+    return lib.Result("approval.auto-decide", None,
+                      {"dry_run": dry_run, "decisions": decisions}, lines)
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -783,6 +874,13 @@ def add_subcommands(subparsers, top):
     cancel.add_argument("--task", required=True)
     cancel.add_argument("--reason", required=True)
     cancel.set_defaults(handler=cmd_cancel)
+
+    auto = lib.add_subcommand(subparsers, "auto-decide",
+                              "按 defaults.approval 策略自动决策待审批（dry-run/低风险"
+                              "自动批准；高风险非 dry-run 留给人类）")
+    auto.add_argument("--dry-run", action="store_true",
+                      help="只报告会怎么决策，不改状态")
+    auto.set_defaults(handler=cmd_auto_decide)
 
 
 def _handler(args, ctx):

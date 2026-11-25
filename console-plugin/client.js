@@ -752,8 +752,16 @@ window.__ModuleLoader__.load({
     /* 任务详情：只读展示 分派（created_by）→ 处理（交付/认领）→ 验证（verified_by）。
      * 数据语义与技能侧 monitor 的 v_tasks_enriched 一致：创建者不等于执行者，
      * 验收者与处理者不同则标「独立验证」。 */
-    function TaskDetail({ task }) {
+    function TaskDetail({ task, onApproval }) {
       const delivery = task.delivery || null
+      const approvalBtn = (label, color, decision) => h('button', {
+        onClick: (event) => {
+          event.stopPropagation()
+          if (onApproval) onApproval(task.task_id, decision)
+        },
+        style: { padding: '5px 12px', borderRadius: 6, border: `1px solid ${color}`,
+          background: 'transparent', color, cursor: 'pointer', fontWeight: 600 },
+      }, label)
       const flowBox = (label, value, time, extra) => h('div', {
         style: { flex: '1 1 180px', minWidth: 150, border: '1px solid var(--dsw-alias-border-l1, #ddd)',
           borderRadius: 8, padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: 3 },
@@ -787,6 +795,12 @@ window.__ModuleLoader__.load({
           flowBox('验证（验收交付）', person(task.verified_by, task.verified_by_client),
             task.verified_at ? `验收 ${fmtTime(task.verified_at)}` : '未验收',
             task.independent_verify ? h('span', { style: styles.tag('ok') }, '独立验证') : null)),
+        task.status === 'needs_approval'
+          ? h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: 12, opacity: 0.7 } }, '需要你审批（CLI 客户端无弹窗，这里一键决定）：'),
+            approvalBtn('✅ 批准', '#1a7f37', 'approve'),
+            approvalBtn('⛔ 拒绝', '#b42318', 'reject'))
+          : null,
         task.objective ? box('目标', h('div', { style: { lineHeight: 1.55 } }, task.objective)) : null,
         task.acceptance_criteria.length ? box('验收标准', list(task.acceptance_criteria)) : null,
         task.outputs.length ? box('产物路径', list(task.outputs)) : null,
@@ -827,6 +841,12 @@ window.__ModuleLoader__.load({
           .catch((problem) => setError(problem.message))
       }, [projectId])
       useEffect(() => { setData(null); load() }, [load])
+      const onApproval = (taskId, decision) => {
+        call('/act', { method: 'POST', body: JSON.stringify({
+          action: 'approval.answer', project: projectId, agent: 'A-console', client: 'dsh',
+          task: taskId, payload: { decision, by: 'user:console' },
+        }) }).then(() => load()).catch((problem) => setError(problem.message))
+      }
 
       if (error) return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
         h('button', { style: styles.ghost, onClick: onBack }, '← 返回项目列表'),
@@ -901,7 +921,7 @@ window.__ModuleLoader__.load({
               openTask === task.task_id
                 ? h('tr', { key: `${task.task_id}-detail` },
                   h('td', { colSpan: 6, style: { ...styles.td, background: 'var(--dsw-alias-bg-layer-2, #fafafa)' } },
-                    h(TaskDetail, { task })))
+                    h(TaskDetail, { task, onApproval })))
                 : null)))) : h('div', { style: { opacity: 0.6 } }, '该项目还没有任务文件。')),
         h('div', { style: styles.card },
           h('div', { style: { fontWeight: 600 } }, `参与者（${(data.agents || []).length}）`),

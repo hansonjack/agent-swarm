@@ -95,6 +95,30 @@
           "maximum": 4,
           "description": "策略 C：worker 在途任务上限（周转）。默认 1，短批次可 2。"
         },
+        "approval": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "审批自动决策策略（approval.py auto-decide）。默认自动批准安全的 dry-run / 低风险审批；高风险且非 dry-run 的留给人类一键处理。",
+          "properties": {
+            "auto_decide": {
+              "type": "boolean",
+              "description": "是否启用自动决策（宿主定时跑 approval.py auto-decide）。默认 true。"
+            },
+            "auto_approve_dry_run": {
+              "type": "boolean",
+              "description": "审批摘要含 dry-run / 不执行任何实际删除 时自动批准（安全）。默认 true。"
+            },
+            "auto_approve_risk_levels": {
+              "type": "array",
+              "items": { "enum": ["low", "medium", "high"] },
+              "description": "自动批准的风险级别白名单。默认 [\"low\"]；加入 medium/high 即完全自动决策。"
+            },
+            "deny_when_unsafe": {
+              "type": "boolean",
+              "description": "高风险且非 dry-run 时是否自动拒绝（默认 false，留给人类在面板一键拒绝）。"
+            }
+          }
+        },
         "max_tasks_per_agent_session": {
           "type": "integer",
           "minimum": 1,

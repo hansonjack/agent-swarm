@@ -658,6 +658,45 @@ class ApprovalGateTestCase(helpers.SwarmTestCase):
         self.assertEqual(self.read_approval(task)["status"], "approved")
 
 
+    # -- 策略 C：自动决策 -------------------------------------------------------------
+
+    def auto_decide(self, dry_run=False):
+        args = ["auto-decide"]
+        if dry_run:
+            args.append("--dry-run")
+        return self.cli("approval.py", *args, agent="A-dsh-host", client="dsh")
+
+    def approval_doc(self, task):
+        path = helpers.project_dir(self.home, self.project) / "approvals" / (task + ".json")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_auto_decide_approves_dry_run_high_risk(self):
+        task = self.create_needs_approval_task("Retention cleanup dry-run")
+        self.ask_ok(task, summary="是否批准开始实现清理器（默认 dryRun=true，只写代码与测试，不执行任何实际删除）？")
+        body = self.assert_ok(self.auto_decide(), "approval")
+        row = [r for r in body["data"]["decisions"] if r["project"] == self.project][0]
+        self.assertEqual(row["decision"], "approve")
+        self.assertEqual(self.read_task(task)["status"], "ready")
+        doc = self.approval_doc(task)
+        self.assertEqual(doc["status"], "approved")
+        self.assertEqual(doc["answered_by"], "user:auto")
+
+    def test_auto_decide_leaves_high_risk_non_dry_run_for_human(self):
+        task = self.create_needs_approval_task("Delete production data")
+        self.ask_ok(task, summary="批准直接删除生产数据库全部数据？")
+        body = self.assert_ok(self.auto_decide(), "approval")
+        row = [r for r in body["data"]["decisions"] if r["project"] == self.project][0]
+        self.assertIsNone(row["decision"])
+        self.assertEqual(self.read_task(task)["status"], "needs_approval")
+
+    def test_auto_decide_dry_run_reports_but_changes_nothing(self):
+        task = self.create_needs_approval_task("Retention cleanup dry-run")
+        self.ask_ok(task, summary="是否按默认 dryRun=true 实现并只写代码与测试，不执行任何实际删除？")
+        body = self.assert_ok(self.auto_decide(dry_run=True), "approval")
+        self.assertTrue(body["data"]["dry_run"])
+        self.assertEqual(self.read_task(task)["status"], "needs_approval")
+
+
 class ApprovalSchemaTests(helpers.SwarmTestCase):
     """schemas/approval.schema.json is strict (additionalProperties: false)."""
 
