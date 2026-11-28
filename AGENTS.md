@@ -52,5 +52,5 @@
 
 ## 五、问题记录
 
-实盘发现的问题记入 `D:\_e2e\monitor\findings.md`（带时间戳与证据），
+实盘发现的问题记入本地监控记录 `<repo>/.monitor/findings.md`（带时间戳与证据），
 修复后在 commit message 中引用问题编号与验证结果。

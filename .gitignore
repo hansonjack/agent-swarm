@@ -15,3 +15,6 @@ Thumbs.db
 # client workspace output when a client opens this repo as its working directory
 .workbuddy/
 artifacts/
+
+# 构建产物（二进制打包，不入库）
+dist/

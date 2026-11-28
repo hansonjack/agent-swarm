@@ -99,7 +99,7 @@ CDP 模式可选依赖 `websocket-client`；它通过 DOM 找到 textarea/conten
 
 桌面客户端统一先“完全退出 → 默认（已登录）profile + 调试端口重启”，并清掉
 `ELECTRON_RUN_AS_NODE`（DSH 会注入，Electron 会启动即退出）。现成启动器：
-`C:\Users\jack\agent-swarm-launchers\restart-*-cdp.cmd`。
+`%USERPROFILE%\agent-swarm-launchers\restart-*-cdp.cmd`。
 
 ```json
 "workbuddy": {"input": {"method": "cdp", "cdp_port": 9333, "cdp_title_regex": "WorkBuddy"}},

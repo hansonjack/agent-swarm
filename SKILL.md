@@ -5,6 +5,31 @@ description: 跨客户端自主 Agent 蜂群协议。触发：用户输入 `/age
 
 # Agent Swarm Protocol
 
+## 安装后环境自检（首次必做）
+
+本技能**需配合 DeepSeek Harness（DSH）+ 控制台插件 `agent-swarm-console`** 才能完整使用：
+一次输入分发到所有客户端、面板看任务/审批、自动派发与自愈都由该插件提供；只装技能不装插件时，
+仍可用纯 CLI 手动跑脚本，但没有分发与面板体验。
+
+**装好本技能后，先跑一次自检（会自动检测并安装缺失的控制台插件）：**
+
+```bash
+python scripts/preflight.py
+```
+
+- 缺失控制台插件时，脚本会**从 GitHub（`hansonjack/agent-swarm`）拉取 `console-plugin/` 自动安装**
+  进 DSH profile 的 `node_modules/`，并把它加入 `dsh.profile.bundles`；装完**重启 DSH** 生效。
+- 若自动安装失败（网络/代理/未装 git），按输出的「下一步」手动安装（或重跑）。
+- 只想检测、不想自动装：`python scripts/preflight.py --no-install`。
+- 机器可读：`python scripts/preflight.py --json`（`ok` / `dsh_installed` / `console_plugin_installed` /
+  `install_attempt` / `next_steps`）。
+
+**平台适配**：本技能目前**只适配 Windows**。macOS / Linux / iOS 尚未适配——脚本多数能跑，但路径
+分隔符、PowerShell 原生对话框、客户端启动命令等需要自行调整；iOS 尤其不适合（需要桌面端
+Python/Node 与客户端环境）。检测到非 Windows 时自检会明确提示「需自行调整」。
+
+自检 OK 后，再进入 §0 的 `swarm.py init` + `swarm.py doctor` 继续。
+
 ## 配置与技能副本（禁止自行"修复"）
 
 - **不要修改 <home>/swarm.config.json**。命令报 SCHEMA_INVALID 时，说明控制台写入的字段你的技能副本还不认识：
