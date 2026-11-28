@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -72,23 +73,123 @@ class FindProfileTests(unittest.TestCase):
 
 
 class CheckLogicTests(unittest.TestCase):
-    def test_ok_requires_dsh_plugin_and_windows(self):
-        with mock.patch.object(preflight, "has_dsh", return_value=True), \
-             mock.patch.object(preflight, "has_console_plugin", return_value=True), \
-             mock.patch.object(preflight, "detect_platform", return_value="windows"):
+    def _ctx(self, dsh=True, plugin=True, ov_cli=True, ov_server=True, ov_plugin=True, osname="windows"):
+        stack = [
+            mock.patch.object(preflight, "has_dsh", return_value=dsh),
+            mock.patch.object(preflight, "has_console_plugin", return_value=plugin),
+            mock.patch.object(preflight, "has_openviking_cli", return_value=ov_cli),
+            mock.patch.object(preflight, "openviking_server_up", return_value=ov_server),
+            mock.patch.object(preflight, "has_openviking_plugin", return_value=ov_plugin),
+            mock.patch.object(preflight, "detect_platform", return_value=osname),
+        ]
+        for p in stack:
+            p.start()
+        return [p.stop for p in stack]
+
+    def test_ok_requires_all(self):
+        stops = self._ctx()
+        try:
             self.assertTrue(preflight.check()["ok"])
-        with mock.patch.object(preflight, "has_dsh", return_value=True), \
-             mock.patch.object(preflight, "has_console_plugin", return_value=False), \
-             mock.patch.object(preflight, "detect_platform", return_value="windows"):
+        finally:
+            for stop in stops:
+                stop()
+
+    def test_missing_console_plugin_is_reported(self):
+        stops = self._ctx(plugin=False)
+        try:
             result = preflight.check()
             self.assertFalse(result["ok"])
             self.assertTrue(any("agent-swarm-console" in s for s in result["next_steps"]))
-        with mock.patch.object(preflight, "has_dsh", return_value=True), \
-             mock.patch.object(preflight, "has_console_plugin", return_value=True), \
-             mock.patch.object(preflight, "detect_platform", return_value="darwin"):
+        finally:
+            for stop in stops:
+                stop()
+
+    def test_missing_openviking_is_reported(self):
+        stops = self._ctx(ov_server=False)
+        try:
+            result = preflight.check()
+            self.assertFalse(result["ok"])
+            self.assertTrue(any("OpenViking" in s for s in result["next_steps"]))
+        finally:
+            for stop in stops:
+                stop()
+
+    def test_non_windows_reports_adjust(self):
+        stops = self._ctx(osname="darwin")
+        try:
             result = preflight.check()
             self.assertFalse(result["ok"])
             self.assertTrue(any("只适配 Windows" in s for s in result["next_steps"]))
+        finally:
+            for stop in stops:
+                stop()
+
+
+class OpenVikingTests(unittest.TestCase):
+    def test_has_openviking_cli(self):
+        with mock.patch.object(preflight.shutil, "which", return_value="/x/ov"):
+            self.assertTrue(preflight.has_openviking_cli())
+        with mock.patch.object(preflight.shutil, "which", return_value=None):
+            self.assertFalse(preflight.has_openviking_cli())
+
+    def test_openviking_server_up(self):
+        class FakeSock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch.object(preflight.socket, "create_connection", return_value=FakeSock()):
+            self.assertTrue(preflight.openviking_server_up())
+        with mock.patch.object(preflight.socket, "create_connection", side_effect=OSError("refused")):
+            self.assertFalse(preflight.openviking_server_up())
+
+    def test_has_openviking_plugin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = _make_profile(Path(tmp))
+            with mock.patch.object(preflight, "_profile_roots", return_value=[prof]):
+                self.assertFalse(preflight.has_openviking_plugin())
+                (prof / "node_modules" / "@openviking" / "dsh-memory-plugin").mkdir(parents=True)
+                self.assertTrue(preflight.has_openviking_plugin())
+
+    def test_shared_ov_conf_default_and_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with mock.patch.object(preflight.pathlib.Path, "home", return_value=home):
+                self.assertEqual(preflight.shared_ov_conf()["url"], "http://127.0.0.1:1933")
+                (home / ".openviking").mkdir()
+                (home / ".openviking" / "ovcli.conf").write_text(
+                    '{"url":"http://10.0.0.5:1933","api_key":"k"}', encoding="utf-8")
+                conf = preflight.shared_ov_conf()
+                self.assertEqual(conf["url"], "http://10.0.0.5:1933")
+                self.assertEqual(conf["api_key"], "k")
+
+    def test_configure_clients_writes_mcp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with mock.patch.object(preflight.pathlib.Path, "home", return_value=home), \
+                 mock.patch.object(preflight.shutil, "which", return_value=None):
+                results = preflight.configure_clients()
+            actions = {r["client"]: r["action"] for r in results}
+            for cid in ("pi", "workbuddy", "zcode", "claude_code", "codex", "qoder", "opencode"):
+                self.assertIn(cid, actions)
+            claude = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
+            self.assertIn("openviking", claude["mcpServers"])
+            self.assertTrue(claude["mcpServers"]["openviking"]["url"].endswith("/mcp"))
+            toml = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.openviking]", toml)
+
+    def test_install_openviking_reports_missing_server(self):
+        with mock.patch.object(preflight, "has_openviking_cli", return_value=True), \
+             mock.patch.object(preflight, "openviking_server_up", return_value=False), \
+             mock.patch.object(preflight, "has_openviking_plugin", return_value=True), \
+             mock.patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("OPENVIKING_START_CMD", None)
+            results = preflight.install_openviking(None)
+            server = [r for r in results if r["component"] == "server"][0]
+            self.assertFalse(server["ok"])
+            self.assertIn("docs.openviking.ai", server["message"])
 
 
 class InstallFromGithubTests(unittest.TestCase):

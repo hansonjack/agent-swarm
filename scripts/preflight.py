@@ -21,6 +21,7 @@ import os
 import pathlib
 import platform
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -95,11 +96,227 @@ ADVISORY = (
 )
 
 
+OPENVIKING_PORT = int(os.environ.get("OPENVIKING_PORT", "1933"))
+OPENVIKING_CLI_PKG = os.environ.get("OPENVIKING_CLI_PKG", "@openviking/cli")
+OPENVIKING_PLUGIN = "@openviking/dsh-memory-plugin"
+OPENVIKING_DEFAULT_URL = "http://127.0.0.1:1933"
+
+
+def shared_ov_conf():
+    """读 ~/.openviking/ovcli.conf（url/api_key）；默认本地 dev（无 key）。"""
+    conf = {}
+    try:
+        conf = json.loads((pathlib.Path.home() / ".openviking" / "ovcli.conf")
+                          .read_text(encoding="utf-8-sig"))
+    except Exception:
+        conf = {}
+    url = str(conf.get("url") or OPENVIKING_DEFAULT_URL).rstrip("/")
+    return {"url": url, "api_key": str(conf.get("api_key") or "")}
+
+
+def has_openviking_cli():
+    return bool(shutil.which("ov") or shutil.which("ov.cmd") or shutil.which("ov.ps1"))
+
+
+def openviking_server_up(port=None):
+    """OpenViking 本地服务端口是否在监听（loopback TCP）。"""
+    port = port or OPENVIKING_PORT
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.5):
+            return True
+    except OSError:
+        return False
+
+
+def has_openviking_plugin():
+    """DSH 记忆插件 @openviking/dsh-memory-plugin 是否已装进 profile。"""
+    for root in _profile_roots():
+        if (root / "node_modules" / "@openviking" / "dsh-memory-plugin").is_dir():
+            return True
+    return False
+
+
+def _load_json(path):
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+
+
+def _write_json_backup(path, data):
+    p = pathlib.Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.is_file():
+        shutil.copyfile(str(p), str(p) + ".bak-ov-" + str(int(time.time() * 1000)))
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _set_nested(data, keys, name, entry):
+    node = data
+    for k in keys:
+        node = node.setdefault(k, {})
+    existed = name in node
+    node[name] = entry
+    return existed
+
+
+def configure_clients():
+    """给各客户端写入本地共享 OpenViking 的 MCP 配置（合并，备份；镜像 console 的 setupClients）。"""
+    conf = shared_ov_conf()
+    mcp_url = conf["url"] + "/mcp"
+    headers = {"Authorization": "Bearer " + conf["api_key"]} if conf["api_key"] else {}
+    home = pathlib.Path.home()
+    results = []
+
+    def done(cid, action):
+        results.append({"client": cid, "action": action})
+
+    try:
+        f = home / ".pi" / "agent" / "mcp.json"
+        d = _load_json(f)
+        ex = _set_nested(d, ["mcpServers"], "openviking",
+                         {"url": mcp_url, "headers": headers, "exposure": "direct"})
+        _write_json_backup(f, d)
+        done("pi", "updated" if ex else "created")
+    except Exception as exc:
+        done("pi", "error: %r" % exc)
+    try:
+        f = home / ".workbuddy" / "mcp.json"
+        d = _load_json(f)
+        ex = _set_nested(d, ["mcpServers"], "openviking",
+                         {"type": "streamableHttp", "url": mcp_url, "headers": headers, "disabled": False})
+        _write_json_backup(f, d)
+        done("workbuddy", "updated" if ex else "created")
+    except Exception as exc:
+        done("workbuddy", "error: %r" % exc)
+    try:
+        f = home / ".zcode" / "cli" / "config.json"
+        d = _load_json(f)
+        servers = d.setdefault("mcp", {}).setdefault("servers", {})
+        if "openviking" not in servers:
+            servers["openviking"] = {"type": "http", "url": mcp_url, "headers": headers}
+            _write_json_backup(f, d)
+            done("zcode", "created")
+        else:
+            done("zcode", "kept-existing")
+    except Exception as exc:
+        done("zcode", "error: %r" % exc)
+    try:
+        f = home / ".claude.json"
+        d = _load_json(f)
+        ex = _set_nested(d, ["mcpServers"], "openviking",
+                         {"type": "http", "url": mcp_url, "headers": headers})
+        _write_json_backup(f, d)
+        done("claude_code", "updated" if ex else "created")
+    except Exception as exc:
+        done("claude_code", "error: %r" % exc)
+    try:
+        f = home / ".codex" / "config.toml"
+        txt = f.read_text(encoding="utf-8") if f.is_file() else ""
+        if "[mcp_servers.openviking]" in txt:
+            done("codex", "kept-existing")
+        else:
+            if f.is_file():
+                shutil.copyfile(str(f), str(f) + ".bak-ov-" + str(int(time.time() * 1000)))
+            block = "\n[mcp_servers.openviking]\nurl = \"" + mcp_url + "\"\n"
+            if conf["api_key"]:
+                block += "\n[mcp_servers.openviking.env]\nOPENVIKING_API_KEY = \"" + conf["api_key"] + "\"\n"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(txt + block, encoding="utf-8")
+            done("codex", "created")
+    except Exception as exc:
+        done("codex", "error: %r" % exc)
+    try:
+        f = home / ".qoder" / "settings.json"
+        d = _load_json(f)
+        servers = d.setdefault("mcpServers", {})
+        if "openviking" not in servers:
+            servers["openviking"] = {"type": "http", "url": mcp_url, "headers": headers}
+            _write_json_backup(f, d)
+            done("qoder", "created")
+        else:
+            done("qoder", "kept-existing")
+    except Exception as exc:
+        done("qoder", "error: %r" % exc)
+    try:
+        f = home / ".config" / "opencode" / "opencode.json"
+        d = _load_json(f)
+        mcp = d.setdefault("mcp", {})
+        if "openviking" not in mcp:
+            mcp["openviking"] = {"type": "remote", "url": mcp_url, "enabled": True}
+            _write_json_backup(f, d)
+            done("opencode", "created")
+        else:
+            done("opencode", "kept-existing")
+    except Exception as exc:
+        done("opencode", "error: %r" % exc)
+    agy = shutil.which("agy") or shutil.which("agy.cmd")
+    if agy:
+        try:
+            lst = subprocess.run([agy, "mcp", "list"], capture_output=True, text=True, timeout=15)
+            if "openviking" in (lst.stdout or ""):
+                done("agy", "kept-existing")
+            else:
+                r = subprocess.run([agy, "mcp", "add", "--type", "http", "openviking", mcp_url],
+                                   capture_output=True, text=True, timeout=20)
+                ok = r.returncode == 0 or "openviking" in (r.stdout or "")
+                done("agy", "created" if ok else "error: %s" % (r.stderr or r.stdout)[:80])
+        except Exception as exc:
+            done("agy", "error: %r" % exc)
+    else:
+        done("agy", "cli-missing")
+    return results
+
+
+def install_openviking(profile_dir=None):
+    """尽力自动安装/启动 OpenViking：CLI（npm）、服务（OPENVIKING_START_CMD）、插件（提示）。"""
+    results = []
+    if not has_openviking_cli():
+        npm = shutil.which("npm") or shutil.which("npm.cmd")
+        if npm:
+            try:
+                r = subprocess.run([npm, "install", "-g", OPENVIKING_CLI_PKG],
+                                   capture_output=True, text=True, timeout=300)
+                ok = r.returncode == 0 and has_openviking_cli()
+                results.append({"component": "cli", "ok": ok,
+                                "message": ("已安装 " + OPENVIKING_CLI_PKG) if ok
+                                else ((r.stderr or r.stdout) or "npm install 失败")[-300:]})
+            except Exception as exc:
+                results.append({"component": "cli", "ok": False, "message": repr(exc)})
+        else:
+            results.append({"component": "cli", "ok": False, "message": "未找到 npm，无法自动安装 ov CLI"})
+    if not openviking_server_up():
+        start_cmd = os.environ.get("OPENVIKING_START_CMD")
+        if start_cmd:
+            try:
+                subprocess.Popen(start_cmd, shell=True)
+                time.sleep(3)
+                results.append({"component": "server", "ok": openviking_server_up(),
+                                "message": "已尝试启动（OPENVIKING_START_CMD）"})
+            except Exception as exc:
+                results.append({"component": "server", "ok": False, "message": repr(exc)})
+        else:
+            results.append({"component": "server", "ok": False,
+                            "message": "OpenViking 服务未运行：按官方文档安装/启动 https://docs.openviking.ai ，"
+                                       "或设置 OPENVIKING_START_CMD 指向启动脚本（如 start_server_task.py）。"})
+    if not has_openviking_plugin():
+        results.append({"component": "plugin", "ok": False,
+                        "message": "DSH 记忆插件 %s 未安装：装进 DSH profile 并重启 DSH。" % OPENVIKING_PLUGIN})
+    return results
+
+
 def check():
     osname = detect_platform()
     platform_supported = osname in SUPPORTED_PLATFORMS
     dsh = has_dsh()
     plugin = has_console_plugin()
+    ov_cli = has_openviking_cli()
+    ov_server = openviking_server_up()
+    ov_plugin = has_openviking_plugin()
+    openviking = bool(ov_cli and ov_server and ov_plugin)
     next_steps = []
     if not dsh:
         next_steps.append(
@@ -112,6 +329,14 @@ def check():
             "自动分发/看板/审批。装进 DSH profile 的 node_modules（插件市场 / npm 包 / 本仓库"
             " console-plugin 目录），安装后重启 DSH。"
         )
+    if not ov_cli:
+        next_steps.append("安装 OpenViking CLI：`npm install -g %s`（自检会自动尝试）。" % OPENVIKING_CLI_PKG)
+    if not ov_server:
+        next_steps.append(
+            "OpenViking 服务未运行（127.0.0.1:%d）：按 https://docs.openviking.ai 安装/启动，"
+            "或设置 OPENVIKING_START_CMD 指向启动脚本。" % OPENVIKING_PORT)
+    if not ov_plugin:
+        next_steps.append("DSH 记忆插件 %s 未安装：装进 DSH profile 并重启 DSH。" % OPENVIKING_PLUGIN)
     if not platform_supported:
         label = {
             "darwin": "macOS",
@@ -123,13 +348,17 @@ def check():
             "路径分隔符、PowerShell 原生对话框、clients 启动命令等需要自行调整（iOS 尤其"
             "不适合本技能：需要桌面端 Python/Node/clients 环境）。" % label
         )
-    ok = bool(dsh and plugin and platform_supported)
+    ok = bool(dsh and plugin and openviking and platform_supported)
     return {
         "ok": ok,
         "platform": osname,
         "platform_supported": platform_supported,
         "dsh_installed": dsh,
         "console_plugin_installed": plugin,
+        "openviking_cli": ov_cli,
+        "openviking_server": ov_server,
+        "openviking_plugin": ov_plugin,
+        "openviking_ready": openviking,
         "advisory": ADVISORY,
         "next_steps": next_steps,
     }
@@ -146,6 +375,9 @@ def render(result):
     lines.append("  控制台插件  : %s %s" % (
         mark(result["console_plugin_installed"]),
         "已安装" if result["console_plugin_installed"] else "未检测到"))
+    lines.append("  OpenViking  : CLI %s / 服务 %s / 记忆插件 %s" % (
+        mark(result.get("openviking_cli")), mark(result.get("openviking_server")),
+        mark(result.get("openviking_plugin"))))
     lines.append("  总状态      : %s" % ("OK" if result["ok"] else "需处理"))
     lines.append("  说明        : " + result["advisory"])
     if result["next_steps"]:
@@ -263,22 +495,40 @@ def main(argv=None):
     as_json = args.json
     no_install = args.no_install
     result = check()
-    install_message = ""
+    messages = []
+    # 1) 控制台插件：缺则从 GitHub 自动安装
     if not result["console_plugin_installed"] and not no_install:
         profile = find_profile_dir()
         if profile is None:
-            install_message = ("无法定位 DSH profile 目录，自动安装未执行；请按 next_steps 手动安装。")
+            messages.append("无法定位 DSH profile 目录，控制台插件自动安装未执行。")
         else:
             ok, msg = install_from_github(profile)
-            install_message = ("控制台插件自动安装成功：" if ok else "控制台插件自动安装失败：") + msg
+            messages.append(("控制台插件自动安装成功：" if ok else "控制台插件自动安装失败：") + msg)
             result = check()
             result["install_attempt"] = {"ok": ok, "message": msg}
+    # 2) OpenViking：缺则尽力自动安装/启动
+    if not result["openviking_ready"] and not no_install:
+        ov_results = install_openviking(find_profile_dir())
+        result["openviking_install_attempt"] = ov_results
+        for row in ov_results:
+            messages.append("OpenViking %s：%s" % (row["component"], row["message"]))
+        result = check()
+    # 3) 配置各客户端关于 OpenViking（就绪时）
+    client_config = []
+    if not no_install and has_openviking_cli() and openviking_server_up():
+        client_config = configure_clients()
+        result["client_config"] = client_config
     if as_json:
         print(json.dumps({"ok": result["ok"], "data": result}, ensure_ascii=False, indent=2))
     else:
         print(render(result))
-        if install_message:
-            print("  " + install_message)
+        for msg in messages:
+            print("  " + msg)
+        if client_config:
+            ok_cnt = sum(1 for c in client_config if not str(c["action"]).startswith("error"))
+            print("  已配置客户端 OpenViking %d/%d：%s" % (
+                ok_cnt, len(client_config),
+                ", ".join("%s=%s" % (c["client"], c["action"]) for c in client_config)))
     return 0 if result["ok"] else 1
 
 

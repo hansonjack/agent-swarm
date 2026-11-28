@@ -7,22 +7,28 @@ description: 跨客户端自主 Agent 蜂群协议。触发：用户输入 `/age
 
 ## 安装后环境自检（首次必做）
 
-本技能**需配合 DeepSeek Harness（DSH）+ 控制台插件 `agent-swarm-console`** 才能完整使用：
-一次输入分发到所有客户端、面板看任务/审批、自动派发与自愈都由该插件提供；只装技能不装插件时，
-仍可用纯 CLI 手动跑脚本，但没有分发与面板体验。
+本技能**需配合 DeepSeek Harness（DSH）+ 控制台插件 `agent-swarm-console` + 本地共享 OpenViking**
+才能完整使用：一次输入分发到所有客户端、面板看任务/审批、自动派发与自愈由控制台插件提供；
+跨会话/跨客户端的共享记忆（经验、研究索引、presence）由本地 OpenViking 提供。只装技能时仍可用
+纯 CLI 手动跑脚本，但没有分发/面板/共享记忆体验。
 
-**装好本技能后，先跑一次自检（会自动检测并安装缺失的控制台插件）：**
+**装好本技能后，先跑一次自检（自动检测并安装缺失的控制台插件与 OpenViking，并配置各客户端）：**
 
 ```bash
 python scripts/preflight.py
 ```
 
-- 缺失控制台插件时，脚本会**从 GitHub（`hansonjack/agent-swarm`）拉取 `console-plugin/` 自动安装**
-  进 DSH profile 的 `node_modules/`，并把它加入 `dsh.profile.bundles`；装完**重启 DSH** 生效。
-- 若自动安装失败（网络/代理/未装 git），按输出的「下一步」手动安装（或重跑）。
-- 只想检测、不想自动装：`python scripts/preflight.py --no-install`。
-- 机器可读：`python scripts/preflight.py --json`（`ok` / `dsh_installed` / `console_plugin_installed` /
-  `install_attempt` / `next_steps`）。
+- **控制台插件**缺失：从 GitHub（`hansonjack/agent-swarm`）拉 `console-plugin/` 自动装进 DSH profile
+  的 `node_modules/` 并加入 `dsh.profile.bundles`；装完**重启 DSH** 生效。
+- **OpenViking** 缺失：自动安装 `ov` CLI（`npm install -g @openviking/cli`）、尝试启动本地服务
+  （设置 `OPENVIKING_START_CMD` 指向启动脚本，或按 https://docs.openviking.ai 安装），并检查 DSH
+  记忆插件 `@openviking/dsh-memory-plugin`。
+- **各客户端 OpenViking 配置**：把本地共享 OV 的 MCP（默认 `http://127.0.0.1:1933/mcp`）合并写入
+  pi / workbuddy / zcode / claude_code / codex / qoder / opencode / agy 的配置（合并、备份、幂等）。
+- 若自动安装失败（网络/代理/未装 git/npm），按输出的「下一步」手动处理，或重跑。
+- 只想检测、不想改动：`python scripts/preflight.py --no-install`。
+- 机器可读：`python scripts/preflight.py --json`（含 `ok` / `console_plugin_installed` /
+  `openviking_ready` / `install_attempt` / `client_config` / `next_steps`）。
 
 **平台适配**：本技能目前**只适配 Windows**。macOS / Linux / iOS 尚未适配——脚本多数能跑，但路径
 分隔符、PowerShell 原生对话框、客户端启动命令等需要自行调整；iOS 尤其不适合（需要桌面端

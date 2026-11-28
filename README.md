@@ -9,20 +9,24 @@ WorkBuddy、豆包等）各自的 Agent，在**同一条 `/agent-swarm <目标>`
 
 ## 安装与自检
 
-本技能配合 **DeepSeek Harness（DSH）+ 控制台插件 `agent-swarm-console`** 使用最佳：装上 DSH 后，
-把本仓库内容放进某个客户端的 skills 目录（如 `~/.agents/skills/agent-swarm`）即可使用；
-控制台插件提供一次输入分发到所有客户端、面板看任务/审批、自动派发与自愈。
+本技能配合 **DeepSeek Harness（DSH）+ 控制台插件 `agent-swarm-console` + 本地共享 OpenViking** 使用最佳：
+装上 DSH 后，把本仓库内容放进某个客户端的 skills 目录（如 `~/.agents/skills/agent-swarm`）即可使用；
+控制台插件提供一次输入分发到所有客户端、面板看任务/审批、自动派发与自愈；本地 OpenViking 提供
+跨会话/跨客户端的共享记忆。
 
-装好后先跑一次自检（**缺控制台插件会从 GitHub 自动安装**）：
+装好后先跑一次自检（**缺控制台插件 / OpenViking 会自动安装，并配置各客户端**）：
 
 ```bash
-python scripts/preflight.py            # 自动检测；缺插件则从 GitHub 拉取并安装
+python scripts/preflight.py            # 自动检测 + 自动安装（控制台插件、OpenViking）
 python scripts/preflight.py --json     # 机器可读
-python scripts/preflight.py --no-install  # 只检测不安装
+python scripts/preflight.py --no-install  # 只检测不安装/不改配置
 ```
 
 - 自动把 `console-plugin/` 装进 DSH profile 的 `node_modules/` 并加入 `dsh.profile.bundles`，
   **重启 DSH** 生效；失败时输出手动步骤。
+- 缺 **OpenViking**：自动装 `ov` CLI（`npm install -g @openviking/cli`）、尝试启动本地服务、检查 DSH
+  记忆插件 `@openviking/dsh-memory-plugin`，并把本地共享 OV 的 MCP（默认 `http://127.0.0.1:1933/mcp`）
+  合并写入 pi / workbuddy / zcode / claude_code / codex / qoder / opencode / agy 的配置（备份、幂等）。
 - **平台**：本技能目前**只适配 Windows**；macOS / Linux / iOS 尚未适配，脚本多能跑但需自行调整
   路径/对话框/启动命令（iOS 尤其不适合：需要桌面端 Python/Node 与客户端环境）。
 
@@ -169,7 +173,7 @@ v1.11 修正「做完任务不交接，其他客户端一直等」：
 - 协议/模板同步：`protocols/verification.md`、`protocols/implementation.md`、`protocols/task-market.md`、
   `reference/cli-reference.md`、worker `WORKER_PROMPT.md`/`WORK_ORDER.md` 全部写明「交棒后立刻领下一单」。
 - 测试：新增 `tests/test_handoff.py`（4 项：submit 释放 claim / 验收者无 claim 验证 / 拒绝回 ready
-  他人可 claim / 重新提交需 claim）；全量 515 项。
+  他人可 claim / 重新提交需 claim）；全量 524 项。
 
 v1.12 预规划竞选制选举（`design-proposal-election-attention-final-20261103.md` 的落地）：
 
@@ -188,7 +192,7 @@ v1.12 预规划竞选制选举（`design-proposal-election-attention-final-20261
   回到 v1.11 行为；`discover_project.py enter --no-election` 在创建时冻结关闭；旧项目无 planner
   时 fallback created_by。竞选期 create/update goal 返回 `ELECTION_IN_PROGRESS`。
 - 测试：新增 `tests/test_election.py`（campaign 闸门 / 投票整合 / 错峰 / 重选举 / 注意力路由 /
-  gate 转移 / --no-election）；全量 515 项。
+  gate 转移 / --no-election）；全量 524 项。
 
 v1.13 跨客户端输入自动化（`input-ui-automation-design-20261103.md` 的落地）：
 
@@ -207,7 +211,7 @@ v1.13 跨客户端输入自动化（`input-ui-automation-design-20261103.md` 的
 - **可选依赖**：桌面 UI Automation 需要 `uiautomation`（或等价 UIA 后端）；未安装时桌面
   adapter 返回 `SKIP_UNSUPPORTED`，CLI/手动输入仍可用。核心 swarm 仍只依赖 Python 标准库。
 - 测试：新增 `tests/test_input.py`（setup/手动增删、launch 排除 initiator、dry-run、join ack、
-  配置校验、adapter probe）；全量 515 项。
+  配置校验、adapter probe）；全量 524 项。
 
 v1.13.1 跨客户端自动输入 E2E 修复（2026-11-03 实测）：
 
@@ -351,7 +355,7 @@ v1.14 让位与续接（LLM 限流/欠费时任务不烂在手里）：
   `rate_limited` 可用 `--resume-after` 保留原 Agent 的优先回抢权。
 - 新事件：`task.checkpoint` / `task.yielded` / `task.resumed` / `task.at_risk` / `agent.fatigued`；
   新 schema：`checkpoint` / `handover`；新脚本 `scripts/handover.py`，协议见
-  [protocols/handover.md](protocols/handover.md)；测试 +11（全量 515 项）。
+  [protocols/handover.md](protocols/handover.md)；测试 +11（全量 524 项）。
 
 v1.15.1 控制台插件联调修复（真实分发失败排查）：
 
@@ -567,7 +571,7 @@ python scripts/swarm.py init                         # 幂等；首次运行创�
 python scripts/swarm.py doctor                       # 全绿（15 schemas / 11 modules）
 python scripts/swarm.py verify-share --concurrency 4 # 本机目录自检
 python scripts/swarm.py input smoke --json           # 输入层冒烟（临时 home，不打开客户端）
-python -m unittest discover -s tests -v              # 515 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
+python -m unittest discover -s tests -v              # 524 个契约测试（含监控/归属/评估/评审回归/dsh 吸收/goal identity）
 ```
 
 测试覆盖：同目标汇合、先后入场、等活与 nudge、随机领活、并发认领（双进程）、接管、验收证据门、
@@ -602,7 +606,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.agent-swarm"
 | `schemas/` | 13 份严格 JSON Schema（机器校验的唯一格式来源） |
 | `templates/` | 新项目/任务/交付模板 + `worker/` 子 Agent 工作单与 prompt |
 | `reference/` | CLI 全量参考、部署清单、子 Agent 适配表、**Agensh 优化映射报告**、监控用法、共享 OV 配置 |
-| `tests/` | 515 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
+| `tests/` | 524 个契约测试（含双进程并发、证据门、三档截止期、board 全功能、完成门/会话守卫、审批门单点化、monitor 归属/评估、两轮评审 P1/P2/P3 回归、dsh 机制吸收、文档漂移守卫、goal identity） |
 | `examples/` | 真实脚本跑出来的入场实录、错峰入场实录、扇出实录、两 Agent 协作记录、事故复盘 |
 
 ## 安装
