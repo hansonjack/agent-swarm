@@ -638,3 +638,7 @@ v1.1 参考 [microsoft/Agensh](https://github.com/microsoft/Agensh)（MIT）的�
 截止期三档提示（`prompts/idle*.txt`、`deadline_*.txt`、`pbench_run.sh`）、空闲 watchdog 语义、
 原子归档校验（`agent/archive.py`）。Agensh 的服务端载体（MySQL 事件队列、mini-router/ACP 注入、
 mid-turn 通知）**未采纳**，理由与替代方案见 [reference/optimization-report.md](reference/optimization-report.md)。
+
+## 许可证
+
+MIT License，见仓库根 [LICENSE](LICENSE)。© 2026 hansonjack。
